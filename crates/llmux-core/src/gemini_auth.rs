@@ -52,20 +52,20 @@ pub const SCOPES: &[&str] = &[
 /// 提前 60 秒判过期，避免请求发出时刚好过期。
 const EXPIRY_BUFFER_MS: i64 = 60_000;
 
-pub fn client_id() -> Result<String> {
-    std::env::var("GEMINI_OAUTH_CLIENT_ID")
+fn require_env(name: &str) -> Result<String> {
+    std::env::var(name)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow!("GEMINI_OAUTH_CLIENT_ID is not configured"))
+        .ok_or_else(|| anyhow!("{name} is not configured"))
+}
+
+pub fn client_id() -> Result<String> {
+    require_env("GEMINI_OAUTH_CLIENT_ID")
 }
 
 pub fn client_secret() -> Result<String> {
-    std::env::var("GEMINI_OAUTH_CLIENT_SECRET")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow!("GEMINI_OAUTH_CLIENT_SECRET is not configured"))
+    require_env("GEMINI_OAUTH_CLIENT_SECRET")
 }
 
 pub fn now_ms() -> i64 {
@@ -509,6 +509,13 @@ fn summarize_error(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unset_oauth_env_is_an_error_not_an_empty_client() {
+        // 用确定不存在的变量名，避免依赖（也不会修改）真实进程环境。
+        let err = require_env("GEMINI_OAUTH_CLIENT_ID_UNSET_FOR_TEST").unwrap_err();
+        assert!(err.to_string().contains("not configured"));
+    }
 
     #[test]
     fn parses_cli_credentials_and_rejects_missing_refresh_token() {
