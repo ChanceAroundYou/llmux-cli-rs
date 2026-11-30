@@ -93,6 +93,31 @@ Gemini CLI 改到 Antigravity；迁移 0042 把 `category='gemini-pro'` 但
 短退避，而不是回退到可能已经失效的静态表。系统不会自动创建别名，也不会把
 订阅账户塞进裸模型名的候选里。
 
+### 对外家族名与 effort 档位
+
+模型页和别名选择器只暴露家族名（`gemini-4-hydrogen`、`gemini-3.8-flash`），
+不再把 `-low/-medium/-high/-xhigh` 各列一行。别名照常绑定家族名，不需要额外
+层级；真实上游 id 仍留在 `account_model_cache` 和路由内部，折叠只发生在 API
+展示层。
+
+请求发往 Antigravity 时，`code_assist::build_request` 用请求里的
+`generationConfig.thinkingConfig.thinkingBudget` 选档：
+
+| 预算 | 档位 | 上游模型 |
+|---|---|---|
+| 未带 | medium（默认） | `family-medium` |
+| ≤ 2048 | low | `family-low` |
+| ≤ 12000 | medium | `family-medium` |
+| ≤ 24000 | high | `family-high` |
+| > 24000 | xhigh | `family-xhigh` |
+
+请求档位不存在时按最近的低档回落（例如只有 high/xhigh 时，low 落到 high）。
+选中变体后移除 `thinkingBudget`，避免模型档位与预算双重控制；`includeThoughts`
+等其它字段保留。OpenAI 入口的 `reasoning_effort` 映射为 low=1024、
+medium=8192、high=16384、xhigh=32768，因此 xhigh 能与 high 区分。`sonar`、
+`tiered-*` 不是 effort 档位，保持为独立模型；已经绑定具体变体的旧别名行为不变。
+路由日志会打印 `🧬 [账户] 家族名 + effort 档位 → 实际变体`。
+
 风险（用户已确认接受）：`cloud-platform` scope 较宽；这套通道依赖公开客户端身份
 与私有 `v1internal` 端点，属于 Antigravity CLI 预期外用法，已有社区报告称第三方
 插件触发过账号风控，存在 ToS / 封号可能。实现上只做最小暴露：凭据加密、短会话、
