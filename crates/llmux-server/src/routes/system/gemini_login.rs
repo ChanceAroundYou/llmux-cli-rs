@@ -214,7 +214,15 @@ pub async fn start_gemini_login(
 
     let pkce = gemini_login::new_pkce();
     let login_state = gemini_login::new_state();
-    let auth_url = gemini_login::build_auth_url(&login_state, &pkce.challenge);
+    let auth_url = match gemini_login::build_auth_url(&login_state, &pkce.challenge) {
+        Ok(url) => url,
+        Err(e) => {
+            return json_error(
+                format!("Gemini 登录未配置：{e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        }
+    };
     let session_id = uuid::Uuid::new_v4().to_string();
     let session = GeminiLoginSession {
         id: session_id.clone(),

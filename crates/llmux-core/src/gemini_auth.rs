@@ -20,13 +20,9 @@ use sqlx::SqlitePool;
 
 use crate::crypto::{decrypt_api_key, encrypt_api_key};
 
-/// 公开的 Antigravity 安装型应用 OAuth client（CLIProxyAPI / 社区 Antigravity
-/// 客户端都在用的常量）。Google 文档明确：安装型应用的 client secret 不作为
-/// 秘密，因此这里保留默认值以便开箱即用；需要替换时用环境变量覆盖，不把任何
-/// 用户凭据写进代码。
-const DEFAULT_CLIENT_ID: &str =
-    "";
-const DEFAULT_CLIENT_SECRET: &str = "";
+// OAuth 客户端凭据只从环境读取：安装型应用的 id/secret 虽然公开，但写进仓库
+// 会触发 GitHub 的 secret scanning，也会让凭据轮换必须改代码。缺失时明确报错，
+// 不要用空值悄悄发出必然失败的 token 请求。
 
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -56,12 +52,20 @@ pub const SCOPES: &[&str] = &[
 /// 提前 60 秒判过期，避免请求发出时刚好过期。
 const EXPIRY_BUFFER_MS: i64 = 60_000;
 
-pub fn client_id() -> String {
-    std::env::var("GEMINI_OAUTH_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.to_string())
+pub fn client_id() -> Result<String> {
+    std::env::var("GEMINI_OAUTH_CLIENT_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow!("GEMINI_OAUTH_CLIENT_ID is not configured"))
 }
 
-pub fn client_secret() -> String {
-    std::env::var("GEMINI_OAUTH_CLIENT_SECRET").unwrap_or_else(|_| DEFAULT_CLIENT_SECRET.to_string())
+pub fn client_secret() -> Result<String> {
+    std::env::var("GEMINI_OAUTH_CLIENT_SECRET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow!("GEMINI_OAUTH_CLIENT_SECRET is not configured"))
 }
 
 pub fn now_ms() -> i64 {
@@ -143,12 +147,14 @@ impl GeminiCreds {
 
     /// 用 refresh_token 换新 access_token；Google 若轮换 refresh_token，保留新的。
     pub async fn refresh(&self) -> Result<Self> {
+        let client_id = client_id()?;
+        let client_secret = client_secret()?;
         let resp = crate::adapters::get_client()
             .post(TOKEN_URL)
             .form(&[
                 ("grant_type", "refresh_token"),
-                ("client_id", client_id().as_str()),
-                ("client_secret", client_secret().as_str()),
+                ("client_id", client_id.as_str()),
+                ("client_secret", client_secret.as_str()),
                 ("refresh_token", self.refresh_token.as_str()),
             ])
             .send()

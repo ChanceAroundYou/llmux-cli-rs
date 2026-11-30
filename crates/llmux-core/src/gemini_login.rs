@@ -38,9 +38,14 @@ pub fn new_state() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn build_auth_url(state: &str, code_challenge: &str) -> String {
+pub fn build_auth_url(state: &str, code_challenge: &str) -> Result<String> {
+    Ok(build_auth_url_with(state, code_challenge, &client_id()?))
+}
+
+/// 纯构造，便于不依赖进程环境变量测试 URL 参数。
+fn build_auth_url_with(state: &str, code_challenge: &str, client: &str) -> String {
     let mut q = url::form_urlencoded::Serializer::new(String::new());
-    q.append_pair("client_id", &client_id());
+    q.append_pair("client_id", client);
     q.append_pair("redirect_uri", REDIRECT_URI);
     q.append_pair("response_type", "code");
     q.append_pair("scope", &SCOPES.join(" "));
@@ -75,13 +80,14 @@ pub fn extract_code_and_state(input: &str) -> (String, Option<String>) {
 
 /// 用授权码换 token；返回可直接落库的完整凭据（含 refresh_token）。
 pub async fn exchange_code(code: &str, verifier: &str) -> Result<GeminiCreds> {
-    let client_secret = client_secret();
+    let client_id = client_id()?;
+    let client_secret = client_secret()?;
     let resp = crate::adapters::get_client()
         .post(TOKEN_URL)
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code),
-            ("client_id", client_id().as_str()),
+            ("client_id", client_id.as_str()),
             ("client_secret", client_secret.as_str()),
             ("redirect_uri", REDIRECT_URI),
             ("code_verifier", verifier),
@@ -153,8 +159,9 @@ mod tests {
 
     #[test]
     fn auth_url_has_required_oauth_params() {
-        let url = build_auth_url("st", "ch");
+        let url = build_auth_url_with("st", "ch", "test-client");
         assert!(url.starts_with(AUTH_URL));
+        assert!(url.contains("client_id=test-client"));
         assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("access_type=offline"));

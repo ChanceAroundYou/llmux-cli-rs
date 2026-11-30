@@ -65,8 +65,10 @@ CLI 的 `x-goog-api-client`。控制面（`loadCodeAssist` / `onboardUser`）的
    就被拒绝。导入只接受粘贴文本，不读取服务器本地文件。
 
 登录会话只在内存，15 分钟 TTL，授权码只能提交一次；完成后回显邮箱、套餐名和项目 id。
-OAuth client id / secret 是公开的 Antigravity 安装型应用常量，默认内置，可用
-`GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` 覆盖；其中不包含任何用户凭据。
+OAuth client id / secret 只从环境变量读取：部署时必须设置
+`GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET`（Antigravity 安装型应用的
+公开常量），仓库里不保存任何值；缺失时登录与 token 刷新会明确报错，不会用空值去
+请求。其中不包含任何用户凭据。
 Scope 为 `cloud-platform`、`userinfo.email`、`userinfo.profile`、`aicode`、`cclog`、
 `experimentsandconfigs`。
 
