@@ -4,6 +4,7 @@ pub mod codex_device;
 pub mod codex_toml;
 pub mod codex_update;
 pub mod gemini;
+pub mod gemini_login;
 pub mod helpers;
 
 use axum::Json;
@@ -29,6 +30,10 @@ pub use codex_update::{
 pub use gemini::{
     apply_gemini_settings, delete_gemini_backup, get_gemini_settings, list_gemini_backups,
     restore_gemini_backup,
+};
+pub use gemini_login::{
+    cancel_gemini_login, complete_gemini_login, get_gemini_login, import_gemini_creds,
+    start_gemini_login, GeminiLoginSession,
 };
 
 pub async fn get_installed_tools() -> Json<Value> {

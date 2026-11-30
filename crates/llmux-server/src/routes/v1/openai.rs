@@ -372,10 +372,39 @@ pub(crate) async fn dispatch_with_conversion(
                 }
                 _ => account,
             }
+        } else if llmux_core::adapters::is_gemini_pro(account) {
+            // Google AI Pro：请求前按 expiry_date 刷新（空闲账户到期后不会自我锁死）。
+            refreshed_owned = llmux_core::gemini_auth::ensure_fresh(&state.pool, account, &state.master_key).await;
+            &refreshed_owned
         } else {
             account
         };
-        let mut provider_request = build_target_request(account, target, &forward_body, &anthropic_beta);
+        let gemini_upstream = llmux_core::adapters::is_gemini_pro(account);
+        let gemini_body = if gemini_upstream {
+            Some(llmux_core::proxy::gemini_openai::chat_to_gemini(&forward_body, &model_name))
+        } else {
+            None
+        };
+        let mut provider_request = if let Some(gb) = &gemini_body {
+            match llmux_core::code_assist::build_request(
+                &state.pool,
+                account,
+                &model_name,
+                gb,
+                streaming,
+            )
+            .await
+            {
+                Ok(req) => req,
+                Err(e) => {
+                    last_error = Some(format!("Gemini Pro request build failed: {e}"));
+                    failed_candidates += 1;
+                    continue;
+                }
+            }
+        } else {
+            build_target_request(account, target, &forward_body, &anthropic_beta)
+        };
         provider_request.first_byte_timeout_secs = res.first_byte_timeout_secs;
         let log_url = provider_request.url.clone();
         tracing::info!("⚡ {} → {} → {} [ingress={:?} target={:?}]", account.alias, model_name, log_url, ingress, target);
@@ -429,6 +458,46 @@ pub(crate) async fn dispatch_with_conversion(
                 Err(e) => {
                     // refresh 失败 = 凭据彻底失效。别的账户还能试 —— continue 让 failover 继续。
                     last_error = Some(format!("Codex token refresh failed for {}: {e}（凭据失效，请重新登录）", account.alias));
+                    failed_candidates += 1;
+                    continue;
+                }
+            }
+        }
+        // Gemini Pro 401：强制刷新一次并重建 Code Assist 请求，只重试一次。
+        if gemini_upstream && status == axum::http::StatusCode::UNAUTHORIZED {
+            match llmux_core::gemini_auth::refresh_and_save(&state.pool, account, &state.master_key).await {
+                Ok(fresh) => {
+                    refreshed_owned = fresh;
+                    account = &refreshed_owned;
+                    match llmux_core::code_assist::build_request(
+                        &state.pool,
+                        account,
+                        &model_name,
+                        gemini_body.as_ref().unwrap_or(&forward_body),
+                        streaming,
+                    )
+                    .await
+                    {
+                        Ok(req) => {
+                            provider_request = req;
+                            match execute_provider_request(&provider_request).await {
+                                Ok(r) => { status = r.status(); response = r; }
+                                Err(e) => {
+                                    last_error = Some(format!("Gemini Pro retry failed after 401: {e}"));
+                                    failed_candidates += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_error = Some(format!("Gemini Pro request rebuild failed after 401: {e}"));
+                            failed_candidates += 1;
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_error = Some(format!("Gemini Pro token refresh failed: {e}（请重新登录）"));
                     failed_candidates += 1;
                     continue;
                 }
@@ -513,6 +582,115 @@ pub(crate) async fn dispatch_with_conversion(
         // 发出去的那档被接受了 → 记下来。缺这一步未知 provider 永远学不会
         // 「自己其实能用哪几档」，fail-closed 就变成永久失能而不是一轮降级。
         provider_request.effort.record_success();
+        // Google AI Pro：上游是 Gemini `generateContent`，回程先转成 Chat，
+        // 再交给与 Chat target 相同的 (ingress, target) 输出转换。
+        if gemini_upstream {
+            if streaming {
+                if !matches!(back, Back::Passthrough) {
+                    last_error = Some(
+                        "Gemini Pro 账户目前只支持 /v1/chat/completions 的流式入口".to_string(),
+                    );
+                    failed_candidates += 1;
+                    continue;
+                }
+                {
+                    let mut r = state.dispatch_router.lock().unwrap();
+                    r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
+                }
+                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
+                return gemini_pro_chat_streaming(
+                    response,
+                    &model_name,
+                    account,
+                    state.pool.clone(),
+                    start,
+                    Some(provider_request.body.to_string()),
+                    usage_override,
+                )
+                .await;
+            }
+            let body_bytes = match response.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    last_error = Some(format!("Failed to read response: {e}"));
+                    failed_candidates += 1;
+                    continue;
+                }
+            };
+            let raw: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_error = Some(format!("Failed to parse Gemini response: {e}"));
+                    failed_candidates += 1;
+                    continue;
+                }
+            };
+            if let Some(reason) = llmux_core::code_assist::failure_reason(&raw) {
+                tracing::warn!(
+                    "🔀 {} (id={}) 回了 HTTP 200 但 Code Assist 响应体是失败：[{}] — 试下一个账户",
+                    account.alias,
+                    account.id,
+                    reason
+                );
+                last_error = Some(format!("Code Assist upstream failed: {reason}"));
+                failed_candidates += 1;
+                continue;
+            }
+            let gemini = llmux_core::code_assist::unwrap_response(&raw);
+            if gemini.get("candidates").is_none() {
+                last_error = Some("Code Assist returned no candidates".to_string());
+                failed_candidates += 1;
+                continue;
+            }
+            let chat = llmux_core::proxy::gemini_openai::gemini_to_chat(&gemini, &model_name);
+            let (payload, usage_tuple) = match back {
+                Back::Passthrough => (chat.clone(), passthrough_usage(&chat)),
+                Back::MessagesFromChat => {
+                    let anth = openai_to_anthropic_response(&chat, &model_name);
+                    let u = anthropic_usage(&anth);
+                    (anth, u)
+                }
+                Back::ResponsesFromChat => (
+                    chat_resp_to_responses_resp(&chat, &model_name, &custom_tools),
+                    passthrough_usage(&chat),
+                ),
+                _ => {
+                    last_error = Some("Gemini Pro 不支持这种回程转换".to_string());
+                    failed_candidates += 1;
+                    continue;
+                }
+            };
+            let (prompt_tokens, completion_tokens, cache_read, cache_create) = usage_tuple;
+            let latency_ms = start.elapsed().as_millis() as i64;
+            let mut payload = payload;
+            if let (Some(tokens), true) = (usage_override, is_anthropic) {
+                super::anthropic::apply_estimated_usage(&mut payload, tokens);
+            }
+            spawn_log_usage(
+                state.pool.clone(),
+                account.clone(),
+                model_name.clone(),
+                account.provider_id.clone(),
+                prompt_tokens,
+                completion_tokens,
+                cache_read,
+                cache_create,
+                latency_ms,
+                true,
+                None,
+                Some(provider_request.body.to_string()),
+                Some(payload.to_string()),
+                Some(latency_ms),
+                false,
+                UsageAttribution::current(),
+            );
+            {
+                let mut r = state.dispatch_router.lock().unwrap();
+                r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
+            }
+            send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
+            return Json(payload).into_response();
+        }
         match (back, streaming) {
             (Back::Passthrough, true) => {
                 if is_anthropic {
@@ -1090,6 +1268,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     let mut hit_account: Option<adapters::Account> = None;
     // 命中候选的 usage 改写值（只有 Messages ingress + 被标记账户才有）。
     let mut hit_usage_override: Option<i64> = None;
+    let mut hit_gemini = false;
     let mut hit_back: Option<Back> = None;
     // 锁定 = 硬钉：只发锁定的那个候选，失败就如实报错。以前锁只冻结「迁移」，
     // 单次请求失败仍会顺着列表往下故障转移 —— 下游看到的模型照样换来换去，
@@ -1152,6 +1331,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             Err(e) => { state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len); crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Failed to load account {}: {e}", cand.account_id)); failed_candidates += 1; continue; }
         };
         // codex 原生账户：JWT 过期就先 refresh（与 dispatch_with_conversion 主循环同逻辑）。
+        if llmux_core::adapters::is_gemini_pro(&account) {
+            account = llmux_core::gemini_auth::ensure_fresh(&state.pool, &account, &state.master_key).await;
+        }
         if llmux_core::adapters::is_codex_native(&account) {
             match llmux_core::codex_auth::load_creds(&account) {
                 Some(creds) if creds.is_expired() => {
@@ -1188,7 +1370,33 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 continue;
             }
         };
-        let mut provider_request = build_target_request(&account, target, &forward_body, &anthropic_beta);
+        let gemini_upstream_agg = llmux_core::adapters::is_gemini_pro(&account);
+        let gemini_body_agg = if gemini_upstream_agg {
+            Some(llmux_core::proxy::gemini_openai::chat_to_gemini(&forward_body, &cand.model))
+        } else {
+            None
+        };
+        let mut provider_request = if let Some(gb) = &gemini_body_agg {
+            match llmux_core::code_assist::build_request(
+                &state.pool,
+                &account,
+                &cand.model,
+                gb,
+                streaming,
+            )
+            .await
+            {
+                Ok(req) => req,
+                Err(e) => {
+                    last_error = Some(format!("Gemini Pro request build failed: {e}"));
+                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                    failed_candidates += 1;
+                    continue;
+                }
+            }
+        } else {
+            build_target_request(&account, target, &forward_body, &anthropic_beta)
+        };
         // 完整转发：别名自己配的首字节超时优先于聚合的。`of` 这类别名把超时抬到
         // 90s 是有具体原因的（大 prompt 冷前缀 prefill 要 100s+），候选不在聚合里
         // 继承它，就会被聚合自己的默认值掐断 —— 那是把调好的配置改回坏的样子。
@@ -1283,6 +1491,55 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 }
             }
         }
+        // Gemini Pro 401：刷新后重建 Code Assist 请求，只重试一次。
+        if !status.is_success()
+            && status.as_u16() == 401
+            && gemini_upstream_agg
+        {
+            match llmux_core::gemini_auth::refresh_and_save(&state.pool, &account, &state.master_key).await {
+                Ok(fresh) => {
+                    tracing::info!("🔑 gemini-pro 401 → refreshed token for account {}, retrying once", account.alias);
+                    account = fresh;
+                    match llmux_core::code_assist::build_request(
+                        &state.pool,
+                        &account,
+                        &cand.model,
+                        gemini_body_agg.as_ref().unwrap_or(&forward_body),
+                        streaming,
+                    )
+                    .await
+                    {
+                        Ok(mut retry) => {
+                            retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
+                            match execute_provider_request(&retry).await {
+                                Ok(r) => { status = r.status(); response = Some(r); provider_request = retry; }
+                                Err(e) => {
+                                    if let Some(capture) = request_capture.take() {
+                                        capture.finish(None, None, Some(e.to_string())).await;
+                                    }
+                                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                                    last_error = Some(format!("Gemini Pro retry request failed: {e}"));
+                                    failed_candidates += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                            last_error = Some(format!("Gemini Pro request rebuild failed after 401: {e}"));
+                            failed_candidates += 1;
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => {
+                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                    last_error = Some(format!("Gemini Pro token refresh failed for {}: {e}（请重新登录）", account.alias));
+                    failed_candidates += 1;
+                    continue;
+                }
+            }
+        }
         if !status.is_success() {
             let error_body = response.take().expect("failed response").text().await.unwrap_or_default();
             if let Some(capture) = request_capture.take() {
@@ -1371,10 +1628,18 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             capture.finish(Some(status.as_u16()), None, None).await;
         }
         if streaming {
+            // Gemini Pro 只实现了 /v1/chat/completions 的流式回译；Messages/Responses
+            // 流式入口在这里明确失败，而不是把 Gemini SSE 原样吐给客户端。
+            if gemini_upstream_agg && !matches!(back, Back::Passthrough) {
+                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                last_error = Some("Gemini Pro 账户目前只支持 /v1/chat/completions 的流式入口".to_string());
+                failed_candidates += 1;
+                continue;
+            }
             // 发出去的那档被接受了 → 记下来（与普通 dispatcher 同）。
             provider_request.effort.record_success();
             state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
-            hit_index = Some(i); hit_account = Some(account.clone()); hit_stream_resp = Some(response); hit_back = Some(back); hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
+            hit_index = Some(i); hit_account = Some(account.clone()); hit_stream_resp = Some(response); hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
         }
         let body_bytes = match response.bytes().await {
             Ok(b) => b,
@@ -1382,7 +1647,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         };
         // codex/zen 原生非流式：后端回的不是标准 JSON 而是 SSE（`collect` 语义）。
         // 按 target 选组装器（见 coerce_nonstreaming_sse），不是按 ingress。
-        let data: Value = match serde_json::from_slice(&body_bytes) {
+        let mut data: Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(e) => {
                 match coerce_nonstreaming_sse(&account, target, &body_bytes, &provider_request.body, &e).await {
@@ -1396,6 +1661,25 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 }
             }
         };
+        // Gemini Pro：先拆 Code Assist 的 `{response}` 外壳并转成 Chat，
+        // 后面的 (ingress, target) 回译矩阵照旧。
+        if gemini_upstream_agg {
+            if let Some(reason) = llmux_core::code_assist::failure_reason(&data) {
+                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                last_error = Some(format!("Code Assist upstream failed: {reason}"));
+                last_status = Some(status.as_u16());
+                failed_candidates += 1;
+                continue;
+            }
+            data = llmux_core::code_assist::unwrap_response(&data);
+            if data.get("candidates").is_none() {
+                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                last_error = Some("Code Assist returned no candidates".to_string());
+                failed_candidates += 1;
+                continue;
+            }
+            data = llmux_core::proxy::gemini_openai::gemini_to_chat(&data, &cand.model);
+        }
         // 上游把失败报成 HTTP 200（codex 的 `server_is_overloaded` 就是这样）。
         // 不拦住的话：转换器会吐出**空回复**、usage 记成 0/0 成功，聚合路由还会
         // 给刚失败的候选记一次成功（2026-11-27 `gpt-6.2-astra` 实测 ~40%）。
@@ -1433,6 +1717,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             let back = hit_back.unwrap_or(Back::Passthrough);
             send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &cand_model);
             return match back {
+                Back::Passthrough if hit_gemini => {
+                    gemini_pro_chat_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), hit_usage_override).await
+                }
                 Back::Passthrough => {
                     if ingress == Protocol::Messages {
                         super::anthropic::anthropic_streaming_passthrough(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await
@@ -3080,6 +3367,160 @@ async fn openai_streaming_passthrough(
             request_body,
             received.to_body_string(),
             acc.ttft_ms, true, client_ip, api_key_id, attribution.clone()
+        )
+    });
+
+    let body = Body::from_stream(ReceiverStream::new(rx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .body(body)
+        .unwrap()
+        .into_response()
+}
+
+/// Code Assist SSE → OpenAI Chat SSE。
+///
+/// 只用于 `gemini-pro` 账户的 Chat 流式入口：上游每条 `data:` 都裹着
+/// `{"response": ...}`，先拆包再转成 OpenAI chunk；结束补 `[DONE]`。
+/// 记账口径与 `openai_streaming_passthrough` 一致：失败/截断不得记成功。
+async fn gemini_pro_chat_streaming(
+    response: reqwest::Response,
+    model: &str,
+    account: &adapters::Account,
+    pool: sqlx::SqlitePool,
+    start: Instant,
+    request_body: Option<String>,
+    _usage_override: Option<i64>,
+) -> Response {
+    let model = model.to_string();
+    let account = account.clone();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(64);
+    let client_ip = super::helpers::current_client_ip();
+    let api_key_id = super::helpers::current_api_key_id();
+    let attribution = UsageAttribution::current();
+    tokio::spawn(async move {
+        let mut received = super::helpers::StreamCapture::new(131072);
+        let mut sse = response.bytes_stream();
+        let mut acc = StreamAccounting::default();
+        let mut buffer = String::new();
+        let mut upstream_done = false;
+        while let Some(chunk) = sse.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    acc.failed = true;
+                    acc.failure_message = Some(format!("Upstream stream read error: {e}"));
+                    break;
+                }
+            };
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(idx) = buffer.find('\n') {
+                let line: String = buffer.drain(..=idx).collect();
+                let Some(payload) = line.trim().strip_prefix("data:") else {
+                    continue;
+                };
+                let payload = payload.trim();
+                if payload.is_empty() || payload == "[DONE]" {
+                    upstream_done = true;
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(payload) else {
+                    continue;
+                };
+                let v = llmux_core::code_assist::unwrap_stream_chunk(&v);
+                if let Some(reason) = llmux_core::code_assist::failure_reason(&v) {
+                    acc.failed = true;
+                    acc.failure_message = Some(reason.clone());
+                    let line = format!(
+                        "data: {}\n\n",
+                        serde_json::json!({ "error": { "message": reason } })
+                    );
+                    received.push(line.as_bytes());
+                    let _ = tx.send(Ok(Bytes::from(line))).await;
+                    break;
+                }
+                for value in llmux_core::proxy::gemini_openai::gemini_chunk_to_openai(&v, &model)
+                {
+                    if value
+                        .pointer("/choices/0/finish_reason")
+                        .and_then(Value::as_str)
+                        .is_some()
+                    {
+                        upstream_done = true;
+                    }
+                    let line = format!("data: {}\n\n", value);
+                    observe_event(&line, &mut acc);
+                    received.push(line.as_bytes());
+                    if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            if acc.failed {
+                break;
+            }
+        }
+        if !acc.failed {
+            let done = "data: [DONE]\n\n";
+            received.push(done.as_bytes());
+            let _ = tx.send(Ok(Bytes::from(done))).await;
+        }
+        let final_truncated = !acc.failed && !upstream_done;
+        let empty_content = acc.produced_nothing();
+        let (prompt_tokens, completion_tokens) = match &acc.last_usage {
+            Some(u) => stream_usage_tokens(u),
+            None => (0, 0),
+        };
+        let (cache_read, cache_create) = acc
+            .last_usage
+            .as_ref()
+            .map(|u| cache_usage_from_openai(u))
+            .unwrap_or((0, 0));
+        let latency_ms = start.elapsed().as_millis() as i64;
+        let account_error = if acc.failed {
+            Some(format!(
+                "upstream failed: {}",
+                acc.failure_message.as_deref().unwrap_or("unknown failure")
+            ))
+        } else if final_truncated {
+            Some(format!(
+                "truncated: finish_reason=null chunks={} empty={empty_content}",
+                acc.chunks
+            ))
+        } else {
+            None
+        };
+        if acc.failed || final_truncated {
+            tracing::warn!(
+                "[openai:{model}] gemini-pro stream not successful: account={} chunks={} empty={} [{}]",
+                account.alias,
+                acc.chunks,
+                empty_content,
+                acc.failure_message.as_deref().unwrap_or("truncated")
+            );
+        }
+        spawn_log_usage_ip(
+            pool.clone(),
+            account.clone(),
+            model.clone(),
+            account.provider_id.clone(),
+            prompt_tokens,
+            completion_tokens,
+            cache_read,
+            cache_create,
+            latency_ms,
+            !final_truncated && !acc.failed,
+            account_error,
+            request_body,
+            received.to_body_string(),
+            acc.ttft_ms,
+            true,
+            client_ip,
+            api_key_id,
+            attribution.clone(),
         )
     });
 

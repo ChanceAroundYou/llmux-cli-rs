@@ -105,6 +105,9 @@ pub struct AppState {
     /// 所以刻意不落盘 —— 重启等于重新发起登录，本来就得重来。
     pub codex_device_logins:
         Arc<Mutex<HashMap<String, crate::routes::system::DeviceLoginSession>>>,
+    /// Google AI Pro（授权码 + PKCE）登录会话，只存内存、15 分钟有效。
+    /// verifier/授权码绝不写进这里以外的任何地方，重启即失效。
+    pub gemini_logins: Arc<Mutex<HashMap<String, crate::routes::system::GeminiLoginSession>>>,
     /// Providers whose upstream rejected the `prompt_cache_breakpoint` marker.
     /// Requests routed to them are converted without it.
     pub cache_breakpoint_unsupported: Arc<Mutex<HashSet<String>>>,
@@ -426,6 +429,24 @@ fn core_router() -> AppRouter {
             post(system::cancel_codex_device_login),
         )
         .route(
+            // Gemini Pro：授权码 + PKCE。start 发授权链接，complete 提授权码，
+            // import 接收粘贴的 oauth_creds.json；GET 用于刷新页面接回会话。
+            "/api/system/gemini-login",
+            post(system::start_gemini_login).get(system::get_gemini_login),
+        )
+        .route(
+            "/api/system/gemini-login/complete",
+            post(system::complete_gemini_login),
+        )
+        .route(
+            "/api/system/gemini-login/import",
+            post(system::import_gemini_creds),
+        )
+        .route(
+            "/api/system/gemini-login-cancel",
+            post(system::cancel_gemini_login),
+        )
+        .route(
             // Codex 模型清单的客户端版本：状态 / 发现 / 应用 / 批量建别名 / 清空 pin。
             // 运行期状态在独立表 `codex_update_state`，不混进 /api/settings。
             "/api/system/codex-update",
@@ -554,6 +575,7 @@ pub async fn test_state() -> AppState {
         aggregate_cache: Arc::new(Mutex::new(HashMap::new())),
         sessions: Arc::new(Mutex::new(HashMap::new())),
         codex_device_logins: Arc::new(Mutex::new(HashMap::new())),
+        gemini_logins: Arc::new(Mutex::new(HashMap::new())),
         cache_breakpoint_unsupported: Arc::new(Mutex::new(HashSet::new())),
         usage_estimate_accounts: Arc::new(Mutex::new(HashSet::new())),
     }

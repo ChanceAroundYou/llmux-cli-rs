@@ -772,7 +772,11 @@ pub async fn start_test_queue(
                             queue.progress = if queue.total > 0 { ((i + 1) * 100) / queue.total } else { 0 };
                             continue;
                         }
-                        let refreshed = llmux_core::codex_auth::ensure_fresh(&pool, account).await;
+                        let refreshed = if llmux_core::adapters::is_gemini_pro(account) {
+                            llmux_core::gemini_auth::ensure_fresh(&pool, account, &master_key).await
+                        } else {
+                            llmux_core::codex_auth::ensure_fresh(&pool, account).await
+                        };
                         let account = &refreshed;
                         let provider_type = {
                             let pt = sqlx::query_scalar::<_, Option<String>>(
@@ -982,7 +986,11 @@ pub async fn test_model(
 
     // codex 原生账户：过期先刷。手动拨测此前只 load_creds，空闲账户 token 到期后
     // 每次点「拨测」都 401 —— 而真实流量路径会自刷，看起来就像「面板坏了」。
-    let refreshed = llmux_core::codex_auth::ensure_fresh(&state.pool, account).await;
+    let refreshed = if llmux_core::adapters::is_gemini_pro(account) {
+        llmux_core::gemini_auth::ensure_fresh(&state.pool, account, &state.master_key).await
+    } else {
+        llmux_core::codex_auth::ensure_fresh(&state.pool, account).await
+    };
     let account = &refreshed;
 
     let provider_type = {

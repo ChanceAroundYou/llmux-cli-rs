@@ -445,7 +445,11 @@ async fn probe_candidate(
     };
     // codex 原生账户：access_token 过期就先刷。这条路径此前只 load_creds，
     // 空闲账户到期后会卡成「拨测 401 → 冷却 → 加载模型 401 → 更没流量 → 没人刷新」。
-    let account = llmux_core::codex_auth::ensure_fresh(pool, &account).await;
+    let account = if llmux_core::adapters::is_gemini_pro(&account) {
+        llmux_core::gemini_auth::ensure_fresh(pool, &account, master_key).await
+    } else {
+        llmux_core::codex_auth::ensure_fresh(pool, &account).await
+    };
 
     let provider_type = {
         let pt = sqlx::query_scalar::<_, Option<String>>("SELECT type FROM providers WHERE id = ?")

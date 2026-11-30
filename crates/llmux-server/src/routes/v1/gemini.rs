@@ -58,7 +58,7 @@ async fn gemini_inner(
     // Parse the captured path segment: "gemini-2.0-flash:generateContent"
     // Extract model name and action.
     let path = path.trim_start_matches('/');
-    let (raw_model, _action) = if path.starts_with("models/") {
+    let (raw_model, action) = if path.starts_with("models/") {
         let rest = &path["models/".len()..];
         rest.split_once(':').unwrap_or((rest, "generateContent"))
     } else {
@@ -150,7 +150,14 @@ async fn gemini_inner(
     let mut cooled_skips = 0usize;
     let mut failed_candidates = 0usize;
 
-    for account in &ordered_accounts {
+    for account_ref in &ordered_accounts {
+        let mut account = if llmux_core::adapters::is_gemini_pro(account_ref) {
+            // 空闲账户 token 到期不能自我锁死：每次真实请求前刷新一次。
+            llmux_core::gemini_auth::ensure_fresh(&state.pool, account_ref, &state.master_key).await
+        } else {
+            account_ref.clone()
+        };
+        let gemini_pro = llmux_core::adapters::is_gemini_pro(&account);
         // 配额/限流冷却中的账户跳过，见 openai.rs 183 行同处注释。
         if super::helpers::rate_limit_suspended(&state.pool, account.id, &model_resolution.target_model).await {
             tracing::debug!("⏸️  跳过 {} | 账户 {}：冷却中", model_resolution.target_model, account.alias);
@@ -174,7 +181,32 @@ async fn gemini_inner(
         } else {
             format!("models/{}", model_resolution.target_model)
         };
-        let new_path = format!("{target_model}:{_action}");
+        let new_path = format!("{target_model}:{action}");
+
+        // Google AI Pro 账户不认 generativelanguage.googleapis.com： subscriptions
+        // 的额度只在 Code Assist 私有后端，请求/响应都要包一层。
+        let ca_request = if gemini_pro {
+            let is_stream = action.contains("streamGenerateContent");
+            match llmux_core::code_assist::build_request(
+                &state.pool,
+                &account,
+                &model_resolution.target_model,
+                &body,
+                is_stream,
+            )
+            .await
+            {
+                Ok(req) => Some(req),
+                Err(e) => {
+                    tracing::warn!("🔀 gemini-pro 账户 {} 请求构造失败：{e}", account.alias);
+                    super::helpers::note_skip_reason(&mut last_error, format!("{e}"));
+                    failed_candidates += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
 
         // Preserve x-goog-api-client from the incoming request (gemini-cli sets this).
         let goog_api_client = headers
@@ -208,8 +240,7 @@ async fn gemini_inner(
             (url, h)
         };
 
-        let dispatch_url = url.clone();
-        let provider_request = ProviderRequest {
+        let mut provider_request = ProviderRequest {
             method: "POST".to_string(),
             url,
             headers: req_headers,
@@ -221,6 +252,10 @@ async fn gemini_inner(
             max_tokens: Default::default(),
             first_byte_timeout_secs: None,
         };
+        if let Some(req) = ca_request {
+            provider_request = req;
+        }
+        let dispatch_url = provider_request.url.clone();
 
         tracing::info!(
             "⚡ {} → {} → {}",
@@ -238,7 +273,7 @@ async fn gemini_inner(
             });
         }
 
-        let response = match execute_provider_request(&provider_request).await {
+        let mut response = match execute_provider_request(&provider_request).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(
@@ -262,6 +297,49 @@ async fn gemini_inner(
                 continue;
             }
         };
+
+        // 401 只重试一次：刷新 token 后重建 CA 请求；仍 401 就按普通失败处理。
+        if gemini_pro && response.status() == axum::http::StatusCode::UNAUTHORIZED {
+            match llmux_core::gemini_auth::refresh_and_save(&state.pool, &account, &state.master_key)
+                .await
+            {
+                Ok(fresh) => {
+                    account = fresh;
+                    let is_stream = action.contains("streamGenerateContent");
+                    match llmux_core::code_assist::build_request(
+                        &state.pool,
+                        &account,
+                        &model_resolution.target_model,
+                        &body,
+                        is_stream,
+                    )
+                    .await
+                    {
+                        Ok(req) => {
+                            provider_request = req;
+                            match execute_provider_request(&provider_request).await {
+                                Ok(retried) => response = retried,
+                                Err(e) => {
+                                    last_error = Some(format!("Provider request failed after 401 refresh: {e}"));
+                                    failed_candidates += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_error = Some(format!("Provider request rebuild failed after 401: {e}"));
+                            failed_candidates += 1;
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_error = Some(format!("Gemini token refresh failed after 401: {e}"));
+                    failed_candidates += 1;
+                    continue;
+                }
+            }
+        }
 
         let status = response.status();
         if !status.is_success() {
@@ -301,7 +379,7 @@ async fn gemini_inner(
             let latency_ms = start.elapsed().as_millis() as i64;
             spawn_log_usage(
                 state.pool.clone(),
-                (*account).clone(),
+                account.clone(),
                 model_resolution.target_model.clone(),
                 model_resolution.provider_id.clone(),
                 0,
@@ -337,11 +415,12 @@ async fn gemini_inner(
             return gemini_streaming_passthrough(
                 response,
                 &model_resolution.target_model,
-                account,
+                &account,
                 state.pool.clone(),
                 &model_resolution.provider_id,
                 start,
                 Some(body.to_string()),
+                gemini_pro,
             )
             .await;
         }
@@ -356,7 +435,7 @@ async fn gemini_inner(
             }
         };
 
-        let data: Value = match serde_json::from_slice(&body_bytes) {
+        let mut data: Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(e) => {
                 last_error = Some(format!("Failed to parse response: {e}"));
@@ -364,13 +443,26 @@ async fn gemini_inner(
                 continue;
             }
         };
+        if gemini_pro {
+            if let Some(reason) = llmux_core::code_assist::failure_reason(&data) {
+                last_error = Some(format!("Code Assist upstream failed: {reason}"));
+                failed_candidates += 1;
+                continue;
+            }
+            data = llmux_core::code_assist::unwrap_response(&data);
+            if data.get("candidates").is_none() {
+                last_error = Some("Code Assist returned no candidates".to_string());
+                failed_candidates += 1;
+                continue;
+            }
+        }
 
         // Extract usage from Gemini format: usageMetadata.{promptTokenCount, candidatesTokenCount}
         let (prompt_tokens, completion_tokens) = gemini_usage(&data);
         let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage(
             state.pool.clone(),
-            (*account).clone(),
+            account.clone(),
             model_resolution.target_model.clone(),
             model_resolution.provider_id.clone(),
             prompt_tokens,
@@ -400,7 +492,7 @@ async fn gemini_inner(
     if let Some(account) = ordered_accounts.first() {
         spawn_log_usage(
             state.pool.clone(),
-            (*account).clone(),
+            account.clone(),
             model_resolution.target_model.clone(),
             model_resolution.provider_id.clone(),
             0,
@@ -449,6 +541,32 @@ fn gemini_usage(data: &Value) -> (i64, i64) {
     (prompt, completion)
 }
 
+/// 拆掉 Code Assist SSE 每条 `data:` 的 `{"response": ...}` 外壳。
+///
+/// 保留未成行的尾部到 `carry`；只替换完整行，避免把一个 JSON 从中间切开。
+fn unwrap_ca_sse_chunk(chunk: Bytes, carry: &mut String) -> Bytes {
+    let text = format!("{}{}", carry, String::from_utf8_lossy(&chunk));
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(idx) = rest.find('\n') {
+        let (line, tail) = rest.split_at(idx + 1);
+        rest = tail;
+        if let Some(payload) = line.trim_end().strip_prefix("data:") {
+            let payload = payload.trim();
+            if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                let unwrapped = llmux_core::code_assist::unwrap_stream_chunk(&v);
+                out.push_str("data: ");
+                out.push_str(&unwrapped.to_string());
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    *carry = rest.to_string();
+    Bytes::from(out)
+}
+
 /// Passthrough streaming for Gemini responses (SSE).
 async fn gemini_streaming_passthrough(
     response: reqwest::Response,
@@ -458,10 +576,14 @@ async fn gemini_streaming_passthrough(
     provider_id: &str,
     start: Instant,
     request_body: Option<String>,
+    unwrap_ca: bool,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
     let provider_id = provider_id.to_string();
+    // Code Assist 的 SSE 每条 data 是 `{"response": {...}}`，必须拆包后再交给
+    // 下游；跨 chunk 的行尾要保留 carry，不能假设一条 SSE 落在一个 bytes chunk 里。
+    let mut ca_carry = String::new();
 
     tracing::info!(
         "⚡ streaming {} → {}",
@@ -491,6 +613,11 @@ async fn gemini_streaming_passthrough(
                     stream_failed = Some(format!("Upstream stream read error: {e}"));
                     break;
                 }
+            };
+            let chunk = if unwrap_ca {
+                unwrap_ca_sse_chunk(chunk, &mut ca_carry)
+            } else {
+                chunk
             };
             received.push(&chunk);
             let sent = tx.send(Ok(chunk)).await.is_ok();

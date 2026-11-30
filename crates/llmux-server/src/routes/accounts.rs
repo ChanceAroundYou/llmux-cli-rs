@@ -28,6 +28,17 @@ fn pin_fixed_endpoints(
     messages_endpoint: &mut Option<String>,
     default_protocol: &mut String,
 ) {
+    if category == "gemini-pro" {
+        // Code Assist 只有一条固定入口；真实 URL 与 body 包装由
+        // `code_assist::build_request` 构造，这里写回基址只为 UI/校验有值。
+        let fixed = llmux_core::gemini_auth::CODE_ASSIST_BASE.to_string();
+        *base_url = Some(fixed.clone());
+        *chat_endpoint = Some(fixed);
+        *responses_endpoint = None;
+        *messages_endpoint = None;
+        *default_protocol = "chat".to_string();
+        return;
+    }
     if category != "codex" {
         return;
     }
@@ -198,7 +209,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
         "SELECT a.id, a.alias, a.provider_id, a.base_url, a.anthropic_base_url, \
                 a.is_active, a.weight, a.notes, a.openai_compatible, a.created_at, \
                 a.chat_endpoint, a.responses_endpoint, a.messages_endpoint, \
-                a.default_protocol, a.balance_provider, a.limits_cache, a.codex_auth_json, a.category, \
+                a.default_protocol, a.balance_provider, a.limits_cache, a.codex_auth_json, a.gemini_auth_json, a.category, \
                 COALESCE(s.c5, 0) AS c5, COALESCE(s.c24, 0) AS c24, COALESCE(s.c7, 0) AS c7 \
          FROM accounts a \
          LEFT JOIN ( \
@@ -243,6 +254,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
         balance_provider: Option<String>,
         limits_cache: Option<String>,
         codex_auth_json: Option<String>,
+        gemini_auth_json: Option<String>,
         category: Option<String>,
         c5: f64,
         c24: f64,
@@ -289,6 +301,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
                 balance_provider: r.try_get::<Option<String>, _>("balance_provider").unwrap_or_default(),
                 limits_cache: r.try_get::<Option<String>, _>("limits_cache").unwrap_or_default(),
                 codex_auth_json: r.try_get::<Option<String>, _>("codex_auth_json").unwrap_or_default(),
+                gemini_auth_json: r.try_get::<Option<String>, _>("gemini_auth_json").unwrap_or_default(),
                 category: r.try_get::<Option<String>, _>("category").unwrap_or_default(),
                 c5,
                 c24,
@@ -343,6 +356,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
                 "balance_provider": r.balance_provider,
                 "balance_auth": Value::Null,
                 "codex_configured": r.codex_auth_json.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+                "gemini_configured": r.gemini_auth_json.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
                 "category": r.category.unwrap_or_else(|| "custom".to_string()),
                 // Activity (read-only, for UI ordering / hints)
                 "requests_5h": r.c5,
@@ -362,7 +376,7 @@ pub async fn get_account_key(
     Extension(state): Extension<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    let row = match sqlx::query("SELECT api_key FROM accounts WHERE id = ?")
+    let row = match sqlx::query("SELECT api_key, category FROM accounts WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.pool)
         .await
@@ -382,6 +396,10 @@ pub async fn get_account_key(
         }
     };
     use sqlx::Row as _;
+    // OAuth 订阅账户的 api_key 是镜像的 access_token：绝不通过「查看 key」回显。
+    if row.try_get::<Option<String>, _>("category").unwrap_or_default().as_deref() == Some("gemini-pro") {
+        return Json(json!({ "key": "" })).into_response();
+    }
     let enc: String = row.try_get("api_key").unwrap_or_default();
     if enc.is_empty() {
         return Json(json!({ "key": "" })).into_response();
@@ -450,7 +468,10 @@ pub async fn create_account(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    if alias.is_empty() || provider_id.is_empty() || (category != "codex" && api_key_plain.trim().is_empty()) {
+    if alias.is_empty()
+        || provider_id.is_empty()
+        || (category != "codex" && category != "gemini-pro" && api_key_plain.trim().is_empty())
+    {
         return crate::error::simple_error(
             "alias, provider_id, and api_key must not be empty",
             StatusCode::BAD_REQUEST,
