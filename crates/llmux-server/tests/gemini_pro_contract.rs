@@ -101,6 +101,8 @@ async fn gemini_pro_account_can_be_created_without_api_key_and_never_reveals_one
 
 #[tokio::test]
 async fn gemini_login_start_and_state_mismatch_are_safe() {
+    std::env::set_var("GEMINI_OAUTH_CLIENT_ID", "test-client");
+    std::env::set_var("GEMINI_OAUTH_CLIENT_SECRET", "test-secret");
     let state = llmux_server::test_state().await;
     let app = llmux_server::app(state);
     let cookie = login(&app).await;
