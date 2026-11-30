@@ -35,11 +35,15 @@ pub const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 pub const REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
 /// Antigravity 客户端实际使用的 v1internal 主机（不是已退役的 Gemini CLI 主机）。
 pub const ANTIGRAVITY_BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
-/// 社区 Antigravity 代理实测可用的公开客户端身份；请求体里另有 `userAgent: antigravity`。
+/// Antigravity Hub 客户端身份。Cloud Code 只对 Hub ≥2.23.0 开放 Gemini 4；
+/// 旧的 `antigravity/cli/...` 会拿到 403 `SUBSCRIPTION_REQUIRED`。
 pub const ANTIGRAVITY_USER_AGENT: &str =
-    "antigravity/cli/1.3.3 (aidev_client; os_type=linux; arch=amd64; cl=996823801; auth_method=consumer)";
+    "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=1000335682)";
 /// onboardUser / LRO 轮询沿用 Node 客户端的 `X-Goog-Api-Client`。
 pub const ANTIGRAVITY_GOOG_API_CLIENT: &str = "gl-node/22.21.1";
+/// `loadCodeAssist` / `onboardUser` 没有返回项目时使用的 Hub 公共项目。
+/// Antigravity Hub 自身也是这么兜底的；空 project 会触发 403 SUBSCRIPTION_REQUIRED。
+pub const ANTIGRAVITY_DEFAULT_PROJECT: &str = "rising-fact-p41fc";
 pub const SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -400,6 +404,11 @@ pub async fn load_code_assist(access_token: &str, project_hint: &str) -> Result<
     if info.project_id.is_none() && !project_hint.is_empty() {
         info.project_id = Some(project_hint.to_string());
     }
+    // 个人 Google 账号的 onboardUser 可能返回 `cloudaicompanionProject: {}`。
+    // Hub 客户端在拿不到项目时固定用公共项目；不兜底就会带着空 project 发请求，
+    // 上游回报 403 SUBSCRIPTION_REQUIRED（不是账号没订阅）。
+    info.project_id
+        .get_or_insert_with(|| ANTIGRAVITY_DEFAULT_PROJECT.to_string());
     Ok(info)
 }
 

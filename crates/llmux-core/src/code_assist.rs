@@ -14,7 +14,7 @@ use sqlx::SqlitePool;
 use std::collections::BTreeMap;
 
 use crate::adapters::{Account, ProviderRequest};
-use crate::gemini_auth::{self, ANTIGRAVITY_BASE, ANTIGRAVITY_USER_AGENT};
+use crate::gemini_auth::{self, ANTIGRAVITY_BASE, ANTIGRAVITY_DEFAULT_PROJECT, ANTIGRAVITY_USER_AGENT};
 
 /// 会话标识按模型 + 请求体稳定派生，而不是每次随机：同一段对话的连续请求
 /// 落到同一个 cascade/session 上。没有会话存储也不影响单轮请求。
@@ -38,6 +38,11 @@ pub async fn build_request(
     stream: bool,
 ) -> Result<ProviderRequest> {
     let project = gemini_auth::ensure_project(pool, account.id, &account.api_key).await?;
+    let project = if project.trim().is_empty() {
+        ANTIGRAVITY_DEFAULT_PROJECT.to_string()
+    } else {
+        project
+    };
     let method = if stream {
         "streamGenerateContent?alt=sse"
     } else {
