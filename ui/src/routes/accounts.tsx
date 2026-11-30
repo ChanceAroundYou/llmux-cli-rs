@@ -29,6 +29,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { Dialog, ConfirmDialog } from '../components/Modal';
 import { CodexLoginDialog } from '../components/CodexLoginDialog';
+import { GeminiLoginDialog } from '../components/GeminiLoginDialog';
 import { CopyButton } from '../components/CopyButton';
 import { cn } from '../lib/utils';
 import { Button } from '@/components/ui/button';
@@ -38,23 +39,27 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 
 const PROTOCOLS = ['chat', 'responses', 'messages'] as const;
 type Protocol = typeof PROTOCOLS[number];
-type AccountCategory = 'custom' | 'codex' | 'zen';
-const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen'];
+type AccountCategory = 'custom' | 'codex' | 'zen' | 'gemini-pro';
+const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini-pro'];
 
-// 固定端点账户（只有 codex）的上游地址由代码决定
-// （`llmux_core::codex_compat::CODEX_BACKEND_BASE`），这里只是**展示**它，
+// 固定端点账户（codex / gemini-pro）的上游地址由代码决定
+// （`llmux_core::codex_compat::CODEX_BACKEND_BASE` /
+// `llmux_core::gemini_auth::CODE_ASSIST_BASE`），这里只是**展示**它，
 // 不是配置项 —— 提交时服务端会覆盖任何传入的端点。改地址只改 Rust 常量。
 // zen 是普通账户同形，地址账户自配（spec §7），不进这套。
 const CODEX_FIXED_ENDPOINT = 'https://chatgpt.com/backend-api/codex';
+const GEMINI_PRO_FIXED_ENDPOINT = 'https://cloudcode-pa.googleapis.com/v1internal';
+type FixedCategory = 'codex' | 'gemini-pro';
 
 /// 该类别是否属于「上游地址由代码钉死」。是则返回它的类别键（用于展示哪几个
 /// 协议 / 哪个地址），否则 null。
-const fixedEndpointCategory = (category: string): 'codex' | null =>
-  category === 'codex' ? 'codex' : null;
+const fixedEndpointCategory = (category: string): FixedCategory | null =>
+  category === 'codex' || category === 'gemini-pro' ? (category as FixedCategory) : null;
 
-/// 固定端点账户提交时的默认协议：codex 只有 responses，其余走用户选择。
+/// 固定端点账户提交时的默认协议：codex 只有 responses，gemini-pro 只有 chat，
+/// 其余走用户选择。
 const defaultProtocolFor = (category: string, fallback: string): string =>
-  category === 'codex' ? 'responses' : fallback;
+  category === 'codex' ? 'responses' : category === 'gemini-pro' ? 'chat' : fallback;
 
 // 需要网页登录凭据（Cookie/Token）而非 API Key 的余额查询类型。
 const COOKIE_KINDS = ['copilot', 'commandcode', 'opencode', 'opencode-go', 'opencode-zen', 'deepseek', 'chatgpt', 'openai', 'bailian', 'newapi'];
@@ -378,14 +383,14 @@ function t_balanceHint(): string {
   return '余额未查询';
 }
 
-/// 固定端点账户（只有 codex）的只读端点展示 —— 与其摆三个可编辑输入框，
+/// 固定端点账户的只读端点展示 —— 与其摆三个可编辑输入框，
 /// 不如直说「地址是内置的」。服务端在创建/更新时也会把端点覆盖成同一个值
 /// （见 `routes/accounts.rs::pin_fixed_endpoints`）。
 ///
-/// codex 只列 responses（它的后端只有那一种形状）。
-function FixedEndpointNotice({ label, category }: { label: string; category: 'codex' }) {
-  const base = CODEX_FIXED_ENDPOINT;
-  const protocols = ['responses'];
+/// codex 只列 responses，gemini-pro（Code Assist）只列 chat。
+function FixedEndpointNotice({ label, category }: { label: string; category: FixedCategory }) {
+  const base = category === 'codex' ? CODEX_FIXED_ENDPOINT : GEMINI_PRO_FIXED_ENDPOINT;
+  const protocols = category === 'codex' ? ['responses'] : ['chat'];
   return (
     <div className="space-y-1.5 border-t border-border pt-3">
       <label className="text-xs font-bold text-muted-foreground uppercase">{label}</label>
@@ -492,6 +497,8 @@ export default function Accounts() {
   const [accountToDelete, setAccountToDelete] = useState<{ id: number; name: string } | null>(null);
   // Codex 设备码登录：非 null 即对话框打开，值是目标账户。
   const [codexLoginAccount, setCodexLoginAccount] = useState<{ id: number; alias: string } | null>(null);
+  // Google AI Pro 的授权码登录 / oauth_creds.json 导入：非 null 即对话框打开。
+  const [geminiLoginAccount, setGeminiLoginAccount] = useState<{ id: number; alias: string } | null>(null);
   const [isValidating, setIsValidating] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [visibleKeyId, setVisibleKeyId] = useState<number | null>(null);
@@ -588,7 +595,7 @@ export default function Accounts() {
     return [...new Set([...distinctUrls, ...own])];
   }, [distinctUrls, editingAccount]);
 
-  // 固定端点账户（只有 codex）的地址由后端钉死：表单里没有可配的端点，
+  // 固定端点账户（codex / gemini-pro）的地址由后端钉死：表单里没有可配的端点，
   // 所以也不该报「至少要启用一个端点」——那条规则只对 custom 账户成立。
   const formFixedCategory = fixedEndpointCategory(formData.category);
   const formEnabledProtocols = PROTOCOLS.filter(p => formEnabled[p]);
@@ -623,7 +630,7 @@ export default function Accounts() {
         alias: formData.alias,
         provider_id: 'custom',
         category: formData.category,
-        ...(formData.category === 'codex' ? {} : { api_key: formData.api_key }),
+        ...(formFixedCategory ? {} : { api_key: formData.api_key }),
         // 固定端点账户传 null，让服务端钉死（传什么都不生效）。
         chat_endpoint: !formFixedCategory && formEnabled.chat ? formData.chat_endpoint.trim() || null : null,
         responses_endpoint: !formFixedCategory && formEnabled.responses ? formData.responses_endpoint.trim() || null : null,
@@ -634,12 +641,15 @@ export default function Accounts() {
         openai_compatible: 0,
       });
       setIsModalOpen(false);
+      setEditingAccount(null);
       setFormData({ alias: '', category: 'custom', api_key: '', chat_endpoint: '', responses_endpoint: '', messages_endpoint: '', default_protocol: '', balance_provider: '', balance_auth: '' });
       setFormEnabled({ chat: false, responses: false, messages: false });
       setFormShowKey(false);
-      if (formData.category === 'codex') {
+      if (formData.category === 'codex' || formData.category === 'gemini-pro') {
         const createdAccount = accounts.find(account => account.id === created);
-        setCodexLoginAccount({ id: created, alias: createdAccount?.alias ?? formData.alias });
+        const createdLogin = { id: created, alias: createdAccount?.alias ?? formData.alias };
+        if (formData.category === 'codex') setCodexLoginAccount(createdLogin);
+        else setGeminiLoginAccount(createdLogin);
       }
     } catch (err: any) {
       setValidationError(err.message || "Validation failed");
@@ -671,6 +681,7 @@ export default function Accounts() {
     });
     setIsEditOpen(true);
     setCodexLoginAccount(null);
+    setGeminiLoginAccount(null);
   };
 
   const handleEditSubmit = async (e: React.FormEvent) => {
@@ -697,7 +708,7 @@ export default function Accounts() {
       };
       // 凭据只在填入且类型匹配时提交；留空 = 不修改已有值。
       if (editData.balance_auth && COOKIE_KINDS.includes(editData.balance_provider)) payload.balance_auth = editData.balance_auth;
-      if (editData.api_key && editData.category !== 'codex') payload.api_key = editData.api_key;
+      if (editData.api_key && !editFixedCategory) payload.api_key = editData.api_key;
       await updateAccount(editingAccount.id, payload);
       // 余额配置可能变了：清掉旧的"不支持"标记与旧结果，让刷新按钮重新出现
       const updatedId = editingAccount.id;
@@ -816,6 +827,11 @@ export default function Accounts() {
                       {acc.codex_configured ? t('accounts.codexConfigured') : t('accounts.codexNotConfigured')}
                     </span>
                   )}
+                  {acc.category === 'gemini-pro' && (
+                    <span className={acc.gemini_configured ? "text-success text-xs" : "text-warning text-xs"}>
+                      {acc.gemini_configured ? t('accounts.geminiConfigured') : t('accounts.geminiNotConfigured')}
+                    </span>
+                  )}
                   <Button variant="ghost" size="icon" onClick={() => openEdit(acc)} className="text-warning hover:text-warning hover:bg-warning/10" title="Edit account"><Pencil size={16} /></Button>
                   <Button variant="ghost" size="icon" onClick={() => toggleActive(acc.id, acc.is_active)} className={acc.is_active === 1 ? "text-success hover:text-success hover:bg-success/10" : "text-muted-foreground/40 hover:text-muted-foreground hover:bg-muted"} title={acc.is_active === 1 ? t('common.online') : t('accounts.offline')}><Power size={16} /></Button>
                   <Button variant="ghost" size="icon" onClick={() => setAccountToDelete({ id: acc.id, name: acc.alias })} className="text-destructive hover:text-destructive hover:bg-destructive/10"><Trash2 size={16} /></Button>
@@ -866,7 +882,7 @@ export default function Accounts() {
                 {ACCOUNT_CATEGORIES.map(category => <option key={category} value={category}>{t(`accounts.categoryOptions.${category}`, category)}</option>)}
               </select>
             </div>
-            {formData.category !== 'codex' && (
+            {!formFixedCategory && (
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.apiKey')}</label>
                 <div className="relative">
@@ -890,13 +906,17 @@ export default function Accounts() {
               </div>
             )}
 
-            {formData.category === 'codex' && (
+            {formFixedCategory && (
               <div className="flex items-center justify-between rounded-md border border-border p-3">
-                <span className="text-xs text-muted-foreground">{t('accounts.codexNotConfigured')}</span>
-                <Button type="submit" size="sm" disabled={isValidating}>
-                  <LogIn size={14} />
-                  {t('codex.login.start')}
-                </Button>
+                <span className="text-xs text-muted-foreground">
+                  {t(formFixedCategory === 'codex' ? 'accounts.codexNotConfigured' : 'accounts.geminiNotConfigured')}
+                </span>
+                {formFixedCategory === 'codex' && (
+                  <Button type="submit" size="sm" disabled={isValidating}>
+                    <LogIn size={14} />
+                    {t('codex.login.start')}
+                  </Button>
+                )}
               </div>
             )}
 
@@ -1056,7 +1076,7 @@ export default function Accounts() {
                 {ACCOUNT_CATEGORIES.map(category => <option key={category} value={category}>{t(`accounts.categoryOptions.${category}`, category)}</option>)}
               </select>
             </div>
-            {editData.category !== 'codex' && (
+            {!editFixedCategory && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold text-muted-foreground uppercase">API Key</label>
@@ -1091,10 +1111,28 @@ export default function Accounts() {
                 <Button type="button" variant="outline" size="sm" onClick={() => {
                   if (!editingAccount) return;
                   setIsEditOpen(false);
+                  setGeminiLoginAccount(null);
                   setCodexLoginAccount({ id: editingAccount.id, alias: editData.alias });
                 }}>
                   <LogIn size={14} />
                   {t('codex.login.title')}
+                </Button>
+              </div>
+            )}
+
+            {editData.category === 'gemini-pro' && (
+              <div className="flex items-center justify-between rounded-md border border-border p-3">
+                <span className="text-xs text-muted-foreground">
+                  {editingAccount?.gemini_configured ? t('accounts.geminiConfigured') : t('accounts.geminiNotConfigured')}
+                </span>
+                <Button type="button" variant="outline" size="sm" onClick={() => {
+                  if (!editingAccount) return;
+                  setIsEditOpen(false);
+                  setCodexLoginAccount(null);
+                  setGeminiLoginAccount({ id: editingAccount.id, alias: editData.alias });
+                }}>
+                  <LogIn size={14} />
+                  {t('geminiPro.login.title')}
                 </Button>
               </div>
             )}
@@ -1275,6 +1313,20 @@ export default function Accounts() {
         account={codexLoginAccount}
         onSignedIn={() => {
           // 新凭据进了库，账户卡和模型列表都要重读，否则界面还按「未配置凭据」说话。
+          void fetchAccounts(true);
+          void fetchModels(true);
+        }}
+      />
+
+      <GeminiLoginDialog
+        isOpen={geminiLoginAccount !== null && !isEditOpen}
+        onClose={() => {
+          setGeminiLoginAccount(null);
+          if (editingAccount) setIsEditOpen(true);
+        }}
+        account={geminiLoginAccount}
+        onSignedIn={() => {
+          // 登录/导入成功后立即刷新，账户卡上的「未登录」标记和模型列表才会消失。
           void fetchAccounts(true);
           void fetchModels(true);
         }}

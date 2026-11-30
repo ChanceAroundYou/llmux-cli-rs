@@ -335,10 +335,13 @@
     "categoryOptions": {
       "custom": "自定义",
       "codex": "Codex",
-      "zen": "Zen"
+      "zen": "Zen",
+      "gemini-pro": "Google AI Pro（Gemini）"
     },
     "codexConfigured": "已登录",
     "codexNotConfigured": "Codex 还没登录",
+    "geminiConfigured": "已登录",
+    "geminiNotConfigured": "Google AI Pro 还没登录",
     "apiKey": "API Key",
     "baseUrl": "Base URL",
     "noAccounts": "暂无账户配置",
@@ -396,6 +399,7 @@
   "models": {
     "title": "模型管理",
     "subtitle": "查看可用模型并管理自定义别名。",
+    "fixedProtocolHint": "{{category}} 账户只支持 {{protocol}} 协议（上游地址由后端固定），不能修改。",
     "contextLength": "上下文长度",
     "cachedAt": " · 缓存于 {{time}}",
     "aliasSection": "模型别名",
@@ -601,6 +605,45 @@
       "models": "可加载模型 {{count}} 个",
       "failed": "登录没完成",
       "caution": "只授权你自己刚发起的这次登录：如果这个码是别人或某个网页给你的，取消。"
+    }
+  },
+  "geminiPro": {
+    "login": {
+      "title": "Google AI Pro 登录",
+      "description": "用 Google AI Pro 订阅通过 Code Assist 接入：打开授权页把授权码贴回来，或直接导入已有的 oauth_creds.json。",
+      "tabCode": "授权码登录",
+      "tabImport": "导入凭据",
+      "stepHint": "① 点「发起登录」并打开授权页 ② 在浏览器确认后把授权码贴到下面 ③ 保持此窗口打开，等 llmux 完成登录",
+      "start": "发起登录",
+      "starting": "正在向 Code Assist 申请授权…",
+      "restart": "重新发起",
+      "cancel": "取消",
+      "close": "关闭",
+      "authUrl": "授权页",
+      "openPage": "打开授权页",
+      "state": "State",
+      "statePlaceholder": "由登录会话自动填充",
+      "stateHint": "已自动填入；若下面粘贴的是完整回调 URL，会用 URL 里的 state。",
+      "code": "授权码（或完整回调 URL）",
+      "codePlaceholder": "粘贴浏览器里显示的授权码",
+      "submit": "完成登录",
+      "refresh": "刷新状态",
+      "expiresIn": "会话剩余 {{seconds}} 秒",
+      "status": {
+        "pending": "等待授权码",
+        "authorizing": "正在用授权码换取凭据…",
+        "completed": "已登录",
+        "failed": "登录失败"
+      },
+      "completed": "登录完成",
+      "identity": "邮箱 {{email}} · 套餐 {{plan}} · 项目 {{project}}",
+      "models": "可加载模型 {{count}} 个",
+      "failed": "登录没完成",
+      "importHint": "粘贴 ~/.gemini/oauth_creds.json 的内容。llmux 会加密存到该账户上，不需要填 API Key。",
+      "importPlaceholder": "{ \"access_token\": \"...\", \"refresh_token\": \"...\", ... }",
+      "importSubmit": "导入凭据",
+      "importCompleted": "凭据导入成功",
+      "caution": "只授权你自己刚发起的这次登录，不要粘贴别人给的凭据或授权码。"
     }
   }
 }

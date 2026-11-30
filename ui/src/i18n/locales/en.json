@@ -333,10 +333,13 @@
     "categoryOptions": {
       "custom": "Custom",
       "codex": "Codex",
-      "zen": "Zen"
+      "zen": "Zen",
+      "gemini-pro": "Google AI Pro (Gemini)"
     },
     "codexConfigured": "signed in",
     "codexNotConfigured": "Codex sign-in required",
+    "geminiConfigured": "signed in",
+    "geminiNotConfigured": "Google AI Pro sign-in required",
     "apiKey": "API Key",
     "baseUrl": "Base URL",
     "noAccounts": "No accounts configured",
@@ -394,6 +397,7 @@
   "models": {
     "title": "Model Management",
     "subtitle": "Explore available models and manage custom aliases.",
+    "fixedProtocolHint": "{{category}} accounts only support {{protocol}} (upstream endpoint is fixed by the backend), so this cannot be changed.",
     "contextLength": "Context length",
     "cachedAt": " · Cached at {{time}}",
     "aliasSection": "Model Aliases",
@@ -600,6 +604,45 @@
       "models": "{{count}} models loadable",
       "failed": "Sign-in did not complete",
       "caution": "Only approve a login you just started yourself. If someone else or a web page gave you this code, cancel."
+    }
+  },
+  "geminiPro": {
+    "login": {
+      "title": "Google AI Pro sign-in",
+      "description": "Use your Google AI Pro subscription through Code Assist: open the authorization page, paste the code back, or import an existing oauth_creds.json.",
+      "tabCode": "Authorization code",
+      "tabImport": "Import credentials",
+      "stepHint": "① Click Start login and open the authorization page ② Confirm in the browser and paste the code below ③ Keep this dialog open until llmux finishes",
+      "start": "Start login",
+      "starting": "Requesting authorization from Code Assist…",
+      "restart": "Start again",
+      "cancel": "Cancel",
+      "close": "Close",
+      "authUrl": "Authorization page",
+      "openPage": "Open the authorization page",
+      "state": "State",
+      "statePlaceholder": "Filled from the login session",
+      "stateHint": "Included automatically. If you paste a full callback URL below, its state is used too.",
+      "code": "Authorization code (or full callback URL)",
+      "codePlaceholder": "Paste the code shown in the browser",
+      "submit": "Complete sign-in",
+      "refresh": "Refresh status",
+      "expiresIn": "Session expires in {{seconds}}s",
+      "status": {
+        "pending": "Waiting for the code",
+        "authorizing": "Exchanging the code for credentials…",
+        "completed": "Signed in",
+        "failed": "Sign-in failed"
+      },
+      "completed": "Signed in",
+      "identity": "{{email}} · plan {{plan}} · project {{project}}",
+      "models": "{{count}} models loadable",
+      "failed": "Sign-in did not complete",
+      "importHint": "Paste the contents of ~/.gemini/oauth_creds.json. llmux stores it encrypted on this account; no API key is needed.",
+      "importPlaceholder": "{ \"access_token\": \"...\", \"refresh_token\": \"...\", ... }",
+      "importSubmit": "Import credentials",
+      "importCompleted": "Credentials imported",
+      "caution": "Only approve a login you just started yourself. Never paste credentials or codes from someone else."
     }
   }
 }

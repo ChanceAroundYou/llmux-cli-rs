@@ -55,10 +55,13 @@ const supports = (acc: any, proto: string) =>
   : proto === 'responses' ? !!acc.responses_endpoint
   : !!acc.messages_endpoint;
 
-/// codex 账户只有 responses 一种形状（上游是固定的 `…/backend-api/codex`），
-/// 它的下游协议不是可选项 —— `supports` 会照端点字段回答，而 codex 账户的
-/// 端点由后端钉死，所以这里单独判：别让表单给出一个存不下来的选择。
-const isCodexAccount = (acc: any) => acc?.category === 'codex';
+/// 固定端点账户的下游协议不是可选项 —— `supports` 会照端点字段回答，而这些账户的
+/// 端点由后端钉死（codex → responses，gemini-pro / Code Assist → chat），
+/// 所以这里单独判：别让表单给出一个存不下来的选择。混合绑定时返回 null。
+const fixedProtocolFor = (acc: any): 'chat' | 'responses' | null =>
+  acc?.category === 'codex' ? 'responses'
+  : acc?.category === 'gemini-pro' ? 'chat'
+  : null;
 
 type TestScope = 'aliases' | 'aggregates' | 'models';
 type QueueStatus = { isRunning: boolean; current: number; total: number; progress: number };
@@ -143,10 +146,11 @@ export default function Models() {
   const [targetFilter, setTargetFilter] = useState('');
   const [targetOpen, setTargetOpen] = useState(false);
   const [aliasForm, setAliasForm] = useState({ alias: '', target: '', provider: '', selectedAccountIds: [] as number[], preferredAccountId: null as number | null, downstreamMode: 'chat' as string, firstByteTimeoutSecs: null as number | null });
-  // 选中的账户全是 codex → 下游协议只能是 responses，选择器改为只读展示。
-  const aliasBoundCodex = aliasForm.selectedAccountIds.length > 0
-    && aliasForm.selectedAccountIds.every(id => isCodexAccount(safeAccounts.find(a => a.id === id)));
-  const aliasDownstreamMode = aliasBoundCodex ? 'responses' : (aliasForm.downstreamMode || 'default');
+  // 选中的账户都是同一种固定端点账户 → 下游协议唯一，选择器改为只读展示。
+  const selectedFixedProtocols = aliasForm.selectedAccountIds.map(id => fixedProtocolFor(safeAccounts.find(a => a.id === id)));
+  const aliasFixedProtocol = selectedFixedProtocols.length > 0 && selectedFixedProtocols.every(p => p === selectedFixedProtocols[0])
+    ? selectedFixedProtocols[0] : null;
+  const aliasDownstreamMode = aliasFixedProtocol ?? (aliasForm.downstreamMode || 'default');
   // 提交时若强制模式选中了不支持的账户，提示并高亮
   const [aliasModeNotice, setAliasModeNotice] = useState<string | null>(null);
   // 测速/健康按账户隔离：key = accountId:modelId（避免同名模型互串）
@@ -1355,10 +1359,15 @@ export default function Models() {
           </div>
           <div className="space-y-1.5 border-t border-border pt-3">
             <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.downstreamMode')}</label>
-            {aliasBoundCodex ? (
+            {aliasFixedProtocol ? (
               <>
-                <p className="text-xs font-mono text-muted-foreground">responses</p>
-                <p className="text-xs text-muted-foreground">codex 账户只有 responses 一种协议（上游地址由后端固定），此项不可选。</p>
+                <p className="text-xs font-mono text-muted-foreground">{aliasFixedProtocol}</p>
+                <p className="text-xs text-muted-foreground">
+                  {t('models.fixedProtocolHint', {
+                    category: t(`accounts.categoryOptions.${aliasFixedProtocol === 'chat' ? 'gemini-pro' : 'codex'}`),
+                    protocol: aliasFixedProtocol,
+                  })}
+                </p>
               </>
             ) : (
               <>
