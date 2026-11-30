@@ -1,4 +1,5 @@
 pub mod anthropic_openai;
+pub mod gemini_openai;
 pub mod openai_anthropic;
 pub mod responses;
 

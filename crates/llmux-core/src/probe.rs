@@ -424,6 +424,34 @@ async fn native_probe(
         first_byte_timeout_secs: None,
             },
         )
+    } else if crate::adapters::is_gemini_pro(account) {
+        // Code Assist 需要 `project` 才能 generateContent，而探针拿不到 DB。
+        // 用 `loadCodeAssist` 验证 OAuth token 与私有后端可达：200 且带项目/tier
+        // 即视为账户可用；模型本身是否可用由真实流量决定（静态目录已按 CLI 版本镜像）。
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        headers.insert(
+            "authorization".to_string(),
+            format!("Bearer {}", account.api_key),
+        );
+        (
+            Protocol::Chat,
+            ProviderRequest {
+                method: "POST".to_string(),
+                url: format!("{}:loadCodeAssist", crate::gemini_auth::CODE_ASSIST_BASE),
+                headers,
+                body: json!({
+                    "metadata": {
+                        "ideType": "IDE_UNSPECIFIED",
+                        "platform": "PLATFORM_UNSPECIFIED",
+                        "pluginType": "GEMINI"
+                    }
+                }),
+                effort: Default::default(),
+                max_tokens: Default::default(),
+                first_byte_timeout_secs: None,
+            },
+        )
     } else {
         let base = account
             .base_url

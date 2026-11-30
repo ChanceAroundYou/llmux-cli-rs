@@ -35,7 +35,7 @@ pub const MAX_FIRST_BYTE_TIMEOUT_SECS: u64 = 600;
 /// 任何运行时可断言的痕迹）。
 const TCP_USER_TIMEOUT: Option<std::time::Duration> = None;
 
-fn get_client() -> &'static reqwest::Client {
+pub(crate) fn get_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -802,6 +802,14 @@ fn json_headers() -> BTreeMap<String, String> {
 /// 三处调用点（base 覆盖 / 头注入 / payload 预处理）共用这一个判据，别各写各的。
 pub fn is_codex_native(account: &Account) -> bool {
     account.category == "codex"
+}
+
+/// Google AI Pro（Gemini CLI 订阅）账户的唯一判据。
+///
+/// 与 codex 一样，`provider_id` 只是身份；**原生行为只认 category**。
+/// 所有固定端点、OAuth Bearer、CA 请求包装都必须走这一处。
+pub fn is_gemini_pro(account: &Account) -> bool {
+    account.category == "gemini-pro"
 }
 
 /// zen 原生账户判定：`category=zen`。唯一门（spec §2）—— 不嗅 URL、不分模型、

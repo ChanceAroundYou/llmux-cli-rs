@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Persisted account category. Keep in sync with the closed values accepted by the API.
-pub const ACCOUNT_CATEGORIES: [&str; 3] = ["custom", "codex", "zen"];
+pub const ACCOUNT_CATEGORIES: [&str; 4] = ["custom", "codex", "zen", "gemini-pro"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, PartialEq)]
 pub struct Account {

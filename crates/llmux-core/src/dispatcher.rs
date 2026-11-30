@@ -422,7 +422,7 @@ pub fn resolve_provider_type(provider_type: Option<&str>, provider_id: &str) -> 
     match raw {
         "openai" => "openai".to_string(),
         "anthropic" | "custom-anthropic" | "claude-native" => "anthropic".to_string(),
-        "gemini" => "gemini".to_string(),
+        "gemini" | "gemini-pro" => "gemini".to_string(),
         "custom" | "poe" | "claude" | "qwen" | "deepseek" | "kimi" | "moonshot" | "step" => {
             "custom".to_string()
         }

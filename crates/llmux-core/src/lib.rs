@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod aggregate;
 pub mod balance;
+pub mod code_assist;
 pub mod codex_auth;
 pub mod codex_compat;
 pub mod codex_device;
@@ -10,6 +11,9 @@ pub mod crypto;
 pub mod db;
 pub mod dispatcher;
 pub mod export_import;
+pub mod gemini_auth;
+pub mod gemini_catalog;
+pub mod gemini_login;
 pub mod max_tokens;
 pub mod models;
 pub mod perf;

@@ -81,7 +81,7 @@ async fn init_db_creates_fresh_schema_and_seed_providers() {
         .unwrap();
     assert_eq!(
         provider_ids,
-        vec!["anthropic", "custom-anthropic", "gemini", "openai"]
+        vec!["anthropic", "custom-anthropic", "gemini", "gemini-pro", "openai"]
     );
 
     let cache_read_column: String = sqlx::query_scalar(

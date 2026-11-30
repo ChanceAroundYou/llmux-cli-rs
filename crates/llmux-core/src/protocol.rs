@@ -70,6 +70,16 @@ pub fn endpoint_for(a: &Account, p: Protocol) -> Option<&str> {
     if a.category.as_str() == "codex" && p != Protocol::Messages {
         return Some(crate::codex_compat::CODEX_BACKEND_BASE);
     }
+    // Google AI Pro 的额度在 Code Assist 私有后端，且只接受 Gemini
+    // `generateContent` 形状。这里只声明「Chat 可用」，实际 URL/body 由
+    // `code_assist::build_request`（异步读取 project）构造 —— 不要让旧的
+    // base_url 把请求拼到不存在的 `/chat/completions`。
+    if crate::adapters::is_gemini_pro(a) {
+        return match p {
+            Protocol::Chat => Some(crate::gemini_auth::CODE_ASSIST_BASE),
+            _ => None,
+        };
+    }
     // Since 0012 every write keeps base_url = chat_endpoint, so base_url is the
     // chat source of truth; chat_endpoint remains as legacy-compat fallback
     // (e.g. clients explicitly clearing base_url while keeping chat_endpoint).
@@ -107,6 +117,9 @@ pub fn target_protocol(
     // 拼 `/chat/completions` 只会 404。所以别名把 upstream_api 配成 /chat 时
     // **不能照办** —— 否则配置一错，路由就静默拼出一个不存在的路径。
     // 放在最前面：任何 mode（含 forced）都不例外，配置对 codex 不再有影响。
+    if crate::adapters::is_gemini_pro(account) {
+        return Protocol::Chat;
+    }
     if crate::adapters::is_codex_native(account) {
         return Protocol::Responses;
     }
