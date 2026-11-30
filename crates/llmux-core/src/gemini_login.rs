@@ -1,10 +1,9 @@
-//! Gemini CLI（Google 账号）授权码 + PKCE 登录的纯协议部分。
+//! Antigravity（Google 账号）授权码 + PKCE 登录的纯协议部分。
 //!
-//! 设备码流程对该 OAuth client 不可用（Google 返回 `invalid_client /
-//! Invalid client type`），所以远程 Web 界面用官方 `authWithUserCode` 的形状：
-//! 授权页 `redirect_uri=https://codeassist.google.com/authcode`，用户把授权码
-//! 粘回来，服务端用 PKCE verifier 换 token。verifier 只存在服务端内存，
-//! 不落盘、不回显。
+//! 远程 Web 界面用安装型应用的 `http://localhost:51121/oauth-callback` 回调：
+//! 浏览器落不到服务器上也没关系 —— 页面打不开时复制地址栏整条 URL 粘回来，
+//! 服务端从 `code`/`state` 查询参数里取值。PKCE verifier 只存在服务端内存，
+//! 不落盘、不回显。设备码流程对该 OAuth client 不可用。
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -141,7 +140,6 @@ pub async fn exchange_code(code: &str, verifier: &str) -> Result<GeminiCreds> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use sha2::{Digest, Sha256};
 
     #[test]
@@ -157,7 +155,7 @@ mod tests {
     fn auth_url_has_required_oauth_params() {
         let url = build_auth_url("st", "ch");
         assert!(url.starts_with(AUTH_URL));
-        assert!(url.contains("redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("access_type=offline"));
         assert!(url.contains("state=st"));
@@ -167,7 +165,7 @@ mod tests {
     fn accepts_bare_code_or_full_callback_url() {
         assert_eq!(extract_code_and_state(" 4/abc "), ("4/abc".to_string(), None));
         let (code, state) = extract_code_and_state(
-            "https://codeassist.google.com/authcode?code=4%2Fxyz&state=abc",
+            "http://localhost:51121/oauth-callback?code=4%2Fxyz&state=abc",
         );
         assert_eq!(code, "4/xyz");
         assert_eq!(state.as_deref(), Some("abc"));

@@ -804,7 +804,7 @@ pub fn is_codex_native(account: &Account) -> bool {
     account.category == "codex"
 }
 
-/// Google AI Pro（Gemini CLI 订阅）账户的唯一判据。
+/// Google AI Pro（Antigravity 订阅）账户的唯一判据。
 ///
 /// 与 codex 一样，`provider_id` 只是身份；**原生行为只认 category**。
 /// 所有固定端点、OAuth Bearer、CA 请求包装都必须走这一处。

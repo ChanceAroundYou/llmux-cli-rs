@@ -70,13 +70,13 @@ pub fn endpoint_for(a: &Account, p: Protocol) -> Option<&str> {
     if a.category.as_str() == "codex" && p != Protocol::Messages {
         return Some(crate::codex_compat::CODEX_BACKEND_BASE);
     }
-    // Google AI Pro 的额度在 Code Assist 私有后端，且只接受 Gemini
+    // Google AI Pro 的额度在 Antigravity 通道，且只接受 Gemini
     // `generateContent` 形状。这里只声明「Chat 可用」，实际 URL/body 由
     // `code_assist::build_request`（异步读取 project）构造 —— 不要让旧的
     // base_url 把请求拼到不存在的 `/chat/completions`。
     if crate::adapters::is_gemini_pro(a) {
         return match p {
-            Protocol::Chat => Some(crate::gemini_auth::CODE_ASSIST_BASE),
+            Protocol::Chat => Some(crate::gemini_auth::ANTIGRAVITY_BASE),
             _ => None,
         };
     }

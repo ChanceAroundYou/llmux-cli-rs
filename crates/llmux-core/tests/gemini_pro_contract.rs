@@ -42,14 +42,14 @@ fn gemini_pro_is_chat_only_and_ignores_stale_base_url() {
     );
     assert_eq!(
         endpoint_for(&a, Protocol::Chat),
-        Some(llmux_core::gemini_auth::CODE_ASSIST_BASE)
+        Some("https://daily-cloudcode-pa.googleapis.com/v1internal")
     );
     assert_eq!(endpoint_for(&a, Protocol::Responses), None);
     assert_eq!(endpoint_for(&a, Protocol::Messages), None);
 }
 
 #[tokio::test]
-async fn code_assist_request_wraps_gemini_body_with_project_and_bearer() {
+async fn antigravity_request_wraps_gemini_body_with_agent_identity() {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     llmux_core::db::init_db(&pool).await.unwrap();
     sqlx::query(
@@ -64,39 +64,45 @@ async fn code_assist_request_wraps_gemini_body_with_project_and_bearer() {
     let gemini_body = serde_json::json!({
         "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
     });
-    let req = llmux_core::code_assist::build_request(
-        &pool,
-        &account,
-        "gemini-3-pro-preview",
-        &gemini_body,
-        false,
-    )
-    .await
-    .unwrap();
+    let model = "gemini-4-neon";
+    let req = llmux_core::code_assist::build_request(&pool, &account, model, &gemini_body, false)
+        .await
+        .unwrap();
     assert_eq!(
         req.url,
-        "https://cloudcode-pa.googleapis.com/v1internal:generateContent"
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
     );
     assert_eq!(
         req.headers.get("authorization").map(String::as_str),
         Some("Bearer access-token")
     );
-    assert_eq!(req.body["model"], "gemini-3-pro-preview");
+    assert_eq!(
+        req.headers.get("user-agent").map(String::as_str),
+        Some(llmux_core::gemini_auth::ANTIGRAVITY_USER_AGENT)
+    );
+    assert_eq!(req.body["model"], model);
     assert_eq!(req.body["project"], "proj-1");
-    assert_eq!(req.body["request"], gemini_body);
-    assert!(req.body["user_prompt_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(req.body["userAgent"], "antigravity");
+    assert_eq!(req.body["requestType"], "agent");
+    assert_eq!(req.body["request"]["contents"], gemini_body["contents"]);
+    assert_eq!(
+        req.body["request"]["labels"]["model_enum"],
+        "MODEL_PLACEHOLDER_M319"
+    );
+    assert!(req.body["request"]["sessionId"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(req.body["requestId"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("agent/")));
+    assert!(req.body.get("user_prompt_id").is_none());
 
-    let stream = llmux_core::code_assist::build_request(
-        &pool,
-        &account,
-        "gemini-3-pro-preview",
-        &gemini_body,
-        true,
-    )
-    .await
-    .unwrap();
+    let stream = llmux_core::code_assist::build_request(&pool, &account, model, &gemini_body, true)
+        .await
+        .unwrap();
     assert_eq!(
         stream.url,
-        "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
     );
+    assert_eq!(stream.body["requestType"], "agent");
 }

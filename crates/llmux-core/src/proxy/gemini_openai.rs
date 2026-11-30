@@ -1,6 +1,6 @@
 //! OpenAI Chat ⇄ Gemini `generateContent` 转换。
 //!
-//! 仅用于 `category=gemini-pro` 的账户：这类账户的额度在 Code Assist 私有
+//! 仅用于 `category=gemini-pro` 的账户：这类账户的额度在 Antigravity 私有
 //! 后端，不能走 `generativelanguage.googleapis.com` 的 OpenAI 兼容端点。
 //! 因此把 Chat 请求转成 Gemini 原生 body，再由 `code_assist::build_request`
 //! 包装后发往私有后端；回程反向转换为 Chat / Chat streaming。
@@ -437,7 +437,7 @@ mod tests {
             "tools": [{"type": "function", "function": {"name": "f", "description": "d"}}],
             "tool_choice": {"type": "function", "function": {"name": "f"}}
         });
-        let g = chat_to_gemini(&body, "gemini-3-pro-preview");
+        let g = chat_to_gemini(&body, "gemini-4-neon");
         assert_eq!(g["systemInstruction"]["parts"][0]["text"], "be terse");
         assert_eq!(g["contents"][0]["role"], "user");
         assert_eq!(g["contents"][1]["parts"][0]["functionCall"]["name"], "f");

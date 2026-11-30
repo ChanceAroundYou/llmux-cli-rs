@@ -1,26 +1,21 @@
-//! Code Assist 账户可用的静态模型目录。
+//! Antigravity 账户可用的静态模型目录。
 //!
-//! Gemini CLI 的模型清单来自内置 `defaultModelConfigs.ts`，Code Assist 私有
-//! 端点没有公开的模型列表 API；因此这里镜像当前版本的主流模型 id。每次同步
-//! Gemini CLI 版本时更新这份表并跑契约测试，别把它当“上游实时清单”。
+//! Antigravity 没有给第三方稳定消费的列模型接口；这里镜像官方模型文档 /
+//! 社区客户端 registry 的 Gemini 4 家族。每次上游模型换代时更新这份表并跑
+//! 契约测试，别把它当“上游实时清单”。Argon 于 2026-11-30 下线，不列入。
 
 use serde_json::{json, Value};
 
-/// 当前镜像的 Gemini CLI 版本日期（2026-11-30 查阅 main 分支）。
+/// 当前镜像的 Antigravity 模型日期（2026-11-30 查阅官方模型页）。
 pub const CATALOG_DATE: &str = "2026-11-30";
 
 pub const GEMINI_PRO_MODELS: &[&str] = &[
-    "gemini-3-pro-preview",
-    "gemini-3-flash-preview",
-    "gemini-3.1-pro-preview",
-    "gemini-3.1-pro-preview-customtools",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-4-neon",
+    "gemini-4-neon-xhigh",
+    "gemini-4-carbon",
+    "gemini-4-carbon-high",
+    "gemini-4-hydrogen",
+    "gemini-4-hydrogen-xhigh",
 ];
 
 /// 返回已经归一化的模型行，形状与 `normalize_model` 的产物一致。
@@ -48,6 +43,9 @@ mod tests {
     fn catalog_is_non_empty_and_normalized() {
         assert!(!CATALOG_DATE.is_empty());
         assert!(GEMINI_PRO_MODELS.len() >= 5);
+        assert!(GEMINI_PRO_MODELS.contains(&"gemini-4-neon"));
+        assert!(GEMINI_PRO_MODELS.contains(&"gemini-4-hydrogen-xhigh"));
+        assert!(!GEMINI_PRO_MODELS.iter().any(|id| id.contains("argon")));
         let rows = model_rows();
         assert_eq!(rows.len(), GEMINI_PRO_MODELS.len());
         for row in rows {

@@ -425,27 +425,30 @@ async fn native_probe(
             },
         )
     } else if crate::adapters::is_gemini_pro(account) {
-        // Code Assist 需要 `project` 才能 generateContent，而探针拿不到 DB。
-        // 用 `loadCodeAssist` 验证 OAuth token 与私有后端可达：200 且带项目/tier
-        // 即视为账户可用；模型本身是否可用由真实流量决定（静态目录已按 CLI 版本镜像）。
+        // Antigravity 也需要 `project` 才能 generateContent，而探针拿不到 DB。
+        // 用 `:loadCodeAssist` 验证 OAuth token 与 Antigravity 通道可达：200 且
+        // 带项目/tier 即视为账户可用；模型本身是否可用由真实流量决定。
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
         headers.insert(
             "authorization".to_string(),
             format!("Bearer {}", account.api_key),
         );
+        headers.insert(
+            "user-agent".to_string(),
+            crate::gemini_auth::ANTIGRAVITY_USER_AGENT.to_string(),
+        );
         (
             Protocol::Chat,
             ProviderRequest {
                 method: "POST".to_string(),
-                url: format!("{}:loadCodeAssist", crate::gemini_auth::CODE_ASSIST_BASE),
+                url: format!(
+                    "{}:loadCodeAssist",
+                    crate::gemini_auth::ANTIGRAVITY_BASE
+                ),
                 headers,
                 body: json!({
-                    "metadata": {
-                        "ideType": "IDE_UNSPECIFIED",
-                        "platform": "PLATFORM_UNSPECIFIED",
-                        "pluginType": "GEMINI"
-                    }
+                    "metadata": { "ideType": "ANTIGRAVITY" }
                 }),
                 effort: Default::default(),
                 max_tokens: Default::default(),

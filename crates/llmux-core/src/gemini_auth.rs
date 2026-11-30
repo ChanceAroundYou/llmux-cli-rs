@@ -1,14 +1,15 @@
-//! Google AI Pro（Gemini CLI 订阅）凭据生命周期。
+//! Google AI Pro（Antigravity 订阅）凭据生命周期。
 //!
-//! 凭据来自 Gemini CLI 的“Google 账号登录”：`oauth_creds.json` 形状是
-//! `{access_token, refresh_token, scope, token_type, expiry_date}`。本模块只负责
+//! 凭据来自 Antigravity 客户端的“使用 Google 登录”：OAuth JSON 形状是
+//! `{access_token, refresh_token, scope, token_type, expiry_date}`；Antigravity
+//! 自己的凭据文件把同一组字段放在 `token` 下，两种形状都接受。本模块只负责
 //! 解析/刷新/落库；登录交互在 `gemini_login.rs`，上游请求在 `code_assist.rs`。
 //!
 //! 存储约定（迁移 0040）：
 //! - `accounts.gemini_auth_json` 存**整份 JSON 的 AES-GCM 密文**；
 //! - `accounts.api_key` 同时加密保存 access_token（沿用现有账户加载路径，
 //!   传输层拿到的就是 `Account.api_key`，不需要扩展 `Account` 结构）；
-//! - `accounts.gemini_project` 存 Code Assist 的 `cloudaicompanionProject` 明文。
+//! - `accounts.gemini_project` 存 Antigravity 的 `cloudaicompanionProject` 明文。
 //!
 //! 两条凭据列必须一起更新；任何失败都保留旧值，绝不清空。
 
@@ -19,10 +20,10 @@ use sqlx::SqlitePool;
 
 use crate::crypto::{decrypt_api_key, encrypt_api_key};
 
-/// 公开的安装型应用 OAuth client（Gemini CLI 源码里的常量）。
-///
-/// Google 文档明确：安装型应用的 client secret 不作为秘密，因此这里保留默认值
-/// 以便开箱即用；需要替换时用环境变量覆盖，不把任何用户凭据写进代码。
+/// 公开的 Antigravity 安装型应用 OAuth client（CLIProxyAPI / 社区 Antigravity
+/// 客户端都在用的常量）。Google 文档明确：安装型应用的 client secret 不作为
+/// 秘密，因此这里保留默认值以便开箱即用；需要替换时用环境变量覆盖，不把任何
+/// 用户凭据写进代码。
 const DEFAULT_CLIENT_ID: &str =
     "";
 const DEFAULT_CLIENT_SECRET: &str = "";
@@ -30,12 +31,22 @@ const DEFAULT_CLIENT_SECRET: &str = "";
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
-pub const REDIRECT_URI: &str = "https://codeassist.google.com/authcode";
-pub const CODE_ASSIST_BASE: &str = "https://cloudcode-pa.googleapis.com/v1internal";
+/// 本机回环回调。浏览器打不开这个页面也没关系：复制地址栏整条 URL 粘回界面即可。
+pub const REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
+/// Antigravity 客户端实际使用的 v1internal 主机（不是已退役的 Gemini CLI 主机）。
+pub const ANTIGRAVITY_BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+/// 社区 Antigravity 代理实测可用的公开客户端身份；请求体里另有 `userAgent: antigravity`。
+pub const ANTIGRAVITY_USER_AGENT: &str =
+    "antigravity/cli/1.3.3 (aidev_client; os_type=linux; arch=amd64; cl=996823801; auth_method=consumer)";
+/// onboardUser / LRO 轮询沿用 Node 客户端的 `X-Goog-Api-Client`。
+pub const ANTIGRAVITY_GOOG_API_CLIENT: &str = "gl-node/22.21.1";
 pub const SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/aicode",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
 ];
 
 /// 提前 60 秒判过期，避免请求发出时刚好过期。
@@ -78,39 +89,40 @@ pub struct GeminiCreds {
 }
 
 impl GeminiCreds {
-    /// 接受 Gemini CLI 原始文件与我们的扩展字段；缺 refresh_token 直接拒绝，
-    /// 否则账户会在 access token 过期后永久锁死。
+    /// 接受 Antigravity 凭据文件（`token` 嵌套）与扁平 OAuth JSON，也兼容已有
+    /// 扩展字段；缺 refresh_token 直接拒绝，否则账户会在 access token 过期后
+    /// 永久锁死。
     pub fn from_json(text: &str) -> Result<Self> {
         let v: Value = serde_json::from_str(text).context("gemini oauth json is not valid JSON")?;
-        let access_token = v
-            .get("access_token")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let refresh_token = v
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let token = v.get("token").filter(|t| t.is_object());
+        let field = |name: &str| {
+            token
+                .and_then(|t| string_field(t, name))
+                .or_else(|| string_field(&v, name))
+                .unwrap_or_default()
+        };
+        let access_token = field("access_token").trim().to_string();
+        let refresh_token = field("refresh_token").trim().to_string();
         if access_token.is_empty() {
             return Err(anyhow!("gemini oauth json missing access_token"));
         }
         if refresh_token.is_empty() {
             return Err(anyhow!("gemini oauth json missing refresh_token"));
         }
-        let expiry_date = v.get("expiry_date").and_then(parse_i64);
+        let non_empty = |s: String| (!s.is_empty()).then_some(s);
+        let expiry_date = token
+            .and_then(|t| t.get("expiry").and_then(parse_i64))
+            .or_else(|| v.get("expiry_date").and_then(parse_i64));
         Ok(Self {
             access_token,
             refresh_token,
-            scope: string_field(&v, "scope"),
-            token_type: string_field(&v, "token_type"),
+            scope: non_empty(field("scope")),
+            token_type: non_empty(field("token_type")),
             expiry_date,
-            project_id: string_field(&v, "project_id"),
-            email: string_field(&v, "email"),
-            sub: string_field(&v, "sub"),
-            plan_label: string_field(&v, "plan_label"),
+            project_id: non_empty(field("project_id")),
+            email: non_empty(field("email")),
+            sub: non_empty(field("sub")),
+            plan_label: non_empty(field("plan_label")),
         })
     }
 
@@ -291,20 +303,15 @@ pub struct CodeAssistInfo {
     pub tier_name: Option<String>,
 }
 
-/// `loadCodeAssist`：拿项目 id 与套餐名。没有项目时按 Gemini CLI 的语义尝试 onboard。
+/// `loadCodeAssist`：拿项目 id 与套餐名。Antigravity 的 metadata 只能是
+/// `{"ideType":"ANTIGRAVITY"}`；Gemini CLI 的 IDE_UNSPECIFIED / GEMINI 形状
+/// 会被当成另一条已退役通道。没有项目时走 onboardUser 并轮询 LRO。
 pub async fn load_code_assist(access_token: &str, project_hint: &str) -> Result<CodeAssistInfo> {
     let client = crate::adapters::get_client();
-    let body = json!({
-        "cloudaicompanionProject": project_hint,
-        "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
-            "duetProject": project_hint,
-        }
-    });
+    let body = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
     let resp = client
-        .post(format!("{CODE_ASSIST_BASE}:loadCodeAssist"))
+        .post(format!("{}:loadCodeAssist", ANTIGRAVITY_BASE))
+        .header("user-agent", ANTIGRAVITY_USER_AGENT)
         .bearer_auth(access_token)
         .json(&body)
         .send()
@@ -338,7 +345,8 @@ pub async fn load_code_assist(access_token: &str, project_hint: &str) -> Result<
         return Ok(info);
     }
 
-    // 首次登录：按当前/允许的 tier 走 onboardUser，再轮询 LRO。
+    // 首次登录：按允许的 tier 走 onboardUser。Antigravity 的 LRO 用重复
+    // POST 推进（不是 GET operation 路径），字段是 snake_case。
     let tier = info
         .tier_id
         .clone()
@@ -346,49 +354,47 @@ pub async fn load_code_assist(access_token: &str, project_hint: &str) -> Result<
             value
                 .get("allowedTiers")
                 .and_then(Value::as_array)
-                .and_then(|a| a.first())
+                .and_then(|a| {
+                    a.iter()
+                        .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true))
+                        .or_else(|| a.first())
+                })
                 .and_then(|t| t.get("id"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| "free-tier".to_string());
-    let onboard = if tier == "free-tier" {
-        json!({ "tierId": tier, "metadata": {
-            "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"
-        }})
-    } else {
-        json!({ "tierId": tier, "cloudaicompanionProject": project_hint, "metadata": {
-            "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI", "duetProject": project_hint
-        }})
-    };
-    let mut lro: Value = client
-        .post(format!("{CODE_ASSIST_BASE}:onboardUser"))
-        .bearer_auth(access_token)
-        .json(&onboard)
-        .send()
-        .await
-        .context("onboardUser request failed")?
-        .json()
-        .await
-        .context("onboardUser returned non-JSON")?;
-    for _ in 0..12 {
-        if lro.get("done").and_then(Value::as_bool).unwrap_or(false) {
-            break;
+    let onboard = json!({
+        "tier_id": tier,
+        "metadata": {
+            "ide_type": "ANTIGRAVITY",
+            "ide_version": "1.3.3",
+            "ide_name": "antigravity",
         }
-        let Some(name) = lro.get("name").and_then(Value::as_str) else {
-            break;
-        };
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+    let mut lro = Value::Null;
+    for attempt in 1..=5 {
+        if attempt > 1 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
         lro = client
-            .get(format!("{CODE_ASSIST_BASE}/{name}"))
+            .post(format!("{}:onboardUser", ANTIGRAVITY_BASE))
+            .header("user-agent", ANTIGRAVITY_USER_AGENT)
+            .header("x-goog-api-client", ANTIGRAVITY_GOOG_API_CLIENT)
             .bearer_auth(access_token)
+            .json(&onboard)
             .send()
             .await
-            .context("onboardUser operation poll failed")?
+            .context("onboardUser request failed")?
             .json()
             .await
-            .context("onboardUser operation returned non-JSON")?;
+            .context("onboardUser returned non-JSON")?;
+        if lro.get("done").and_then(Value::as_bool).unwrap_or(false) {
+            if let Some(err) = lro.get("error") {
+                return Err(anyhow!("onboardUser failed: {}", summarize_error(err)));
+            }
+            break;
+        }
     }
     info.project_id = extract_project(&lro).or(info.project_id);
     if info.project_id.is_none() && !project_hint.is_empty() {
@@ -398,16 +404,27 @@ pub async fn load_code_assist(access_token: &str, project_hint: &str) -> Result<
 }
 
 fn extract_project(v: &Value) -> Option<String> {
-    let p = v
-        .get("cloudaicompanionProject")
-        .or_else(|| v.pointer("/response/cloudaicompanionProject"))?;
-    if let Some(s) = p.as_str().filter(|s| !s.trim().is_empty()) {
-        return Some(s.trim().to_string());
+    // Antigravity 的 LRO 结果把项目放在 `response` 里，字段名也可能是
+    // `projectId` / `project`；兼容这些形状，免得首登拿到项目却报「未开通」。
+    for pointer in [
+        "/cloudaicompanionProject",
+        "/response/cloudaicompanionProject",
+        "/projectId",
+        "/project",
+        "/response/projectId",
+        "/response/project",
+    ] {
+        let Some(p) = v.pointer(pointer) else {
+            continue;
+        };
+        if let Some(s) = p.as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(s.trim().to_string());
+        }
+        if let Some(s) = p.get("id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            return Some(s.trim().to_string());
+        }
     }
-    p.get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
+    None
 }
 
 /// 账户的项目 id；没有就先 `loadCodeAssist` 并写回 `gemini_project`。
@@ -430,7 +447,7 @@ pub async fn ensure_project(
     let info = load_code_assist(access_token, "").await?;
     let project = info
         .project_id
-        .ok_or_else(|| anyhow!("Code Assist 未返回项目 id（可能仍在开通中），请稍后重试登录"))?;
+        .ok_or_else(|| anyhow!("Antigravity 未返回项目 id（可能仍在开通中），请稍后重试登录"))?;
     sqlx::query("UPDATE accounts SET gemini_project = ? WHERE id = ?")
         .bind(&project)
         .bind(account_id)
@@ -489,6 +506,42 @@ mod tests {
         assert_eq!(c.expiry_date, Some(123));
         assert!(GeminiCreds::from_json(r#"{"access_token":"a"}"#).is_err());
         assert!(GeminiCreds::from_json(r#"{"refresh_token":"r"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_antigravity_token_file_shape() {
+        let c = GeminiCreds::from_json(
+            r#"{"auth_method":"oauth","token":{"access_token":"a","refresh_token":"r","expiry":9999999999999},"email":"me@example.com"}"#,
+        )
+        .unwrap();
+        assert_eq!(c.access_token, "a");
+        assert_eq!(c.refresh_token, "r");
+        assert_eq!(c.expiry_date, Some(9_999_999_999_999));
+        assert_eq!(c.email.as_deref(), Some("me@example.com"));
+
+        // ISO 时间串先当过期：ensure_fresh 会立刻刷新并写回毫秒时间戳。
+        let iso = GeminiCreds::from_json(
+            r#"{"token":{"access_token":"a","refresh_token":"r","expiry":"2026-11-30T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        assert!(iso.is_expired());
+    }
+
+    #[test]
+    fn extracts_project_from_antigravity_response_shapes() {
+        assert_eq!(
+            extract_project(&json!({"cloudaicompanionProject": "p1"})).as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            extract_project(&json!({"response": {"projectId": "p2"}})).as_deref(),
+            Some("p2")
+        );
+        assert_eq!(
+            extract_project(&json!({"response": {"project": {"id": "p3"}}})).as_deref(),
+            Some("p3")
+        );
+        assert_eq!(extract_project(&json!({"done": true})), None);
     }
 
     #[test]
