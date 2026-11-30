@@ -18,6 +18,11 @@
 | 非流式 | `https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent` |
 | 流式 | `https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` |
 | 项目 / 套餐探测 | `:loadCodeAssist`（没有项目时走 `:onboardUser`） |
+| 账户可用模型 / 配额 | `:fetchAvailableModels` |
+
+`loadCodeAssist` / `onboardUser` 对个人账户可能返回空 `cloudaicompanionProject`，
+此时用 Antigravity Hub 的公共项目 `rising-fact-p41fc` 兜底。**空 project 会以
+403 `SUBSCRIPTION_REQUIRED` 失败**，这不是“账号没订阅”；不要据此判断套餐问题。
 
 请求体是 Antigravity agent 信封（要点，不逐字列全）：
 
@@ -30,16 +35,17 @@
     "sessionId": "...",
     "labels": { "cascade_id": "...", "model_enum": "MODEL_PLACEHOLDER_M319", "...": "..." }
   },
-  "model": "gemini-4-neon",
+  "model": "gemini-4-hydrogen-xhigh",
   "userAgent": "antigravity",
   "requestType": "agent"
 }
 ```
 
-请求头带 `Authorization: Bearer <token>`、`Content-Type: application/json` 和公开的
-Antigravity 客户端 `User-Agent`；不再发送 Gemini CLI 的 `x-goog-api-client`。
-控制面（`loadCodeAssist` / `onboardUser`）的 metadata 是
-`{"ideType":"ANTIGRAVITY"}`。响应和每条 SSE chunk 都从 `{response: ...}` 拆包后再
+请求头带 `Authorization: Bearer <token>`、`Content-Type: application/json` 和
+Antigravity Hub 的 `User-Agent`（`antigravity/hub/2.24.0 …`；旧的
+`antigravity/cli/1.3.3` 会拿到 403 `SUBSCRIPTION_REQUIRED`）。生成请求不带 Gemini
+CLI 的 `x-goog-api-client`。控制面（`loadCodeAssist` / `onboardUser`）的 metadata
+是 `{"ideType":"ANTIGRAVITY"}`。响应和每条 SSE chunk 都从 `{response: ...}` 拆包后再
 交给现有 Gemini 逻辑。协议强制为 Chat：即使别名写成 Responses / Messages 也不会
 拼出不存在的路径。原生 `/v1beta` 入口和 OpenAI `/v1/chat/completions` 入口
 （含流式、工具调用）都走这条后端。
@@ -71,14 +77,19 @@ Scope 为 `cloud-platform`、`userinfo.email`、`userinfo.profile`、`aicode`、
 刷新由 `gemini_auth::ensure_fresh` 统一处理，覆盖真实流量请求前、401 后、加载模型、
 拨测、别名保存校验和聚合探活；刷新时同一条 SQL 写回两列凭据，失败保留旧值。
 刷新令牌轮换时保存新值。迁移 0041 把存量账户的固定端点与 provider 名称从
-Gemini CLI 改到 Antigravity。
+Gemini CLI 改到 Antigravity；迁移 0042 把 `category='gemini-pro'` 但
+`provider_id='custom'` 的存量账户归一到 `gemini-pro` —— 否则拨测按 provider type
+走通用 Chat 路径，会拼出不存在的 `/v1internal/chat/completions`（404）；迁移 0043
+清掉旧静态目录写进 `account_model_cache` 的模型行，避免继续显示 `disabled` 的模型。
 
 ## 模型目录与风险
 
-Antigravity 没有对第三方稳定开放的列模型接口，`gemini_catalog.rs` 是静态目录：
-Gemini 4 Neon / Carbon / Hydrogen 及其高推理档，按 2026-11-30 官方模型页与社区
-registry 镜像（`CATALOG_DATE`）。Argon 于同日下线，不列入。目录换代需要人工更新并
-跑契约测试；系统不会自动创建别名，也不会把订阅账户塞进裸模型名的候选里。
+模型清单来自账户级 `:fetchAvailableModels`，不是静态表。同一个
+`gemini-4-hydrogen` 在部分账户上是 `disabled=true`；个人订阅账户实测可调用的
+是 `gemini-4-hydrogen-xhigh`、`gemini-4-hydrogen-high`、`gemini-4-hydrogen-medium`
+等变体。模型页按 `disabled` 过滤并按 id 排序；拿不到清单时写 `error` 走 5 分钟
+短退避，而不是回退到可能已经失效的静态表。系统不会自动创建别名，也不会把
+订阅账户塞进裸模型名的候选里。
 
 风险（用户已确认接受）：`cloud-platform` scope 较宽；这套通道依赖公开客户端身份
 与私有 `v1internal` 端点，属于 Antigravity CLI 预期外用法，已有社区报告称第三方
@@ -89,5 +100,5 @@ registry 镜像（`CATALOG_DATE`）。Argon 于同日下线，不列入。目录
 ## 仍需真实账号验收
 
 以下只能在用户本人参与时验证，不能用测试替身代替：登录并确认邮箱/套餐/项目 id、
-静态模型清单、原生 Gemini 非流式与流式请求、OpenAI Chat 工具调用，以及订阅额度
-确实被扣减（而不是 API 账单）。本轮只做本地实现，不部署、不发起真实账号登录。
+账户级模型清单、原生 Gemini 非流式与流式请求、OpenAI Chat 工具调用，以及订阅额度
+确实被扣减（而不是 API 账单）。
