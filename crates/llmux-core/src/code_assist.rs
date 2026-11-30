@@ -43,6 +43,16 @@ pub async fn build_request(
     } else {
         project
     };
+    // 家族名（gemini-4-hydrogen）本身在上游常常是 disabled 的，真正可调用的是
+    // `-low/-medium/-high/-xhigh` 变体。用请求里的 thinking 预算选档；客户端
+    // 完全没带就按 medium。选到变体后移除 thinkingBudget，避免模型档位和
+    // 预算给出两套互相矛盾的控制。
+    let tier = crate::gemini_catalog::EffortTier::from_thinking_budget(
+        crate::gemini_catalog::thinking_budget(gemini_body),
+    );
+    let ids = crate::gemini_catalog::available_ids(pool, account).await;
+    let variant = crate::gemini_catalog::select_variant(model, &ids, tier);
+    let upstream_model = variant.clone().unwrap_or_else(|| model.to_string());
     let method = if stream {
         "streamGenerateContent?alt=sse"
     } else {
@@ -57,10 +67,22 @@ pub async fn build_request(
     );
     headers.insert("user-agent".to_string(), ANTIGRAVITY_USER_AGENT.to_string());
 
-    let session = session_seed(model, gemini_body);
+    let session = session_seed(&upstream_model, gemini_body);
     let trajectory = uuid::Uuid::new_v4().to_string();
     let step = 0;
     let mut request = gemini_body.clone();
+    if variant.is_some() {
+        crate::gemini_catalog::strip_thinking_budget(&mut request);
+        if upstream_model != model {
+            tracing::info!(
+                "🧬 [{}] {} + effort {} → {}",
+                account.alias,
+                model,
+                tier.as_str(),
+                upstream_model
+            );
+        }
+    }
     if let Some(obj) = request.as_object_mut() {
         obj.insert("sessionId".to_string(), json!(session.clone()));
         obj.insert(
@@ -82,7 +104,7 @@ pub async fn build_request(
         "project": project,
         "requestId": format!("agent/{session}/{}/{trajectory}/{step}", gemini_auth::now_ms()),
         "request": request,
-        "model": model,
+        "model": upstream_model,
         "userAgent": "antigravity",
         "requestType": "agent",
     });

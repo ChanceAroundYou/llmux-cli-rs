@@ -91,6 +91,14 @@ async fn antigravity_request_wraps_gemini_body_with_agent_identity() {
     .execute(&pool)
     .await
     .unwrap();
+    // 让 `available_ids` 命中缓存，测试不向外网发 fetchAvailableModels。
+    sqlx::query(
+        "INSERT INTO account_model_cache (account_id, alias, models_json, updated_at) \
+         VALUES (1, 'gp', '[{\"id\":\"gemini-4-neon\"}]', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut account = gemini_pro_account();
     account.id = 1;
     let gemini_body = serde_json::json!({
@@ -137,4 +145,90 @@ async fn antigravity_request_wraps_gemini_body_with_agent_identity() {
         "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
     );
     assert_eq!(stream.body["requestType"], "agent");
+}
+
+#[tokio::test]
+async fn family_name_selects_the_variant_from_the_requested_effort() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    llmux_core::db::init_db(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO accounts (alias, provider_id, api_key, category, gemini_project) \
+         VALUES ('gp', 'gemini-pro', 'enc', 'gemini-pro', 'proj-1')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_model_cache (account_id, alias, models_json, updated_at) VALUES \
+         (1, 'gp', '[{\"id\":\"gemini-4-hydrogen-low\"},{\"id\":\"gemini-4-hydrogen-medium\"},{\"id\":\"gemini-4-hydrogen-high\"},{\"id\":\"gemini-4-hydrogen-xhigh\"},{\"id\":\"gemini-4-hydrogen-sonar\"}]', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut account = gemini_pro_account();
+    account.id = 1;
+
+    // 请求 xhigh：选 -xhigh，并移除会给模型档位添乱的 thinkingBudget。
+    let xhigh_body = serde_json::json!({
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        "generationConfig": {"thinkingConfig": {"thinkingBudget": 32768, "includeThoughts": true}}
+    });
+    let req = llmux_core::code_assist::build_request(
+        &pool,
+        &account,
+        "gemini-4-hydrogen",
+        &xhigh_body,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(req.body["model"], "gemini-4-hydrogen-xhigh");
+    assert!(req.body["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"].is_null());
+    assert_eq!(
+        req.body["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        true
+    );
+
+    // 客户端完全没带 effort：默认 medium。
+    let plain = serde_json::json!({
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+    });
+    let req = llmux_core::code_assist::build_request(
+        &pool,
+        &account,
+        "gemini-4-hydrogen",
+        &plain,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(req.body["model"], "gemini-4-hydrogen-medium");
+
+    // 已经绑定了具体变体的别名不被改写。
+    let req = llmux_core::code_assist::build_request(
+        &pool,
+        &account,
+        "gemini-4-hydrogen-high",
+        &xhigh_body,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(req.body["model"], "gemini-4-hydrogen-high");
+    assert_eq!(
+        req.body["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        32768
+    );
+
+    // sonar 是独立模型，不参与档位切换。
+    let req = llmux_core::code_assist::build_request(
+        &pool,
+        &account,
+        "gemini-4-hydrogen-sonar",
+        &xhigh_body,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(req.body["model"], "gemini-4-hydrogen-sonar");
 }

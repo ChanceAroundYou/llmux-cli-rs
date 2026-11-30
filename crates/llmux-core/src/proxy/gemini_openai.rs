@@ -165,7 +165,10 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
         let budget = match effort {
             "low" => 1024,
             "medium" => 8192,
-            "high" | "xhigh" => 16_384,
+            "high" => 16_384,
+            // xhigh 必须与 high 区分开：两者都落到 16384 时，
+            // Antigravity 的 -xhigh 变体永远选不中。
+            "xhigh" => 32_768,
             _ => 0,
         };
         if budget > 0 {
@@ -448,6 +451,20 @@ mod tests {
         assert_eq!(g["tools"][0]["functionDeclarations"][0]["name"], "f");
         assert_eq!(g["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
         assert_eq!(g["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0], "f");
+    }
+
+    #[test]
+    fn xhigh_is_distinguishable_from_high() {
+        let high = chat_to_gemini(
+            &json!({"messages": [{"role":"user","content":"hi"}], "reasoning_effort":"high"}),
+            "gemini-4-hydrogen",
+        );
+        let xhigh = chat_to_gemini(
+            &json!({"messages": [{"role":"user","content":"hi"}], "reasoning_effort":"xhigh"}),
+            "gemini-4-hydrogen",
+        );
+        assert_eq!(high["generationConfig"]["thinkingConfig"]["thinkingBudget"], 16_384);
+        assert_eq!(xhigh["generationConfig"]["thinkingConfig"]["thinkingBudget"], 32_768);
     }
 
     #[test]
