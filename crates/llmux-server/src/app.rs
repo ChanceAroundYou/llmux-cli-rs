@@ -430,7 +430,7 @@ fn core_router() -> AppRouter {
         )
         .route(
             // Gemini Pro：授权码 + PKCE。start 发授权链接，complete 提授权码，
-            // import 接收粘贴的 oauth_creds.json；GET 用于刷新页面接回会话。
+            // import 接收粘贴的 Antigravity 凭据文件/OAuth JSON；GET 用于刷新页面接回会话。
             "/api/system/gemini-login",
             post(system::start_gemini_login).get(system::get_gemini_login),
         )

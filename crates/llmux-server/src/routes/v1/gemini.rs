@@ -184,7 +184,7 @@ async fn gemini_inner(
         let new_path = format!("{target_model}:{action}");
 
         // Google AI Pro 账户不认 generativelanguage.googleapis.com： subscriptions
-        // 的额度只在 Code Assist 私有后端，请求/响应都要包一层。
+        // 的额度只在 Antigravity 私有后端，请求/响应都要包一层。
         let ca_request = if gemini_pro {
             let is_stream = action.contains("streamGenerateContent");
             match llmux_core::code_assist::build_request(
@@ -445,13 +445,13 @@ async fn gemini_inner(
         };
         if gemini_pro {
             if let Some(reason) = llmux_core::code_assist::failure_reason(&data) {
-                last_error = Some(format!("Code Assist upstream failed: {reason}"));
+                last_error = Some(format!("Antigravity upstream failed: {reason}"));
                 failed_candidates += 1;
                 continue;
             }
             data = llmux_core::code_assist::unwrap_response(&data);
             if data.get("candidates").is_none() {
-                last_error = Some("Code Assist returned no candidates".to_string());
+                last_error = Some("Antigravity returned no candidates".to_string());
                 failed_candidates += 1;
                 continue;
             }
@@ -541,7 +541,7 @@ fn gemini_usage(data: &Value) -> (i64, i64) {
     (prompt, completion)
 }
 
-/// 拆掉 Code Assist SSE 每条 `data:` 的 `{"response": ...}` 外壳。
+/// 拆掉 Antigravity SSE 每条 `data:` 的 `{"response": ...}` 外壳。
 ///
 /// 保留未成行的尾部到 `carry`；只替换完整行，避免把一个 JSON 从中间切开。
 fn unwrap_ca_sse_chunk(chunk: Bytes, carry: &mut String) -> Bytes {
@@ -581,7 +581,7 @@ async fn gemini_streaming_passthrough(
     let model = model.to_string();
     let account = account.clone();
     let provider_id = provider_id.to_string();
-    // Code Assist 的 SSE 每条 data 是 `{"response": {...}}`，必须拆包后再交给
+    // Antigravity 的 SSE 每条 data 是 `{"response": {...}}`，必须拆包后再交给
     // 下游；跨 chunk 的行尾要保留 carry，不能假设一条 SSE 落在一个 bytes chunk 里。
     let mut ca_carry = String::new();
 

@@ -463,7 +463,7 @@ pub(crate) async fn dispatch_with_conversion(
                 }
             }
         }
-        // Gemini Pro 401：强制刷新一次并重建 Code Assist 请求，只重试一次。
+        // Gemini Pro 401：强制刷新一次并重建 Antigravity 请求，只重试一次。
         if gemini_upstream && status == axum::http::StatusCode::UNAUTHORIZED {
             match llmux_core::gemini_auth::refresh_and_save(&state.pool, account, &state.master_key).await {
                 Ok(fresh) => {
@@ -627,18 +627,18 @@ pub(crate) async fn dispatch_with_conversion(
             };
             if let Some(reason) = llmux_core::code_assist::failure_reason(&raw) {
                 tracing::warn!(
-                    "🔀 {} (id={}) 回了 HTTP 200 但 Code Assist 响应体是失败：[{}] — 试下一个账户",
+                    "🔀 {} (id={}) 回了 HTTP 200 但 Antigravity 响应体是失败：[{}] — 试下一个账户",
                     account.alias,
                     account.id,
                     reason
                 );
-                last_error = Some(format!("Code Assist upstream failed: {reason}"));
+                last_error = Some(format!("Antigravity upstream failed: {reason}"));
                 failed_candidates += 1;
                 continue;
             }
             let gemini = llmux_core::code_assist::unwrap_response(&raw);
             if gemini.get("candidates").is_none() {
-                last_error = Some("Code Assist returned no candidates".to_string());
+                last_error = Some("Antigravity returned no candidates".to_string());
                 failed_candidates += 1;
                 continue;
             }
@@ -1491,7 +1491,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 }
             }
         }
-        // Gemini Pro 401：刷新后重建 Code Assist 请求，只重试一次。
+        // Gemini Pro 401：刷新后重建 Antigravity 请求，只重试一次。
         if !status.is_success()
             && status.as_u16() == 401
             && gemini_upstream_agg
@@ -1661,12 +1661,12 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 }
             }
         };
-        // Gemini Pro：先拆 Code Assist 的 `{response}` 外壳并转成 Chat，
+        // Gemini Pro：先拆 Antigravity 的 `{response}` 外壳并转成 Chat，
         // 后面的 (ingress, target) 回译矩阵照旧。
         if gemini_upstream_agg {
             if let Some(reason) = llmux_core::code_assist::failure_reason(&data) {
                 state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                last_error = Some(format!("Code Assist upstream failed: {reason}"));
+                last_error = Some(format!("Antigravity upstream failed: {reason}"));
                 last_status = Some(status.as_u16());
                 failed_candidates += 1;
                 continue;
@@ -1674,7 +1674,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             data = llmux_core::code_assist::unwrap_response(&data);
             if data.get("candidates").is_none() {
                 state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                last_error = Some("Code Assist returned no candidates".to_string());
+                last_error = Some("Antigravity returned no candidates".to_string());
                 failed_candidates += 1;
                 continue;
             }
@@ -3381,7 +3381,7 @@ async fn openai_streaming_passthrough(
         .into_response()
 }
 
-/// Code Assist SSE → OpenAI Chat SSE。
+/// Antigravity SSE → OpenAI Chat SSE。
 ///
 /// 只用于 `gemini-pro` 账户的 Chat 流式入口：上游每条 `data:` 都裹着
 /// `{"response": ...}`，先拆包再转成 OpenAI chunk；结束补 `[DONE]`。

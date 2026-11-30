@@ -56,7 +56,7 @@ const supports = (acc: any, proto: string) =>
   : !!acc.messages_endpoint;
 
 /// 固定端点账户的下游协议不是可选项 —— `supports` 会照端点字段回答，而这些账户的
-/// 端点由后端钉死（codex → responses，gemini-pro / Code Assist → chat），
+/// 端点由后端钉死（codex → responses，gemini-pro / Antigravity → chat），
 /// 所以这里单独判：别让表单给出一个存不下来的选择。混合绑定时返回 null。
 const fixedProtocolFor = (acc: any): 'chat' | 'responses' | null =>
   acc?.category === 'codex' ? 'responses'

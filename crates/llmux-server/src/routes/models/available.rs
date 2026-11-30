@@ -509,8 +509,8 @@ pub async fn fetch_provider_models_with_version(
     provider_type: &str,
     client_version: &str,
 ) -> (Vec<Value>, Option<String>) {
-    // Google AI Pro：Code Assist 没有 list-models 接口，模型来自 Gemini CLI
-    // 内置目录。这里不发任何 HTTP，也就不会因 token 过期把账户锁进失败退避。
+    // Google AI Pro：Antigravity 没有对第三方开放的 list-models 接口，模型来自
+    // `gemini_catalog.rs` 静态目录。这里不发任何 HTTP，也就不会因 token 过期把账户锁进失败退避。
     if llmux_core::adapters::is_gemini_pro(account) {
         return (llmux_core::gemini_catalog::model_rows(), None);
     }

@@ -1,12 +1,14 @@
-//! Google AI Pro（Gemini CLI 订阅）登录。
+//! Google AI Pro（Antigravity 订阅）登录。
 //!
 //! 上游 OAuth client 不支持设备码（实测 `invalid_client / Invalid client type`），
 //! 所以交互是：界面打开授权页 → 用户在 Google 确认 → 浏览器落到
-//! `https://codeassist.google.com/authcode` → 把页面上的授权码粘回来。
-//! PKCE verifier 与 state 只存在服务端内存，15 分钟失效，不落盘、不回显。
+//! `http://localhost:51121/oauth-callback` → 页面打不开时复制地址栏整条 URL
+//! （或其中的授权码）粘回来。PKCE verifier 与 state 只存在服务端内存，
+//! 15 分钟失效，不落盘、不回显。
 //!
-//! 另一条入口是粘贴 `~/.gemini/oauth_creds.json` 的内容。两条都写入同一列：
-//! `accounts.gemini_auth_json`（AES-GCM 密文），access token 镜像到 `api_key`。
+//! 另一条入口是粘贴 Antigravity 凭据文件（`token` 嵌套）或扁平 OAuth JSON。
+//! 两条都写入同一列：`accounts.gemini_auth_json`（AES-GCM 密文），access token
+//! 镜像到 `api_key`。
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -155,7 +157,7 @@ async fn persist(
             creds.plan_label = creds.plan_label.or_else(|| Some("Google AI Pro".to_string()));
         }
         Err(e) => {
-            warning = format!("凭据已保存，但 Code Assist 项目查询失败：{e}");
+            warning = format!("凭据已保存，但 Antigravity 项目查询失败：{e}");
             tracing::warn!("🔑 gemini-pro loadCodeAssist failed for account {account_id}: {e}");
         }
     }
@@ -383,7 +385,7 @@ pub async fn import_gemini_creds(
             Ok(next) => next,
             Err(e) => {
                 return json_error(
-                    format!("凭据已过期且刷新失败（需要重新登录或提供新的 oauth_creds.json）：{e}"),
+                    format!("凭据已过期且刷新失败（需要重新登录或提供新的 Antigravity 凭据）：{e}"),
                     StatusCode::BAD_REQUEST,
                 )
             }

@@ -44,11 +44,11 @@ const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini
 
 // 固定端点账户（codex / gemini-pro）的上游地址由代码决定
 // （`llmux_core::codex_compat::CODEX_BACKEND_BASE` /
-// `llmux_core::gemini_auth::CODE_ASSIST_BASE`），这里只是**展示**它，
+// `llmux_core::gemini_auth::ANTIGRAVITY_BASE`），这里只是**展示**它，
 // 不是配置项 —— 提交时服务端会覆盖任何传入的端点。改地址只改 Rust 常量。
 // zen 是普通账户同形，地址账户自配（spec §7），不进这套。
 const CODEX_FIXED_ENDPOINT = 'https://chatgpt.com/backend-api/codex';
-const GEMINI_PRO_FIXED_ENDPOINT = 'https://cloudcode-pa.googleapis.com/v1internal';
+const GEMINI_PRO_FIXED_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1internal';
 type FixedCategory = 'codex' | 'gemini-pro';
 
 /// 该类别是否属于「上游地址由代码钉死」。是则返回它的类别键（用于展示哪几个
@@ -387,7 +387,7 @@ function t_balanceHint(): string {
 /// 不如直说「地址是内置的」。服务端在创建/更新时也会把端点覆盖成同一个值
 /// （见 `routes/accounts.rs::pin_fixed_endpoints`）。
 ///
-/// codex 只列 responses，gemini-pro（Code Assist）只列 chat。
+/// codex 只列 responses，gemini-pro（Antigravity）只列 chat。
 function FixedEndpointNotice({ label, category }: { label: string; category: FixedCategory }) {
   const base = category === 'codex' ? CODEX_FIXED_ENDPOINT : GEMINI_PRO_FIXED_ENDPOINT;
   const protocols = category === 'codex' ? ['responses'] : ['chat'];

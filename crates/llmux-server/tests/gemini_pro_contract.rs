@@ -83,8 +83,8 @@ async fn gemini_pro_account_can_be_created_without_api_key_and_never_reveals_one
     assert_eq!(row["gemini_configured"], false);
     assert_eq!(
         row["chat_endpoint"],
-        llmux_core::gemini_auth::CODE_ASSIST_BASE,
-        "端点必须钉死在 Code Assist，忽略用户输入"
+        "https://daily-cloudcode-pa.googleapis.com/v1internal",
+        "端点必须钉死在 Antigravity，忽略用户输入"
     );
 
     let (status, key) = call(

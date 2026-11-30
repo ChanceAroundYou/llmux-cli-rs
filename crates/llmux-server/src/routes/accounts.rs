@@ -29,9 +29,9 @@ fn pin_fixed_endpoints(
     default_protocol: &mut String,
 ) {
     if category == "gemini-pro" {
-        // Code Assist 只有一条固定入口；真实 URL 与 body 包装由
+        // Antigravity 只有一条固定入口；真实 URL 与 body 包装由
         // `code_assist::build_request` 构造，这里写回基址只为 UI/校验有值。
-        let fixed = llmux_core::gemini_auth::CODE_ASSIST_BASE.to_string();
+        let fixed = llmux_core::gemini_auth::ANTIGRAVITY_BASE.to_string();
         *base_url = Some(fixed.clone());
         *chat_endpoint = Some(fixed);
         *responses_endpoint = None;
