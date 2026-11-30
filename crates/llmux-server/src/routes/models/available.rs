@@ -152,10 +152,12 @@ pub async fn get_available_models(
         }
     }
 
+    let gemini_aliases = gemini_pro_aliases(&state.pool).await;
     if force {
         tracing::info!("🤖 Force refresh requested, bypassing cache");
-        let data = do_fetch_models(&state).await;
-        persist_snapshot(&state.pool, &data).await;
+        let raw = do_fetch_models(&state).await;
+        persist_snapshot(&state.pool, &raw).await;
+        let data = collapse_gemini_display(&raw, &gemini_aliases);
         {
             let mut cache = state.models_cache.lock().unwrap();
             *cache = Some(ModelsCache {
@@ -187,9 +189,11 @@ pub async fn get_available_models(
         if need_refresh {
             let state_bg = state.clone();
             let cache_bg = state.models_cache.clone();
+            let gemini_aliases = gemini_aliases.clone();
             tokio::spawn(async move {
-                let new_data = do_fetch_models(&state_bg).await;
-                persist_snapshot(&state_bg.pool, &new_data).await;
+                let raw = do_fetch_models(&state_bg).await;
+                persist_snapshot(&state_bg.pool, &raw).await;
+                let new_data = collapse_gemini_display(&raw, &gemini_aliases);
                 let now_bg = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -211,8 +215,9 @@ pub async fn get_available_models(
         return Json(json!({ "data": data, "stale": stale, "cached_at": cached_at })).into_response();
     }
 
-    let data = do_fetch_models(&state).await;
-    persist_snapshot(&state.pool, &data).await;
+    let raw = do_fetch_models(&state).await;
+    persist_snapshot(&state.pool, &raw).await;
+    let data = collapse_gemini_display(&raw, &gemini_aliases);
     {
         let mut cache = state.models_cache.lock().unwrap();
         *cache = Some(ModelsCache {
@@ -244,6 +249,60 @@ pub(super) fn cache_needs_refresh(updated_at: i64, error: Option<&str>, now: i64
     } else {
         age >= MODELS_TTL_SECS
     }
+}
+
+/// gemini-pro 账户在展示层只暴露家族名（`gemini-4-hydrogen`），effort 变体
+/// 由请求的 thinking 预算在 `code_assist::build_request` 里选择。缓存与路由
+/// 永远保留上游真实 id，折叠只发生在 API 响应上。
+pub(crate) async fn gemini_pro_aliases(pool: &sqlx::SqlitePool) -> std::collections::HashSet<String> {
+    sqlx::query_scalar::<_, String>("SELECT alias FROM accounts WHERE category = 'gemini-pro'")
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn collapse_gemini_display(
+    models: &[Value],
+    gemini_aliases: &std::collections::HashSet<String>,
+) -> Vec<Value> {
+    if gemini_aliases.is_empty() {
+        return models.to_vec();
+    }
+    let mut indices: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, m) in models.iter().enumerate() {
+        if let Some(alias) = m.get("owned_by").and_then(Value::as_str) {
+            if gemini_aliases.contains(alias) {
+                indices.entry(alias.to_string()).or_default().push(i);
+            }
+        }
+    }
+    if indices.is_empty() {
+        return models.to_vec();
+    }
+    let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(models.len());
+    for m in models {
+        let Some(alias) = m.get("owned_by").and_then(Value::as_str) else {
+            out.push(m.clone());
+            continue;
+        };
+        if !gemini_aliases.contains(alias) {
+            out.push(m.clone());
+            continue;
+        }
+        if !emitted.insert(alias.to_string()) {
+            continue;
+        }
+        let mut group: Vec<Value> = indices
+            .get(alias)
+            .map(|v| v.iter().map(|&j| models[j].clone()).collect())
+            .unwrap_or_default();
+        out.append(&mut llmux_core::gemini_catalog::collapse_family_rows(&group));
+    }
+    out
 }
 
 /// 抓取失败（或上游确实回了空清单）时列表里那张占位卡的 id。
@@ -287,7 +346,7 @@ pub(super) async fn alias_model_rows(pool: &sqlx::SqlitePool) -> Vec<(String, St
 }
 
 async fn load_persistent_snapshot(pool: &sqlx::SqlitePool) -> Option<(Vec<Value>, Vec<Value>, i64, bool)> {
-    let rows = sqlx::query("SELECT c.account_id, c.alias, c.models_json, c.error, c.updated_at FROM account_model_cache c JOIN accounts a ON a.id = c.account_id AND a.is_active = 1 ORDER BY c.updated_at DESC")
+    let rows = sqlx::query("SELECT c.account_id, c.alias, c.models_json, c.error, c.updated_at, a.category FROM account_model_cache c JOIN accounts a ON a.id = c.account_id AND a.is_active = 1 ORDER BY c.updated_at DESC")
         .fetch_all(pool).await.ok()?;
     if rows.is_empty() { return None; }
     let mut all: Vec<Value> = Vec::new();
@@ -296,6 +355,7 @@ async fn load_persistent_snapshot(pool: &sqlx::SqlitePool) -> Option<(Vec<Value>
     let mut max_ts: i64 = 0;
     for r in &rows {
         let alias: String = r.try_get("alias").unwrap_or_default();
+        let category: String = r.try_get("category").unwrap_or_default();
         let j: String = r.try_get("models_json").unwrap_or_else(|_| "[]".into());
         let err: Option<String> = r.try_get("error").unwrap_or(None);
         let updated_at: i64 = r.try_get("updated_at").unwrap_or(0);
@@ -304,6 +364,9 @@ async fn load_persistent_snapshot(pool: &sqlx::SqlitePool) -> Option<(Vec<Value>
         let mut models: Vec<Value> = serde_json::from_str(&j).unwrap_or_default();
         for m in &mut models { normalize_model(m); }
         mark_disabled(&mut models, account_id, pool).await;
+        if category == "gemini-pro" {
+            models = llmux_core::gemini_catalog::collapse_family_rows(&models);
+        }
         for m in &models { let id = m.get("id").and_then(Value::as_str).unwrap_or(""); let key = format!("{}:{}", alias, id); if seen.insert(key) { all.push(m.clone()); } }
         per_account.push(json!({"account_id": account_id, "alias": alias, "updated_at": updated_at, "error": err, "count": models.len()}));
     }
@@ -803,4 +866,22 @@ pub(crate) async fn refresh_codex_models(
         *c = None;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_collapse_only_touches_gemini_pro_accounts() {
+        let rows = vec![
+            json!({"id":"gemini-4-hydrogen-low","owned_by":"gp"}),
+            json!({"id":"gemini-4-hydrogen-high","owned_by":"gp"}),
+            json!({"id":"gpt-oss-120b-medium","owned_by":"other"}),
+        ];
+        let aliases: std::collections::HashSet<String> = ["gp".to_string()].into_iter().collect();
+        let out = collapse_gemini_display(&rows, &aliases);
+        let ids: Vec<&str> = out.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["gemini-4-hydrogen", "gpt-oss-120b-medium"]);
+    }
 }

@@ -156,7 +156,7 @@ fn now_secs() -> i64 {
 }
 
 async fn load_snapshot(pool: &sqlx::SqlitePool) -> (Vec<Value>, Vec<Value>) {
-    let rows = sqlx::query("SELECT c.account_id, c.alias, c.models_json, c.error, c.updated_at FROM account_model_cache c JOIN accounts a ON a.id = c.account_id AND a.is_active = 1 ORDER BY c.updated_at DESC")
+    let rows = sqlx::query("SELECT c.account_id, c.alias, c.models_json, c.error, c.updated_at, a.category FROM account_model_cache c JOIN accounts a ON a.id = c.account_id AND a.is_active = 1 ORDER BY c.updated_at DESC")
         .fetch_all(pool).await.unwrap_or_default();
     let mut all: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -164,10 +164,14 @@ async fn load_snapshot(pool: &sqlx::SqlitePool) -> (Vec<Value>, Vec<Value>) {
     for r in &rows {
         let account_id: i64 = r.try_get("account_id").unwrap_or(0);
         let alias: String = r.try_get("alias").unwrap_or_default();
+        let category: String = r.try_get("category").unwrap_or_default();
         let j: String = r.try_get("models_json").unwrap_or_else(|_| "[]".into());
         let err: Option<String> = r.try_get("error").unwrap_or(None);
         let updated_at: i64 = r.try_get("updated_at").unwrap_or(0);
-        let models: Vec<Value> = serde_json::from_str(&j).unwrap_or_default();
+        let mut models: Vec<Value> = serde_json::from_str(&j).unwrap_or_default();
+        if category == "gemini-pro" {
+            models = llmux_core::gemini_catalog::collapse_family_rows(&models);
+        }
         for m in &models {
             let id = m.get("id").and_then(Value::as_str).unwrap_or("");
             let key = format!("{}:{}", alias, id);
