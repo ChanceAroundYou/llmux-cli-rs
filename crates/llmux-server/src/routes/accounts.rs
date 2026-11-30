@@ -426,7 +426,7 @@ pub async fn create_account(
     }
 
     let alias = body["alias"].as_str().unwrap_or_default().to_string();
-    let provider_id = body["provider_id"].as_str().unwrap_or_default().to_string();
+    let mut provider_id = body["provider_id"].as_str().unwrap_or_default().to_string();
     let api_key_plain = body.get("api_key").and_then(Value::as_str).unwrap_or_default().to_string();
     // Account category (封闭枚举 custom / codex / zen_free)。缺省 custom。
     let category = match body.get("category").and_then(Value::as_str) {
@@ -437,6 +437,11 @@ pub async fn create_account(
         },
     };
     let mut base_url = body["base_url"].as_str().map(|s| s.to_string());
+    // gemini-pro 的 provider 是固定的：category 决定一切运行时分支，
+    // provider_id=custom 会让拨测按通用 Chat 拼出不存在的 /v1internal/chat/completions。
+    if category == "gemini-pro" {
+        provider_id = "gemini-pro".to_string();
+    }
     let anthropic_base_url = body["anthropic_base_url"].as_str().map(|s| s.to_string());
     let is_active = body["is_active"].as_i64().unwrap_or(1);
     let weight = body["weight"].as_i64().unwrap_or(1);
@@ -695,7 +700,7 @@ pub async fn update_account(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or(existing.alias);
-    let provider_id = body
+    let mut provider_id = body
         .get("provider_id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
@@ -709,6 +714,9 @@ pub async fn update_account(
     };
     // Explicit null = clear (consistent with the *_endpoint columns below);
     // missing key = keep existing.
+    if category == "gemini-pro" {
+        provider_id = "gemini-pro".to_string();
+    }
     let mut base_url = if body.as_object().map(|m| m.contains_key("base_url")).unwrap_or(false) {
         body.get("base_url").and_then(parse_ep)
     } else {

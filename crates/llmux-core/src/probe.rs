@@ -311,6 +311,20 @@ async fn send_probe(
 ///
 /// anthropic / gemini 走各自的原生端点，只探一项；其余上游并行探
 /// chat / messages / responses。**不做早退** —— 三个都探完才知道全貌。
+/// 该账户是否必须走原生端点探针。`gemini-pro` 只认 category，不能依赖
+/// provider_id —— UI/旧数据可能把它存成 `custom`。
+fn native_provider(account: &Account, provider_type: &str) -> Option<&'static str> {
+    if crate::adapters::is_gemini_pro(account) {
+        Some("gemini")
+    } else if provider_type == "anthropic" {
+        Some("anthropic")
+    } else if provider_type == "gemini" {
+        Some("gemini")
+    } else {
+        None
+    }
+}
+
 pub async fn run_probe(
     client: &reqwest::Client,
     account: &Account,
@@ -318,8 +332,8 @@ pub async fn run_probe(
     provider_type: &str,
     mode: DownstreamMode,
 ) -> ProbeOutcome {
-    if provider_type == "anthropic" || provider_type == "gemini" {
-        let native = native_probe(client, account, model, provider_type).await;
+    if let Some(native_type) = native_provider(account, provider_type) {
+        let native = native_probe(client, account, model, native_type).await;
         return ProbeOutcome {
             native: true,
             protocols: vec![native],
@@ -1215,6 +1229,19 @@ mod tests {
             category: "zen".into(),
             ..account("zen", "https://opencode.ai/zen/v1", Some("https://opencode.ai/zen/v1"), None)
         }
+    }
+
+    #[test]
+    fn gemini_pro_probe_stays_native_when_provider_id_is_custom() {
+        // 生产上账户可能被旧 UI 存成 provider_id=custom；若按 provider 类型分派，
+        // 会拼出 daily-cloudcode-pa…/v1internal/chat/completions 并 404。
+        let a = Account {
+            provider_id: "custom".into(),
+            category: "gemini-pro".into(),
+            ..account("Gemini", "https://daily-cloudcode-pa.googleapis.com/v1internal", None, None)
+        };
+        assert_eq!(native_provider(&a, "custom"), Some("gemini"));
+        assert_eq!(native_provider(&a, "openai"), Some("gemini"));
     }
 
     #[test]

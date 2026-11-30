@@ -48,6 +48,38 @@ fn gemini_pro_is_chat_only_and_ignores_stale_base_url() {
     assert_eq!(endpoint_for(&a, Protocol::Messages), None);
 }
 
+#[test]
+fn migration_0042_normalizes_legacy_custom_provider_id() {
+    // 生产账户 69 是旧 UI 建的：category=gemini-pro 但 provider_id=custom。
+    // 迁移必须把它归一，否则拨测仍按 custom 走通用 Chat 路径。
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        llmux_core::db::init_db(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts (alias, provider_id, api_key, category) \
+             VALUES ('Gemini', 'custom', 'enc', 'gemini-pro')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // init_db 已跑过一遍；再跑一次验证幂等。
+        for _ in 0..2 {
+            for stmt in llmux_core::db::MIGRATION_0042.split(';') {
+                if !stmt.trim().is_empty() {
+                    let _ = sqlx::query(stmt.trim()).execute(&pool).await;
+                }
+            }
+        }
+        let provider_id: String = sqlx::query_scalar(
+            "SELECT provider_id FROM accounts WHERE alias = 'Gemini'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(provider_id, "gemini-pro");
+    });
+}
+
 #[tokio::test]
 async fn antigravity_request_wraps_gemini_body_with_agent_identity() {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
