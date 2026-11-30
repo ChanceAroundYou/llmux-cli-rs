@@ -563,7 +563,7 @@ async fn finish_login(
         Some(acc) => {
             let provider_type = llmux_core::dispatcher::resolve_provider_type(None, &acc.provider_id);
             let (models, error) =
-                crate::routes::models::fetch_provider_models(&state.pool, &acc, &provider_type).await;
+                crate::routes::models::fetch_provider_models(&state.pool, &acc, &provider_type, &state.master_key).await;
             (
                 Some(models.len()),
                 error.map(|e| format!("凭据已保存，但加载模型失败: {e}")).unwrap_or_default(),

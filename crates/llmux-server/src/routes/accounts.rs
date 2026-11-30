@@ -587,7 +587,7 @@ pub async fn create_account(
         resolve_provider_type(pt.as_deref(), &provider_id)
     };
 
-    let (models, _) = fetch_provider_models(&state.pool, &test_account, &provider_type).await;
+    let (models, _) = fetch_provider_models(&state.pool, &test_account, &provider_type, &state.master_key).await;
     if models.is_empty() && !skip_validation {
         return crate::error::simple_error(
             "accounts.validationFailed",
@@ -925,7 +925,7 @@ pub async fn update_account(
             };
 
             let (models, _) =
-                fetch_provider_models(&state.pool, &test_account, &provider_type).await;
+                fetch_provider_models(&state.pool, &test_account, &provider_type, &state.master_key).await;
             if models.is_empty() && !skip_validation {
                 return crate::error::simple_error(
                     "accounts.validationFailed",

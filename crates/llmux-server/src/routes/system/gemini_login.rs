@@ -20,7 +20,6 @@ use axum::{Extension, Json};
 use serde_json::{json, Value};
 
 use llmux_core::gemini_auth::{self, GeminiCreds};
-use llmux_core::gemini_catalog;
 use llmux_core::gemini_login;
 
 use crate::app::AppState;
@@ -168,7 +167,8 @@ async fn persist(
     gemini_auth::save_doc(&state.pool, account_id, &creds, &state.master_key)
         .await
         .map_err(|e| format!("凭据保存失败：{e}"))?;
-    // 清掉这台账户的持久模型缓存占位与进程内缓存，下一次加载会走静态目录。
+    // 清掉这台账户的持久模型缓存占位与进程内缓存，下一次加载会走
+    // `:fetchAvailableModels` 拉账户级清单。
     sqlx::query("DELETE FROM account_model_cache WHERE account_id = ?")
         .bind(account_id)
         .execute(&state.pool)
@@ -336,7 +336,7 @@ pub async fn complete_gemini_login(
             s.identity = identity.clone();
             s.plan_label = creds.plan_label.clone();
             s.project_id = project.clone();
-            s.model_count = Some(gemini_catalog::GEMINI_PRO_MODELS.len());
+            s.model_count = None;
             s.finished_at = Some(Instant::now());
             Some(session_json(s))
         } else {
@@ -414,7 +414,7 @@ pub async fn import_gemini_creds(
                 "identity": identity.map(|i| json!({ "email": i.email, "name": i.name, "sub": i.sub })),
                 "plan_label": saved.plan_label,
                 "project_id": project,
-                "models": gemini_catalog::GEMINI_PRO_MODELS.len(),
+                "models": null,
                 "message": warning,
             }))
             .into_response()

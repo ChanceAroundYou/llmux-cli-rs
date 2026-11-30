@@ -376,7 +376,7 @@ async fn do_fetch_models(state: &AppState) -> Vec<Value> {
             async move {
                 let provider_type = resolve_provider_type(None, &account.provider_id);
                 let (mut models, fetch_error) =
-                    fetch_provider_models(&state.pool, &account, &provider_type).await;
+                    fetch_provider_models(&state.pool, &account, &provider_type, &state.master_key).await;
                 if !models.is_empty() {
                     // 保留禁用模型进缓存（前端灰卡显示），但打标；探测层不再过滤
                     mark_disabled(&mut models, account.id as i64, &state.pool).await;
@@ -495,12 +495,12 @@ pub async fn fetch_provider_models(
     pool: &sqlx::SqlitePool,
     account: &llmux_core::adapters::Account,
     provider_type: &str,
+    secret: &str,
 ) -> (Vec<Value>, Option<String>) {
     // 版本从运行期状态里取（手动 pin > 探测通过的 last_good > 编译期兜底）。
-    // 保持旧签名是为了让 accounts/codex_device/testing/verify/SSE 这些调用点
-    // 不用改；需要显式指定版本时用下面的 `_with_version`。
+    // 需要显式指定版本时用下面的 `_with_version`。
     let client_version = crate::codex_update::effective_client_version(pool).await;
-    fetch_provider_models_with_version(pool, account, provider_type, &client_version).await
+    fetch_provider_models_with_version(pool, account, provider_type, &client_version, secret).await
 }
 
 pub async fn fetch_provider_models_with_version(
@@ -508,11 +508,16 @@ pub async fn fetch_provider_models_with_version(
     account: &llmux_core::adapters::Account,
     provider_type: &str,
     client_version: &str,
+    secret: &str,
 ) -> (Vec<Value>, Option<String>) {
-    // Google AI Pro：Antigravity 没有对第三方开放的 list-models 接口，模型来自
-    // `gemini_catalog.rs` 静态目录。这里不发任何 HTTP，也就不会因 token 过期把账户锁进失败退避。
+    // Google AI Pro：模型清单是账户级的。`gemini-4-hydrogen` 在部分账户上是
+    // disabled，真正可调用的是 `-xhigh` 等变体，所以必须走 `:fetchAvailableModels`，
+    // 不能再用镜像静态表。
     if llmux_core::adapters::is_gemini_pro(account) {
-        return (llmux_core::gemini_catalog::model_rows(), None);
+        return match llmux_core::gemini_catalog::fetch_model_rows(pool, account, secret).await {
+            Ok(rows) => (rows, None),
+            Err(e) => (vec![], Some(format!("Antigravity model list failed: {e}"))),
+        };
     }
     let account = llmux_core::codex_auth::ensure_fresh(pool, account).await;
 
@@ -758,7 +763,7 @@ pub(crate) async fn refresh_codex_models(
     }
 
     let results = futures_util::future::join_all(codex_accounts.into_iter().map(|account| async move {
-        let (models, error) = fetch_provider_models(&state.pool, &account, "codex").await;
+        let (models, error) = fetch_provider_models(&state.pool, &account, "codex", &state.master_key).await;
         (account, models, error)
     }))
     .await;

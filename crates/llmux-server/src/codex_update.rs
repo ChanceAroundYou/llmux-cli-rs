@@ -477,6 +477,7 @@ pub async fn probe_version(state: &AppState, version: &str) -> ProbeOutcome {
                 &account,
                 "codex",
                 version,
+                &state.master_key,
             )
             .await;
         (account, models, error)
