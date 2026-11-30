@@ -107,7 +107,13 @@ pub struct ProbeOutcome {
 
 impl ProbeOutcome {
     pub fn success(&self) -> bool {
-        !self.supported.is_empty()
+        // native 探活（anthropic/gemini 原生端点）不经过三协议列表，
+        // `protocols` 才是它的结果来源；看 `supported` 会把成功判成失败。
+        if self.native {
+            self.protocols.iter().any(|p| p.ok)
+        } else {
+            !self.supported.is_empty()
+        }
     }
 
     /// 首选协议（chat > messages > responses）。
@@ -1389,6 +1395,29 @@ mod tests {
         assert!(!dead.success());
         assert_eq!(dead.preferred(), None);
         assert_eq!(dead.via_label(), "none");
+        assert_eq!(dead.error_summary(), "boom");
+    }
+
+    #[test]
+    fn native_success_is_read_from_protocols_not_the_supported_list() {
+        // gemini-pro/anthropic 原生探活把结果放在 protocols、supported 恒为空。
+        // 旧判据只看 supported → 探活实际 200 也会记成失败（生产 2026-11-30）。
+        let ok = ProbeOutcome {
+            native: true,
+            protocols: vec![probe(Protocol::Chat, true)],
+            supported: vec![],
+            mismatched_config: None,
+        };
+        assert!(ok.success());
+        assert_eq!(ok.via_label(), "provider-native");
+
+        let dead = ProbeOutcome {
+            native: true,
+            protocols: vec![probe(Protocol::Chat, false)],
+            supported: vec![],
+            mismatched_config: None,
+        };
+        assert!(!dead.success());
         assert_eq!(dead.error_summary(), "boom");
     }
 
