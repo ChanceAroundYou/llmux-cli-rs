@@ -743,6 +743,94 @@ mod tests {
         assert!(t > 10);
         assert_eq!(estimate_anthropic_tokens(&json!({"messages": []})), 1);
     }
+
+    /// Gemini 的 functionCall 回合回 `finishReason: STOP`，Anthropic 侧必须是
+    /// `stop_reason: tool_use`，否则 Claude Code 把工具调用当成回合结束。
+    #[tokio::test]
+    async fn gemini_stream_tool_call_becomes_anthropic_tool_use() {
+        use super::{feed_gemini_event, GeminiFeedOutcome};
+        use llmux_core::proxy::anthropic_openai::OpenAISseConverter;
+        use std::time::Instant;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let mut conv = OpenAISseConverter::new("gemini-4-hydrogen");
+        let mut saw_tool = false;
+        let mut ttft = None;
+        let payload = json!({
+            "response": {"candidates": [{
+                "finishReason": "STOP",
+                "content": {"parts": [
+                    {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}
+                ]}
+            }]}
+        })
+        .to_string();
+        let outcome = feed_gemini_event(
+            &payload,
+            &mut conv,
+            "gemini-4-hydrogen",
+            &mut saw_tool,
+            &tx,
+            None,
+            &mut ttft,
+            Instant::now(),
+        )
+        .await;
+        assert!(matches!(outcome, GeminiFeedOutcome::Done));
+        for out in conv.finish() {
+            tx.send(Ok(bytes::Bytes::from(out))).await.unwrap();
+        }
+        drop(tx);
+        let mut all = String::new();
+        while let Some(ev) = rx.recv().await {
+            all.push_str(&String::from_utf8_lossy(&ev.unwrap()));
+        }
+        assert!(all.contains("\"type\":\"tool_use\""), "{all}");
+        assert!(all.contains("\"stop_reason\":\"tool_use\""), "{all}");
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_text_becomes_anthropic_message() {
+        use super::{feed_gemini_event, GeminiFeedOutcome};
+        use llmux_core::proxy::anthropic_openai::OpenAISseConverter;
+        use std::time::Instant;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let mut conv = OpenAISseConverter::new("gemini-4-hydrogen");
+        let mut saw_tool = false;
+        let mut ttft = None;
+        let start = Instant::now();
+        for payload in [
+            json!({"response": {"candidates": [{"content": {"parts": [{"text": "hel"}]}}]}}),
+            json!({"response": {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "lo"}]}}]}}),
+        ] {
+            let outcome = feed_gemini_event(
+                &payload.to_string(),
+                &mut conv,
+                "gemini-4-hydrogen",
+                &mut saw_tool,
+                &tx,
+                None,
+                &mut ttft,
+                start,
+            )
+            .await;
+            assert!(matches!(
+                outcome,
+                GeminiFeedOutcome::Continue | GeminiFeedOutcome::Done
+            ));
+        }
+        for out in conv.finish() {
+            tx.send(Ok(bytes::Bytes::from(out))).await.unwrap();
+        }
+        drop(tx);
+        let mut all = String::new();
+        while let Some(ev) = rx.recv().await {
+            all.push_str(&String::from_utf8_lossy(&ev.unwrap()));
+        }
+        assert!(all.contains("\"text\":\"hel\"") && all.contains("\"text\":\"lo\""), "{all}");
+        assert!(all.contains("\"stop_reason\":\"end_turn\""), "{all}");
+    }
 }
 
 /// 非流式响应：把 usage 里的 prompt 侧数字换成本地估算，`output_tokens` 保留上游值。
@@ -1298,4 +1386,279 @@ pub(crate) async fn responses_to_anthropic_streaming(
     });
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     Response::builder().status(StatusCode::OK).header("content-type", "text/event-stream").header("cache-control", "no-cache").header("connection", "keep-alive").body(body).unwrap().into_response()
+}
+
+/// 一条 Gemini SSE 事件喂给 Anthropic 转换器的结果。
+enum GeminiFeedOutcome {
+    Continue,
+    /// 已见到 finishReason；调用方应停止读取并 `finish()`。
+    Done,
+    UpstreamFailed(String),
+    ClientGone,
+}
+
+/// 拆 `{response:…}` 外壳 → Chat chunk → Anthropic SSE 事件。
+///
+/// Gemini 的工具调用和 `finishReason: STOP` 可能分两帧到；先见过 functionCall
+/// 之后，后续的 `stop` 要改写成 `tool_calls`，Anthropic 客户端才会回
+/// `stop_reason: tool_use` 并继续跑工具。
+#[allow(clippy::too_many_arguments)]
+async fn feed_gemini_event(
+    payload: &str,
+    converter: &mut OpenAISseConverter,
+    model: &str,
+    saw_tool: &mut bool,
+    tx: &mpsc::Sender<Result<Bytes, axum::Error>>,
+    usage_override: Option<i64>,
+    ttft_ms: &mut Option<i64>,
+    start: Instant,
+) -> GeminiFeedOutcome {
+    let payload = payload.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return GeminiFeedOutcome::Continue;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+        return GeminiFeedOutcome::Continue;
+    };
+    if let Some(reason) = llmux_core::code_assist::failure_reason(&parsed) {
+        let out = format!(
+            "event: error\ndata: {}\n\n",
+            serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": format!("Upstream stream failed: {reason}"),
+                }
+            })
+        );
+        let _ = tx.send(Ok(outbound_event(out, usage_override))).await;
+        return GeminiFeedOutcome::UpstreamFailed(reason);
+    }
+    let inner = llmux_core::code_assist::unwrap_stream_chunk(&parsed);
+    let mut chunks =
+        llmux_core::proxy::gemini_openai::gemini_chunk_to_openai(&inner, model);
+    *saw_tool |= chunks
+        .iter()
+        .any(|c| c.pointer("/choices/0/delta/tool_calls").is_some());
+    if *saw_tool {
+        for c in &mut chunks {
+            if c.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("stop") {
+                c["choices"][0]["finish_reason"] = serde_json::json!("tool_calls");
+            }
+        }
+    }
+    let mut terminal = false;
+    for chunk in &chunks {
+        terminal |= chunk
+            .pointer("/choices/0/finish_reason")
+            .map(|r| !r.is_null())
+            .unwrap_or(false);
+        for out in converter.feed(chunk) {
+            let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
+            if sent && ttft_ms.is_none() {
+                *ttft_ms = Some(start.elapsed().as_millis() as i64);
+            }
+            if !sent {
+                return GeminiFeedOutcome::ClientGone;
+            }
+        }
+    }
+    if terminal {
+        GeminiFeedOutcome::Done
+    } else {
+        GeminiFeedOutcome::Continue
+    }
+}
+
+/// Gemini Pro 流式响应 → Anthropic SSE。
+///
+/// 上游是 `streamGenerateContent?alt=sse`，每条 `data:` 是 `{response:{…}}`。
+/// 拆壳后转成 Chat chunk，复用 `OpenAISseConverter` 生成 Anthropic 事件与
+/// usage —— 与「Chat target」共用同一条回程，不再维护第二套 SSE 语义。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn gemini_to_anthropic_streaming(
+    response: reqwest::Response,
+    model: &str,
+    usage_model: &str,
+    account: &adapters::Account,
+    pool: sqlx::SqlitePool,
+    provider_id: &str,
+    start: Instant,
+    request_body: Option<String>,
+    usage_override: Option<i64>,
+) -> Response {
+    let model = model.to_string();
+    let usage_model = usage_model.to_string();
+    let account = account.clone();
+    let provider_id = provider_id.to_string();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(64);
+    let client_ip = crate::routes::v1::helpers::current_client_ip();
+    let api_key_id = crate::routes::v1::helpers::current_api_key_id();
+    let attribution = UsageAttribution::current();
+    tokio::spawn(async move {
+        let mut received = super::helpers::StreamCapture::new(131072);
+        let mut sse = response.bytes_stream();
+        let mut converter = OpenAISseConverter::new(&model);
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut ttft_ms: Option<i64> = None;
+        let mut saw_tool = false;
+        let mut chunks_received = 0usize;
+        let mut done = false;
+        let mut failed: Option<String> = None;
+
+        while !done {
+            let chunk = match sse.next().await {
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
+                    failed = Some(format!("Upstream stream read error: {e}"));
+                    break;
+                }
+                None => break,
+            };
+            received.push(&chunk);
+            buffer.extend_from_slice(&chunk);
+            for event_text in parse_sse_chunks(&mut buffer, 0) {
+                let Some(payload) = sse_data_payload(&event_text) else {
+                    continue;
+                };
+                chunks_received += 1;
+                match feed_gemini_event(
+                    payload,
+                    &mut converter,
+                    &model,
+                    &mut saw_tool,
+                    &tx,
+                    usage_override,
+                    &mut ttft_ms,
+                    start,
+                )
+                .await
+                {
+                    GeminiFeedOutcome::Continue => {}
+                    GeminiFeedOutcome::Done => {
+                        done = true;
+                        break;
+                    }
+                    GeminiFeedOutcome::UpstreamFailed(reason) => {
+                        failed = Some(reason);
+                        done = true;
+                        break;
+                    }
+                    GeminiFeedOutcome::ClientGone => return,
+                }
+            }
+        }
+
+        // 最后一帧可能没有空行结尾。
+        if !done && !buffer.is_empty() {
+            let text = String::from_utf8_lossy(&buffer).to_string();
+            if let Some(payload) = sse_data_payload(&text) {
+                chunks_received += 1;
+                match feed_gemini_event(
+                    payload,
+                    &mut converter,
+                    &model,
+                    &mut saw_tool,
+                    &tx,
+                    usage_override,
+                    &mut ttft_ms,
+                    start,
+                )
+                .await
+                {
+                    GeminiFeedOutcome::Continue | GeminiFeedOutcome::Done => {}
+                    GeminiFeedOutcome::UpstreamFailed(reason) => failed = Some(reason),
+                    GeminiFeedOutcome::ClientGone => return,
+                }
+            }
+        }
+
+        // 工具调用之后上游没给 finishReason 时补一个，否则 message_delta 会报
+        // `end_turn`，客户端不跑工具。
+        if failed.is_none() && saw_tool && !done {
+            let synthetic = serde_json::json!({
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+            });
+            for out in converter.feed(&synthetic) {
+                let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
+                if sent && ttft_ms.is_none() {
+                    ttft_ms = Some(start.elapsed().as_millis() as i64);
+                }
+                if !sent {
+                    return;
+                }
+            }
+        }
+        for out in converter.finish() {
+            let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
+            if sent && ttft_ms.is_none() {
+                ttft_ms = Some(start.elapsed().as_millis() as i64);
+            }
+            if !sent {
+                return;
+            }
+        }
+
+        let (input_tokens, output_tokens, cache_read, cache_create) = converter.usage_tokens();
+        let latency_ms = start.elapsed().as_millis() as i64;
+        if tracing::enabled!(tracing::Level::TRACE)
+            || std::env::var("LLMUX_BODY_DUMP").as_deref() == Ok("1")
+        {
+            if let Some(rb) = &request_body {
+                tracing::info!(
+                    "[stream:{model}] full request body ({} bytes, account={}): {}",
+                    rb.len(),
+                    account.alias,
+                    rb
+                );
+            }
+            tracing::info!(
+                "[stream:{model}] full upstream body ({} bytes, account={}): {}",
+                received.len(),
+                account.alias,
+                &received.to_body_string().unwrap_or_default()
+            );
+        }
+        let empty_content = done && !converter.produced_output();
+        let complete = done && failed.is_none() && !empty_content;
+        let error_message = if let Some(reason) = &failed {
+            Some(format!("upstream failed: {reason}"))
+        } else if !complete {
+            Some(format!(
+                "truncated: done={done} empty={empty_content} chunks={chunks_received}"
+            ))
+        } else {
+            None
+        };
+        spawn_log_usage_ip(
+            pool.clone(),
+            account.clone(),
+            usage_model,
+            provider_id,
+            input_tokens,
+            output_tokens,
+            cache_read,
+            cache_create,
+            latency_ms,
+            complete,
+            error_message,
+            request_body,
+            received.to_body_string(),
+            ttft_ms,
+            true,
+            client_ip,
+            api_key_id,
+            attribution.clone(),
+        )
+    });
+
+    let body = Body::from_stream(ReceiverStream::new(rx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .body(body)
+        .unwrap()
+        .into_response()
 }

@@ -41,7 +41,7 @@ use super::helpers::{UsageAttribution, spawn_log_usage, spawn_log_usage_ip, norm
 /// How the upstream response must be translated back to the client protocol.
 /// Shared by the ordinary and aggregate dispatchers so both use the same
 /// six-way matrix.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Back {
     Passthrough,
     ChatFromResponses,
@@ -586,29 +586,46 @@ pub(crate) async fn dispatch_with_conversion(
         // 再交给与 Chat target 相同的 (ingress, target) 输出转换。
         if gemini_upstream {
             if streaming {
-                if !matches!(back, Back::Passthrough) {
-                    last_error = Some(
-                        "Gemini Pro 账户目前只支持 /v1/chat/completions 的流式入口".to_string(),
+                // 上游是 Gemini SSE；回程统一先转成 Chat，再按 ingress 输出。
+                // Passthrough 走 Chat chunk 直出，/v1/messages 走 Anthropic 转换器。
+                if !matches!(back, Back::Passthrough | Back::MessagesFromChat) {
+                    let message = format!(
+                        "Gemini Pro 账户不支持这种流式出口：{back:?}"
                     );
-                    failed_candidates += 1;
-                    continue;
+                    tracing::warn!("🔀 {message} (ingress={ingress:?}, model={model_name})");
+                    return crate::error::simple_error(message, StatusCode::BAD_GATEWAY);
                 }
                 {
                     let mut r = state.dispatch_router.lock().unwrap();
                     r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
                 }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return gemini_pro_chat_streaming(
-                    response,
-                    &model_name,
-                    provider_request.logged_model(&model_name),
-                    account,
-                    state.pool.clone(),
-                    start,
-                    Some(provider_request.body.to_string()),
-                    usage_override,
-                )
-                .await;
+                return match back {
+                    Back::Passthrough => gemini_pro_chat_streaming(
+                        response,
+                        &model_name,
+                        provider_request.logged_model(&model_name),
+                        account,
+                        state.pool.clone(),
+                        start,
+                        Some(provider_request.body.to_string()),
+                        usage_override,
+                    )
+                    .await,
+                    Back::MessagesFromChat => super::anthropic::gemini_to_anthropic_streaming(
+                        response,
+                        &model_name,
+                        provider_request.logged_model(&model_name),
+                        account,
+                        state.pool.clone(),
+                        &account.provider_id,
+                        start,
+                        Some(provider_request.body.to_string()),
+                        usage_override,
+                    )
+                    .await,
+                    _ => unreachable!("back was checked above"),
+                };
             }
             let body_bytes = match response.bytes().await {
                 Ok(b) => b,
@@ -1735,7 +1752,14 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 Back::ChatFromResponses => responses_to_chat_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string())).await,
                 Back::ChatFromMessages => anthropic_fallback_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string())).await,
                 Back::MessagesFromResponses => super::anthropic::responses_to_anthropic_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await,
-                Back::MessagesFromChat => super::anthropic::anthropic_to_openai_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await,
+                Back::MessagesFromChat => {
+                    if hit_gemini {
+                        let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);
+                        super::anthropic::gemini_to_anthropic_streaming(resp, &cand_model, usage_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await
+                    } else {
+                        super::anthropic::anthropic_to_openai_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await
+                    }
+                }
                 Back::ResponsesFromChat => chat_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), custom_tools.clone()).await,
                 Back::ResponsesFromMessages => anthropic_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string())).await,
             };
@@ -3419,6 +3443,9 @@ async fn gemini_pro_chat_streaming(
         let mut acc = StreamAccounting::default();
         let mut buffer = String::new();
         let mut upstream_done = false;
+        // Gemini 的 functionCall 与 finishReason 可能分两帧到：先看到过工具调用后，
+        // 后续的 STOP 必须改写成 tool_calls，客户端才会继续跑工具。
+        let mut saw_tool = false;
         while let Some(chunk) = sse.next().await {
             let chunk = match chunk {
                 Ok(c) => c,
@@ -3454,7 +3481,21 @@ async fn gemini_pro_chat_streaming(
                     let _ = tx.send(Ok(Bytes::from(line))).await;
                     break;
                 }
-                for value in llmux_core::proxy::gemini_openai::gemini_chunk_to_openai(&v, &model)
+                let mut chunks =
+                    llmux_core::proxy::gemini_openai::gemini_chunk_to_openai(&v, &model);
+                saw_tool |= chunks.iter().any(|c| {
+                    c.pointer("/choices/0/delta/tool_calls").is_some()
+                });
+                if saw_tool {
+                    for c in &mut chunks {
+                        if c.pointer("/choices/0/finish_reason").and_then(Value::as_str)
+                            == Some("stop")
+                        {
+                            c["choices"][0]["finish_reason"] = serde_json::json!("tool_calls");
+                        }
+                    }
+                }
+                for value in chunks
                 {
                     if value
                         .pointer("/choices/0/finish_reason")
