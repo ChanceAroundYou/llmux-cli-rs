@@ -26,7 +26,9 @@ reasoning effort 决定实际调用哪个变体。这一层属于 **provider 内
   `includeThoughts` 等其它字段。
 - **独立模型不折叠**：`sonar`、`tiered-*` 不是 effort 档位，继续作为独立模型
   暴露；已经绑定具体变体（如 `gemini-4-hydrogen-high`）的旧别名行为不变。
-- **诊断**：路由日志打印 `🧬 [账户] 家族名 + effort 档位 → 实际变体`。
+- **诊断**：路由日志打印 `🧬 [账户] 家族名 + effort 档位 → 实际变体`；
+  `usage_logs.model` 记实际变体（`ProviderRequest.upstream_model`），
+  `requested_model` 仍是客户端请求名，客户端响应里的 `model` 保持家族名。
 
 ## 非目标
 

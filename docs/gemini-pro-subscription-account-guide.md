@@ -116,7 +116,9 @@ Gemini CLI 改到 Antigravity；迁移 0042 把 `category='gemini-pro'` 但
 等其它字段保留。OpenAI 入口的 `reasoning_effort` 映射为 low=1024、
 medium=8192、high=16384、xhigh=32768，因此 xhigh 能与 high 区分。`sonar`、
 `tiered-*` 不是 effort 档位，保持为独立模型；已经绑定具体变体的旧别名行为不变。
-路由日志会打印 `🧬 [账户] 家族名 + effort 档位 → 实际变体`。
+路由日志会打印 `🧬 [账户] 家族名 + effort 档位 → 实际变体`。`usage_logs.model`
+记的也是实际变体（`ProviderRequest.upstream_model`），不是家族名；`requested_model`
+仍是客户端请求的别名/模型名。客户端响应里的 `model` 字段保持请求时的家族名。
 
 风险（用户已确认接受）：`cloud-platform` scope 较宽；这套通道依赖公开客户端身份
 与私有 `v1internal` 端点，属于 Antigravity CLI 预期外用法，已有社区报告称第三方
