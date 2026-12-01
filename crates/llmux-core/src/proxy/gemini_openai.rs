@@ -5,8 +5,58 @@
 //! 因此把 Chat 请求转成 Gemini 原生 body，再由 `code_assist::build_request`
 //! 包装后发往私有后端；回程反向转换为 Chat / Chat streaming。
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Gemini 要求历史里的每个 `functionCall` part 都带 `thoughtSignature`，
+/// 且签名与同一 part 上的上游 `functionCall.id` 绑定。Chat / Anthropic 协议
+/// 没有签名字段，客户端唯一会原样回传的只有 tool call id —— 所以把签名
+/// 编码进 id 本身（`{upstream_id}__sig_{base64url(sig)}`），回程时再解出来。
+/// base64url 不含 `+` `/` `=`，整个 id 满足 Anthropic tool_use id 的
+/// `[A-Za-z0-9_-]` 约束。
+const SIGNATURE_MARKER: &str = "__sig_";
+
+/// 上游无条件放行的占位签名：拿不到真签名时用它兜底。Gemini CLI 自己在
+/// `historyHardening.ts` 里也用同一个常量（`SYNTHETIC_THOUGHT_SIGNATURE`）。
+const SYNTHETIC_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+
+fn encode_tool_id(call_id: Option<&str>, idx: usize, signature: Option<&str>) -> String {
+    let call_id = call_id.map(str::trim).filter(|s| !s.is_empty());
+    let base = call_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("call_{}_{}", now_secs(), idx));
+    // 签名与上游 `functionCall.id` 绑定；没有 id 就凑不出合法的重放组合，
+    // 宁可退回占位签名（下游 `chat_to_gemini` 会兜底）。
+    match (call_id, signature.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(_), Some(sig)) => {
+            format!("{base}{SIGNATURE_MARKER}{}", URL_SAFE_NO_PAD.encode(sig.as_bytes()))
+        }
+        _ => base,
+    }
+}
+
+/// 把 `encode_tool_id` 生成的 id 还原成 (上游 functionCall.id, 签名)。
+/// 不含标记或解码失败时原样返回 id 并给出 None —— 这类历史只能兜底占位签名。
+fn decode_tool_id(id: &str) -> (String, Option<String>) {
+    let Some((base, encoded)) = id.rsplit_once(SIGNATURE_MARKER) else {
+        return (id.to_string(), None);
+    };
+    // 真签名编码后有数百字符；短负载几乎不可能是我们生成的，别把它误当成
+    // 签名把客户端的 id 弄坏。
+    if base.is_empty() || encoded.len() < 32 {
+        return (id.to_string(), None);
+    }
+    match URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    {
+        Some(sig) => (base.to_string(), Some(sig)),
+        None => (id.to_string(), None),
+    }
+}
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -204,6 +254,31 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
     let mut contents: Vec<Value> = Vec::new();
 
     if let Some(messages) = messages {
+        // tool 消息常常不带 name（Anthropic tool_result 转过来就没有），
+        // 按 tool_call_id 回查同一次请求里 assistant 声明的原始名字。
+        let mut call_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for msg in messages {
+            if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            for call in calls {
+                let name = call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                let raw_id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+                let (call_id, _) = decode_tool_id(raw_id);
+                if !call_id.is_empty() {
+                    call_names.insert(call_id, name.to_string());
+                }
+            }
+        }
         for msg in messages {
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
             match role {
@@ -233,8 +308,18 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
                                 .and_then(Value::as_str)
                                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                                 .unwrap_or_else(|| json!({}));
+                            let raw_id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+                            let (call_id, signature) = decode_tool_id(raw_id);
+                            let mut function_call = json!({ "name": name, "args": args });
+                            // 签名与这个上游 id 绑定，重放时必须成对出现。
+                            if !call_id.is_empty() {
+                                function_call["id"] = json!(call_id);
+                            }
                             parts.push(json!({
-                                "functionCall": { "name": name, "args": args }
+                                "functionCall": function_call,
+                                "thoughtSignature": signature
+                                    .as_deref()
+                                    .unwrap_or(SYNTHETIC_THOUGHT_SIGNATURE),
                             }));
                         }
                     }
@@ -243,18 +328,28 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
                     }
                 }
                 "tool" => {
+                    let raw_id = msg
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (call_id, _) = decode_tool_id(raw_id);
                     let name = msg
                         .get("name")
                         .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string();
+                        .map(str::to_string)
+                        .or_else(|| call_names.get(&call_id).cloned())
+                        .unwrap_or_else(|| "tool".to_string());
                     let response = serde_json::from_str::<Value>(
                         msg.get("content").and_then(Value::as_str).unwrap_or("{}"),
                     )
                     .unwrap_or_else(|_| json!({ "output": text_from_content(msg.get("content").unwrap_or(&Value::Null)) }));
+                    let mut function_response = json!({ "name": name, "response": response });
+                    if !call_id.is_empty() {
+                        function_response["id"] = json!(call_id);
+                    }
                     contents.push(json!({
                         "role": "user",
-                        "parts": [{ "functionResponse": { "name": name, "response": response } }]
+                        "parts": [{ "functionResponse": function_response }]
                     }));
                 }
                 _ => {
@@ -467,7 +562,11 @@ pub fn gemini_to_chat(v: &Value, model: &str) -> Value {
                     let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
                     let args = call.get("args").unwrap_or(&Value::Null).to_string();
                     tool_calls.push(json!({
-                        "id": format!("call_{}_{}", now_secs(), idx),
+                        "id": encode_tool_id(
+                            call.get("id").and_then(Value::as_str),
+                            idx,
+                            p.get("thoughtSignature").and_then(Value::as_str),
+                        ),
                         "type": "function",
                         "index": idx,
                         "function": { "name": name, "arguments": args },
@@ -542,7 +641,11 @@ pub fn gemini_chunk_to_openai(v: &Value, model: &str) -> Vec<Value> {
                 if let Some(call) = p.get("functionCall") {
                     tool_calls.push(json!({
                         "index": idx,
-                        "id": format!("call_{}_{}", now_secs(), idx),
+                        "id": encode_tool_id(
+                            call.get("id").and_then(Value::as_str),
+                            idx,
+                            p.get("thoughtSignature").and_then(Value::as_str),
+                        ),
                         "type": "function",
                         "function": {
                             "name": call.get("name").and_then(Value::as_str).unwrap_or("tool"),
@@ -685,6 +788,97 @@ mod tests {
         assert_eq!(chat["usage"]["prompt_tokens"], 3);
         assert_eq!(chat["usage"]["completion_tokens"], 6);
         assert_eq!(chat["usage"]["prompt_tokens_details"]["cached_tokens"], 1);
+    }
+
+    /// Gemini 4 在 functionCall 回合要求下一轮历史里每个 functionCall part 都带
+    /// `thoughtSignature`，否则 400 INVALID_ARGUMENT（2026-12-01 生产实测）。
+    /// Chat/Anthropic 客户端只回传 tool call id，所以签名必须编码进 id。
+    #[test]
+    fn tool_call_id_carries_signature_for_multi_turn_replay() {
+        let sig = "ErQCCrECAVjVB3vMkWAa+OH1aSAj/Go=";
+        let upstream = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {"parts": [{
+                    "functionCall": {
+                        "id": "call_17403683998170743627",
+                        "name": "get_weather",
+                        "args": {"city": "Paris"}
+                    },
+                    "thoughtSignature": sig
+                }]}
+            }]
+        });
+        let chat = gemini_to_chat(&upstream, "m");
+        let call = &chat["choices"][0]["message"]["tool_calls"][0];
+        let id = call["id"].as_str().unwrap();
+        // Anthropic tool_use id 只允许 [A-Za-z0-9_-]。
+        assert!(
+            id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "id 含不允许的字符: {id}"
+        );
+        assert!(id.starts_with("call_17403683998170743627__sig_"));
+
+        // 客户端把 id 原样带回，重建第二轮请求。
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": id, "content": "{\"temp\":\"18C\"}"},
+                {"role": "user", "content": "thanks"}
+            ]
+        });
+        let g = chat_to_gemini(&body, "m");
+        let part = &g["contents"][1]["parts"][0];
+        assert_eq!(part["functionCall"]["id"], "call_17403683998170743627");
+        assert_eq!(part["functionCall"]["name"], "get_weather");
+        assert_eq!(part["thoughtSignature"], sig);
+        // functionResponse 同时还原上游 id，并从 assistant 回查缺失的 name。
+        let resp = &g["contents"][2]["parts"][0]["functionResponse"];
+        assert_eq!(resp["id"], "call_17403683998170743627");
+        assert_eq!(resp["name"], "get_weather");
+    }
+
+    #[test]
+    fn history_without_signature_gets_the_upstream_accepted_sentinel() {
+        let body = json!({
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1796116023_0", "type": "function",
+                     "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1796116023_0", "content": "{}"}
+            ]
+        });
+        let g = chat_to_gemini(&body, "m");
+        let part = &g["contents"][0]["parts"][0];
+        assert_eq!(part["thoughtSignature"], SYNTHETIC_THOUGHT_SIGNATURE);
+        assert_eq!(part["functionCall"]["id"], "call_1796116023_0");
+        assert_eq!(
+            g["contents"][1]["parts"][0]["functionResponse"]["id"],
+            "call_1796116023_0"
+        );
+    }
+
+    #[test]
+    fn streaming_tool_chunk_id_carries_signature() {
+        let sig = "ErQCCrECAVjVB3vMkWAa+OH1aSAj/GoM2QyMz4x";
+        let v = json!({"candidates": [{"content": {"parts": [{
+            "functionCall": {"id": "call_9", "name": "f", "args": {"x": 1}},
+            "thoughtSignature": sig
+        }]}}]});
+        let chunks = gemini_chunk_to_openai(&v, "m");
+        let id = chunks
+            .iter()
+            .find_map(|c| c.pointer("/choices/0/delta/tool_calls/0/id"))
+            .and_then(Value::as_str)
+            .expect("streaming tool call must carry an id")
+            .to_string();
+        assert!(id.starts_with("call_9__sig_"));
+        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        let (base, decoded) = decode_tool_id(&id);
+        assert_eq!(base, "call_9");
+        assert_eq!(decoded.as_deref(), Some(sig));
     }
 
     #[test]
