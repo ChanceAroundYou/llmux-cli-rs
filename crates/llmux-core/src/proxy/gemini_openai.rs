@@ -5,7 +5,7 @@
 //! 因此把 Chat 请求转成 Gemini 原生 body，再由 `code_assist::build_request`
 //! 包装后发往私有后端；回程反向转换为 Chat / Chat streaming。
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_secs() -> i64 {
@@ -36,6 +36,165 @@ fn text_from_content(content: &Value) -> String {
 
 fn text_part(text: String) -> Value {
     json!({ "text": text })
+}
+
+/// JSON Schema → Gemini `Schema` proto。
+///
+/// Gemini 的 Schema 只认 OpenAPI 3.0 的一个子集，多一个字段整条请求就 400
+/// （`Invalid JSON payload received. Unknown name "…"`）。OpenAI 工具定义是
+/// JSON Schema（Claude Code 等客户端用 draft-07 子集），所以这里按白名单重建。
+///
+/// 白名单依据 2026-12-01 对真实上游的逐关键字实测：
+/// - 拒绝：`$schema` `$defs` `$ref` `exclusiveMinimum` `exclusiveMaximum` `const`
+///   以及数组形式的 `type`（`["string","null"]` → `Proto field is not repeating`）
+/// - 接受：`type` `properties` `items` `required` `enum` `format` `title`
+///   `description` `default` `anyOf` `oneOf` `minItems` `maxItems` `pattern`
+///   `minimum` `maximum` `additionalProperties`
+///
+/// 没有等价物的关键字直接丢弃：工具 schema 只是给模型的提示，丢掉约束不会让
+/// 请求非法，而留下它们会让整个请求被拒。
+fn sanitize_schema(value: Value) -> Value {
+    let Value::Object(map) = value else {
+        // JSON Schema 允许 `true`/`false` 作为 schema；Gemini 不接受，退化为空 schema。
+        return json!({});
+    };
+
+    // `$ref` 指向的 `$defs` 被整体丢弃，所以引用本身退化为宽松 schema，
+    // 而不是把 Gemini 不认识的 `$defs` 一起传过去。
+    if map.contains_key("$ref") {
+        return json!({});
+    }
+
+    let mut out = Map::new();
+    let mut nullable = map.get("nullable").and_then(Value::as_bool).unwrap_or(false);
+
+    // Gemini 的 `type` 是单值枚举。`["string","null"]` 这类联合类型取第一个
+    // 非 null 类型，`null` 用 `nullable` 表达；多个非 null 类型用 `anyOf`。
+    match map.get("type") {
+        Some(Value::String(t)) => {
+            if is_gemini_type(t) {
+                out.insert("type".to_string(), Value::String(t.clone()));
+            } else if t == "null" {
+                nullable = true;
+            }
+        }
+        Some(Value::Array(types)) => {
+            let mut names: Vec<&str> = Vec::new();
+            for t in types {
+                match t.as_str() {
+                    Some("null") => nullable = true,
+                    Some(t) if is_gemini_type(t) => names.push(t),
+                    _ => {}
+                }
+            }
+            match names.as_slice() {
+                [t] => {
+                    out.insert("type".to_string(), Value::String((*t).to_string()));
+                }
+                [] => {}
+                many => {
+                    out.insert(
+                        "anyOf".to_string(),
+                        Value::Array(
+                            many.iter()
+                                .map(|t| json!({ "type": t }))
+                                .collect(),
+                        ),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+
+    for (openai, gemini) in [
+        ("format", "format"),
+        ("title", "title"),
+        ("description", "description"),
+        ("pattern", "pattern"),
+        ("minItems", "minItems"),
+        ("maxItems", "maxItems"),
+        ("minimum", "minimum"),
+        ("maximum", "maximum"),
+    ] {
+        if let Some(v) = map.get(openai) {
+            out.insert(gemini.to_string(), v.clone());
+        }
+    }
+    if let Some(v) = map.get("default") {
+        out.insert("default".to_string(), v.clone());
+    }
+
+    // Gemini 的 `enum` 是 repeated string；非字符串枚举值直接过滤。
+    let enum_values: Vec<Value> = match (map.get("enum"), map.get("const")) {
+        // 没有 `const` 等价物；它语义上等于单元素 enum。
+        (None, Some(c)) => vec![c.clone()],
+        (Some(Value::Array(vals)), _) => vals.clone(),
+        _ => Vec::new(),
+    };
+    let enum_values: Vec<Value> = enum_values
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::Null => {
+                nullable = true;
+                None
+            }
+            Value::String(_) => Some(v),
+            _ => None,
+        })
+        .collect();
+    if !enum_values.is_empty() {
+        out.insert("enum".to_string(), Value::Array(enum_values));
+    }
+
+    if let Some(Value::Object(props)) = map.get("properties") {
+        let props = props
+            .iter()
+            .map(|(k, v)| (k.clone(), sanitize_schema(v.clone())))
+            .collect::<Map<String, Value>>();
+        out.insert("properties".to_string(), Value::Object(props));
+        // 有 properties 就是对象；Gemini 靠 `type` 判断怎么解释它。
+        if out.get("type").is_none() {
+            out.insert("type".to_string(), Value::String("object".to_string()));
+        }
+    }
+    if let Some(items) = map.get("items") {
+        // 元组形式的 items（数组）取第一个；Gemini 没有 tuple 语义。
+        let item = match items {
+            Value::Array(list) => list
+                .first()
+                .cloned()
+                .map(sanitize_schema)
+                .unwrap_or_else(|| json!({})),
+            other => sanitize_schema(other.clone()),
+        };
+        out.insert("items".to_string(), item);
+        if out.get("type").is_none() {
+            out.insert("type".to_string(), Value::String("array".to_string()));
+        }
+    }
+    if let Some(Value::Array(tags)) = map.get("required") {
+        let strings: Vec<Value> = tags.iter().filter(|t| t.is_string()).cloned().collect();
+        out.insert("required".to_string(), Value::Array(strings));
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(options)) = map.get(key) {
+            let options: Vec<Value> = options
+                .iter()
+                .cloned()
+                .map(sanitize_schema)
+                .collect();
+            out.insert(key.to_string(), Value::Array(options));
+        }
+    }
+    if nullable {
+        out.insert("nullable".to_string(), Value::Bool(true));
+    }
+    Value::Object(out)
+}
+
+fn is_gemini_type(t: &str) -> bool {
+    matches!(t, "string" | "number" | "integer" | "boolean" | "array" | "object")
 }
 
 /// OpenAI Chat 请求 → Gemini `GenerateContentRequest`。
@@ -187,12 +346,32 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
         let decls: Vec<Value> = tools
             .iter()
             .filter_map(|t| t.get("function"))
-            .map(|f| {
-                let mut d = f.clone();
-                if d.get("parameters").is_none() {
-                    d["parameters"] = json!({ "type": "object", "properties": {} });
+            .filter_map(|f| {
+                // FunctionDeclaration 只认 name/description/parameters；`strict`
+                // 之类的 OpenAI 专有字段带上就是 400。
+                let name = f
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())?;
+                let mut decl = json!({ "name": name });
+                if let Some(desc) = f.get("description") {
+                    decl["description"] = desc.clone();
                 }
-                d
+                // OpenAI 工具定义是 JSON Schema，Gemini 的 Schema proto 只认其中
+                // 一个子集，多一个关键字整个请求就 400 —— 见 `sanitize_schema`。
+                let params = f
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                let mut params = sanitize_schema(params);
+                if params.get("type").is_none() {
+                    params["type"] = json!("object");
+                }
+                if params.get("properties").is_none() {
+                    params["properties"] = json!({});
+                }
+                decl["parameters"] = params;
+                Some(decl)
             })
             .collect();
         if !decls.is_empty() {
@@ -301,7 +480,8 @@ pub fn gemini_to_chat(v: &Value, model: &str) -> Value {
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning);
     }
-    if !tool_calls.is_empty() {
+    let has_tool_calls = !tool_calls.is_empty();
+    if has_tool_calls {
         message["tool_calls"] = json!(tool_calls);
     }
     let mut choice = json!({
@@ -309,6 +489,12 @@ pub fn gemini_to_chat(v: &Value, model: &str) -> Value {
         "message": message,
         "finish_reason": finish_reason(candidate.and_then(|c| c.get("finishReason")).and_then(Value::as_str)),
     });
+    // Gemini 在 functionCall 之后仍回 `finishReason: STOP`；Anthropic 客户端
+    //（Claude Code）靠 `stop_reason == tool_use` 决定要不要继续跑工具。不改成
+    // `tool_calls` 的话，响应里已有 tool_use 块，客户端却会把它当成回合结束。
+    if has_tool_calls {
+        choice["finish_reason"] = json!("tool_calls");
+    }
     if let Some(usage) = usage_from(v) {
         choice["usage"] = usage.clone();
     }
@@ -371,6 +557,7 @@ pub fn gemini_chunk_to_openai(v: &Value, model: &str) -> Vec<Value> {
         }
         let index = c.get("index").and_then(Value::as_i64).unwrap_or(0);
         let reason = c.get("finishReason").and_then(Value::as_str);
+        let has_tool_calls = !tool_calls.is_empty();
         let mut choice = json!({
             "index": index,
             "delta": delta,
@@ -378,6 +565,11 @@ pub fn gemini_chunk_to_openai(v: &Value, model: &str) -> Vec<Value> {
         });
         if c.get("finishReason").is_some() && finish_reason(reason).is_none() {
             choice["finish_reason"] = json!("stop");
+        }
+        // 与 `gemini_to_chat` 同理：functionCall 的回合必须是 `tool_calls`，
+        // 否则 Anthropic 侧会回 `end_turn`，客户端不跑工具。
+        if has_tool_calls {
+            choice["finish_reason"] = json!("tool_calls");
         }
         out.push(json!({
             "id": "gemini-pro",
@@ -488,7 +680,8 @@ mod tests {
         assert_eq!(chat["choices"][0]["message"]["content"], "hello");
         assert_eq!(chat["choices"][0]["message"]["reasoning_content"], "think");
         assert_eq!(chat["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "f");
-        assert_eq!(chat["choices"][0]["finish_reason"], "stop");
+        // Gemini 在 functionCall 后仍回 STOP；Chat 语义必须是 tool_calls。
+        assert_eq!(chat["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(chat["usage"]["prompt_tokens"], 3);
         assert_eq!(chat["usage"]["completion_tokens"], 6);
         assert_eq!(chat["usage"]["prompt_tokens_details"]["cached_tokens"], 1);
@@ -500,5 +693,94 @@ mod tests {
         let lines = gemini_sse_to_openai_lines(raw, "m");
         assert!(lines.iter().any(|l| l.contains("\"content\":\"hi\"")));
         assert_eq!(lines.last().map(String::as_str), Some("data: [DONE]"));
+    }
+
+    /// 真实 Claude Code 请求里的工具 schema 形状：draft-07 的 `$schema`、
+    /// `exclusiveMinimum`、`const`、`$ref`，以及 `["string","null"]` 联合类型。
+    /// 这些原样发给 Antigravity 会被 400 拒绝（2026-12-01 生产实测）。
+    #[test]
+    fn claude_code_tool_schema_is_sanitized_for_gemini() {
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {
+                "name": "Read",
+                "description": "read a file",
+                "strict": true,
+                "parameters": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "$defs": {"S": {"type": "string"}},
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "path": {"type": ["string", "null"], "description": "p"},
+                        "limit": {"type": "integer", "exclusiveMinimum": 0, "minimum": 1},
+                        "mode": {"const": "fast"},
+                        "ref": {"$ref": "#/$defs/S"},
+                        "tags": {"type": "array", "items": [{"type": "string"}, {"type": "number"}], "minItems": 1},
+                        "either": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+                    },
+                    "required": ["path", 7]
+                }
+            }}]
+        });
+        let g = chat_to_gemini(&body, "gemini-4-hydrogen");
+        let decl = &g["tools"][0]["functionDeclarations"][0];
+        // 只保留 FunctionDeclaration 认识的字段。
+        let keys: Vec<&str> = decl.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 3);
+        for key in ["name", "description", "parameters"] {
+            assert!(keys.contains(&key), "missing {key}");
+        }
+        assert!(decl.get("strict").is_none());
+
+        let p = &decl["parameters"];
+        assert_eq!(p["type"], "object");
+        assert!(p.get("$schema").is_none());
+        assert!(p.get("$defs").is_none());
+        assert!(p.get("additionalProperties").is_none());
+
+        assert_eq!(p["properties"]["path"]["type"], "string");
+        assert_eq!(p["properties"]["path"]["nullable"], true);
+        assert_eq!(p["properties"]["limit"]["minimum"], 1);
+        assert!(p["properties"]["limit"].get("exclusiveMinimum").is_none());
+        assert_eq!(p["properties"]["mode"]["enum"], json!(["fast"]));
+        assert!(p["properties"]["mode"].get("const").is_none());
+        // `$ref` 无法在不引入 Gemini 不认识的 `$defs` 的前提下表达，退化为宽松 schema。
+        assert_eq!(p["properties"]["ref"], json!({}));
+        assert_eq!(p["properties"]["tags"]["type"], "array");
+        assert_eq!(p["properties"]["tags"]["items"], json!({"type": "string"}));
+        assert_eq!(p["properties"]["tags"]["minItems"], 1);
+        assert_eq!(
+            p["properties"]["either"]["anyOf"],
+            json!([{"type": "string"}, {"type": "integer"}])
+        );
+        // required 只保留字符串。
+        assert_eq!(p["required"], json!(["path"]));
+    }
+
+    /// 多个非 null 的联合类型没有单值 `type` 可表达，用上游接受的 `anyOf`。
+    #[test]
+    fn multi_type_union_becomes_any_of() {
+        let out = sanitize_schema(json!({"type": ["string", "integer", "null"]}));
+        assert_eq!(out["nullable"], true);
+        assert!(out.get("type").is_none());
+        assert_eq!(out["anyOf"], json!([{"type": "string"}, {"type": "integer"}]));
+    }
+
+    /// 缺失或非对象的 parameters 必须补成空的 object schema；无名工具跳过。
+    #[test]
+    fn tool_without_name_or_parameters_still_produces_valid_declaration() {
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"description": "no name"}},
+                {"type": "function", "function": {"name": "f", "parameters": true}}
+            ]
+        });
+        let g = chat_to_gemini(&body, "m");
+        let decls = g["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0]["name"], "f");
+        assert_eq!(decls[0]["parameters"], json!({"type": "object", "properties": {}}));
     }
 }
