@@ -442,6 +442,7 @@ async fn native_probe(
                 effort: Default::default(),
         max_tokens: Default::default(),
         first_byte_timeout_secs: None,
+        upstream_model: None,
             },
         )
     } else if crate::adapters::is_gemini_pro(account) {
@@ -473,6 +474,7 @@ async fn native_probe(
                 effort: Default::default(),
                 max_tokens: Default::default(),
                 first_byte_timeout_secs: None,
+                upstream_model: None,
             },
         )
     } else {
@@ -503,6 +505,7 @@ async fn native_probe(
                 effort: Default::default(),
         max_tokens: Default::default(),
         first_byte_timeout_secs: None,
+        upstream_model: None,
             },
         )
     };

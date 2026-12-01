@@ -299,6 +299,7 @@ async fn messages_inner(
                                 effort,
                                 max_tokens,
                                 first_byte_timeout_secs: None,
+                                upstream_model: None,
                             }),
                             true,
                         )

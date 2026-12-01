@@ -593,6 +593,22 @@ pub struct ProviderRequest {
     /// Optional alias-specific first-byte timeout; streaming bodies remain unbounded.
     #[serde(skip)]
     pub first_byte_timeout_secs: Option<u64>,
+    /// 本次实际发给上游的模型名。
+    ///
+    /// gemini-pro 的家族名会按请求的思考预算改写成 `-low/-medium/-high/-xhigh`
+    /// 变体（`code_assist::build_request`），usage_logs 要记真正调用的那个，
+    /// 而不是客户端请求的家族名。与 `effort` 同理挂在 request 上：记账点只拿得到
+    /// 请求对象，单独返回的句柄会在函数边界被丢掉。
+    #[serde(skip)]
+    pub upstream_model: Option<String>,
+}
+
+impl ProviderRequest {
+    /// usage_logs 该记的模型名：优先记录实际发出去的模型，否则回落到调用方
+    /// 请求的名字。只用于记账/观测，客户端响应里的 model 字段不受影响。
+    pub fn logged_model<'a>(&'a self, requested: &'a str) -> &'a str {
+        self.upstream_model.as_deref().unwrap_or(requested)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -634,6 +650,7 @@ pub fn build_openai_passthrough(
         effort: Default::default(),
         max_tokens: Default::default(),
         first_byte_timeout_secs: None,
+        upstream_model: None,
     }
 }
 
@@ -771,6 +788,7 @@ pub fn build_passthrough_with_beta(
         effort,
         max_tokens,
         first_byte_timeout_secs: None,
+        upstream_model: None,
     }
 }
 
@@ -1129,6 +1147,27 @@ mod first_byte_timeout_tests {
     use serde_json::json;
     use std::time::Duration;
 
+    /// 记账名优先取实际发出去的模型；构造器没填时回落调用方请求名。
+    #[test]
+    fn logged_model_prefers_the_upstream_model() {
+        let mut req = ProviderRequest {
+            method: "POST".into(),
+            url: "http://127.0.0.1:9".into(),
+            headers: BTreeMap::new(),
+            body: json!({}),
+            effort: Default::default(),
+            max_tokens: Default::default(),
+            first_byte_timeout_secs: None,
+            upstream_model: Some("gemini-4-hydrogen-xhigh".into()),
+        };
+        assert_eq!(
+            req.logged_model("gemini-4-hydrogen"),
+            "gemini-4-hydrogen-xhigh"
+        );
+        req.upstream_model = None;
+        assert_eq!(req.logged_model("gemini-4-hydrogen"), "gemini-4-hydrogen");
+    }
+
     /// 起一个「accept 后把请求头读完，然后永远不发任何字节」的上游。
     async fn spawn_stalling_upstream() -> String {
         use tokio::io::AsyncReadExt;
@@ -1183,6 +1222,7 @@ mod first_byte_timeout_tests {
             effort: Default::default(),
             max_tokens: Default::default(),
             first_byte_timeout_secs: None,
+            upstream_model: None,
         }
     }
 

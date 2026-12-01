@@ -251,6 +251,7 @@ async fn gemini_inner(
             // 不含 max_tokens，所以这里无需收敛；OpenAI 兼容形状走 adapters 的构建器。
             max_tokens: Default::default(),
             first_byte_timeout_secs: None,
+            upstream_model: None,
         };
         if let Some(req) = ca_request {
             provider_request = req;
@@ -380,7 +381,9 @@ async fn gemini_inner(
             spawn_log_usage(
                 state.pool.clone(),
                 account.clone(),
-                model_resolution.target_model.clone(),
+                provider_request
+                    .logged_model(&model_resolution.target_model)
+                    .to_string(),
                 model_resolution.provider_id.clone(),
                 0,
                 0,
@@ -414,7 +417,7 @@ async fn gemini_inner(
             send_tui_request(&state.tui_tx, "/v1beta/models/...", status.as_u16(), start, &model_resolution.target_model);
             return gemini_streaming_passthrough(
                 response,
-                &model_resolution.target_model,
+                provider_request.logged_model(&model_resolution.target_model),
                 &account,
                 state.pool.clone(),
                 &model_resolution.provider_id,
@@ -463,7 +466,9 @@ async fn gemini_inner(
         spawn_log_usage(
             state.pool.clone(),
             account.clone(),
-            model_resolution.target_model.clone(),
+            provider_request
+                .logged_model(&model_resolution.target_model)
+                .to_string(),
             model_resolution.provider_id.clone(),
             prompt_tokens,
             completion_tokens,

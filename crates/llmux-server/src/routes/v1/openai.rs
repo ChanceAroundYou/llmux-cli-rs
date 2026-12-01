@@ -572,7 +572,7 @@ pub(crate) async fn dispatch_with_conversion(
                 continue;
             }
             let latency_ms = start.elapsed().as_millis() as i64;
-            spawn_log_usage(state.pool.clone(), (*account).clone(), model_name.clone(), res.provider_id.clone(), 0, 0, 0, 0, latency_ms, false, last_error.clone(), Some(forward_body.to_string()), None, Some(latency_ms), false, UsageAttribution::current());
+            spawn_log_usage(state.pool.clone(), (*account).clone(), provider_request.logged_model(&model_name).to_string(), res.provider_id.clone(), 0, 0, 0, 0, latency_ms, false, last_error.clone(), Some(forward_body.to_string()), None, Some(latency_ms), false, UsageAttribution::current());
             send_tui_request(&state.tui_tx, normalized_uri.path(), status.as_u16(), start, &model_name);
             if let Ok(v) = serde_json::from_str::<Value>(&error_body) { return (status, Json(v)).into_response(); }
             return (status, error_body).into_response();
@@ -601,6 +601,7 @@ pub(crate) async fn dispatch_with_conversion(
                 return gemini_pro_chat_streaming(
                     response,
                     &model_name,
+                    provider_request.logged_model(&model_name),
                     account,
                     state.pool.clone(),
                     start,
@@ -669,7 +670,7 @@ pub(crate) async fn dispatch_with_conversion(
             spawn_log_usage(
                 state.pool.clone(),
                 account.clone(),
-                model_name.clone(),
+                provider_request.logged_model(&model_name).to_string(),
                 account.provider_id.clone(),
                 prompt_tokens,
                 completion_tokens,
@@ -1269,6 +1270,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     // 命中候选的 usage 改写值（只有 Messages ingress + 被标记账户才有）。
     let mut hit_usage_override: Option<i64> = None;
     let mut hit_gemini = false;
+    // 命中候选实际发出去的上游模型（gemini-pro 家族名会改写成 effort 变体），
+    // 流式记账要用它，不能再用候选配置里的家族名。
+    let mut hit_upstream_model: Option<String> = None;
     let mut hit_back: Option<Back> = None;
     // 锁定 = 硬钉：只发锁定的那个候选，失败就如实报错。以前锁只冻结「迁移」，
     // 单次请求失败仍会顺着列表往下故障转移 —— 下游看到的模型照样换来换去，
@@ -1639,7 +1643,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             // 发出去的那档被接受了 → 记下来（与普通 dispatcher 同）。
             provider_request.effort.record_success();
             state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
-            hit_index = Some(i); hit_account = Some(account.clone()); hit_stream_resp = Some(response); hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
+            hit_index = Some(i); hit_account = Some(account.clone()); hit_stream_resp = Some(response); hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_upstream_model = provider_request.upstream_model.clone(); hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
         }
         let body_bytes = match response.bytes().await {
             Ok(b) => b,
@@ -1696,7 +1700,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         }
         let (converted, pt, ct, cr, cc) = back_convert_non_streaming(back, &data, &cand.model, &custom_tools);
         let latency_ms = start.elapsed().as_millis() as i64;
-        spawn_log_usage(state.pool.clone(), account.clone(), cand.model.clone(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(body.to_string()), Some(converted.to_string()), Some(latency_ms), false, UsageAttribution::current());
+        spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&cand.model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(body.to_string()), Some(converted.to_string()), Some(latency_ms), false, UsageAttribution::current());
         provider_request.effort.record_success();
         state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
         let override_tokens = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id));
@@ -1718,7 +1722,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &cand_model);
             return match back {
                 Back::Passthrough if hit_gemini => {
-                    gemini_pro_chat_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), hit_usage_override).await
+                    let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);
+                    gemini_pro_chat_streaming(resp, &cand_model, usage_model, &account, state.pool.clone(), start, Some(body.to_string()), hit_usage_override).await
                 }
                 Back::Passthrough => {
                     if ingress == Protocol::Messages {
@@ -2489,6 +2494,7 @@ async fn openai_dispatch(
             effort,
             max_tokens,
             first_byte_timeout_secs: model_resolution.first_byte_timeout_secs,
+            upstream_model: None,
         };
 
         tracing::info!(
@@ -3386,9 +3392,14 @@ async fn openai_streaming_passthrough(
 /// 只用于 `gemini-pro` 账户的 Chat 流式入口：上游每条 `data:` 都裹着
 /// `{"response": ...}`，先拆包再转成 OpenAI chunk；结束补 `[DONE]`。
 /// 记账口径与 `openai_streaming_passthrough` 一致：失败/截断不得记成功。
+///
+/// `model` 是客户端请求的名字（响应 chunk 的 `model` 字段用它），
+/// `usage_model` 是实际上游模型（effort 选中的变体），只用于 usage_logs。
+#[allow(clippy::too_many_arguments)]
 async fn gemini_pro_chat_streaming(
     response: reqwest::Response,
     model: &str,
+    usage_model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
     start: Instant,
@@ -3396,6 +3407,7 @@ async fn gemini_pro_chat_streaming(
     _usage_override: Option<i64>,
 ) -> Response {
     let model = model.to_string();
+    let usage_model = usage_model.to_string();
     let account = account.clone();
     let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(64);
     let client_ip = super::helpers::current_client_ip();
@@ -3505,7 +3517,7 @@ async fn gemini_pro_chat_streaming(
         spawn_log_usage_ip(
             pool.clone(),
             account.clone(),
-            model.clone(),
+            usage_model.clone(),
             account.provider_id.clone(),
             prompt_tokens,
             completion_tokens,
@@ -4249,6 +4261,7 @@ async fn anthropic_fallback_response(
         effort: Default::default(),
         max_tokens,
         first_byte_timeout_secs: None,
+        upstream_model: None,
     };
 
     let response = match execute_provider_request(&provider_request).await {

@@ -121,6 +121,9 @@ async fn antigravity_request_wraps_gemini_body_with_agent_identity() {
         Some(llmux_core::gemini_auth::ANTIGRAVITY_USER_AGENT)
     );
     assert_eq!(req.body["model"], model);
+    // usage_logs 要记实际发出去的模型（非家族名时就是请求名本身）。
+    assert_eq!(req.upstream_model.as_deref(), Some(model));
+    assert_eq!(req.logged_model("alias-name"), model);
     assert_eq!(req.body["project"], "proj-1");
     assert_eq!(req.body["userAgent"], "antigravity");
     assert_eq!(req.body["requestType"], "agent");
@@ -183,6 +186,15 @@ async fn family_name_selects_the_variant_from_the_requested_effort() {
     .await
     .unwrap();
     assert_eq!(req.body["model"], "gemini-4-hydrogen-xhigh");
+    // 记账必须拿到变体，而不是客户端请求的家族名。
+    assert_eq!(
+        req.upstream_model.as_deref(),
+        Some("gemini-4-hydrogen-xhigh")
+    );
+    assert_eq!(
+        req.logged_model("gemini-4-hydrogen"),
+        "gemini-4-hydrogen-xhigh"
+    );
     assert!(req.body["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"].is_null());
     assert_eq!(
         req.body["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],

@@ -50,6 +50,7 @@ pub fn build_anthropic_passthrough_request(
         // 同上：这条路径的 body 已定稿，max_tokens 收敛在 adapters 侧完成。
         max_tokens: Default::default(),
         first_byte_timeout_secs: None,
+        upstream_model: None,
     })
 }
 

@@ -104,7 +104,7 @@ pub async fn build_request(
         "project": project,
         "requestId": format!("agent/{session}/{}/{trajectory}/{step}", gemini_auth::now_ms()),
         "request": request,
-        "model": upstream_model,
+        "model": upstream_model.clone(),
         "userAgent": "antigravity",
         "requestType": "agent",
     });
@@ -116,6 +116,8 @@ pub async fn build_request(
         effort: Default::default(),
         max_tokens: Default::default(),
         first_byte_timeout_secs: None,
+        // usage_logs 记实际调用的变体，而不是客户端请求的家族名。
+        upstream_model: Some(upstream_model),
     })
 }
 
