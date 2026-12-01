@@ -14,26 +14,30 @@ pub async fn get_models_health(Extension(state): Extension<AppState>) -> Respons
     // timestamp as last_checked. Also include limits_cache (JSON-parsed),
     // limits_cache_updated_at, and account alias/provider from accounts table.
     // 键集合 = 真实流量 ∪ 拨测结果。必须取并集：只拨测过、没被真实调用过的
-    // (账户, 模型) 在旧写法（FROM usage_logs）下会整个消失。
-    let rows: Vec<SqliteRow> = match sqlx::query(
-        "SELECT k.account_id, k.model, a.provider_id, a.limits_cache, a.limits_cache_updated_at, \
+    // (账户, 模型) 在旧写法（FROM usage_logs）下会整个消失。流量侧的模型名
+    // 经 `TRAFFIC_CTE` 折回模型页展示的名字（gemini-pro 的 effort 变体 → 家族名）。
+    let query = format!(
+        "WITH {TRAFFIC_CTE} \
+         SELECT k.account_id, k.model, a.provider_id, a.limits_cache, a.limits_cache_updated_at, \
                 a.alias AS account_name, \
                 t.timestamp AS traffic_at, t.success AS traffic_ok, \
                 t.latency_ms AS traffic_latency, t.error_message AS traffic_err \
          FROM ( \
-           SELECT account_id, model FROM usage_logs \
+           SELECT account_id, model FROM traffic \
            UNION \
            SELECT account_id, model FROM model_test_results \
          ) k \
          JOIN accounts a ON a.id = k.account_id \
-         LEFT JOIN usage_logs t ON t.id = ( \
-           SELECT id FROM usage_logs \
+         LEFT JOIN traffic t ON t.id = ( \
+           SELECT id FROM traffic \
            WHERE account_id = k.account_id AND model = k.model \
            ORDER BY id DESC LIMIT 1 \
          )",
-    )
-    .fetch_all(&state.pool)
-    .await
+        TRAFFIC_CTE = super::TRAFFIC_CTE,
+    );
+    let rows: Vec<SqliteRow> = match sqlx::query(&query)
+        .fetch_all(&state.pool)
+        .await
     {
         Ok(r) => r,
         Err(e) => {

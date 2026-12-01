@@ -19,6 +19,93 @@ pub use health::get_models_health;
 pub use summary::get_models_summary;
 pub use testing::{get_test_queue_status, start_test_queue, test_model};
 
+/// 真实流量的「展示模型名」CTE，供 models/health 与 models/summary 共用。
+///
+/// usage_logs.model 记的是实际发出去的模型；gemini-pro 的家族名会在请求时按
+/// effort 改写成 `-low/-medium/-high/-xhigh` 变体。模型页只展示家族名，所以
+/// 健康/摘要的键必须折回家族，否则家族卡片会丢掉真实流量状态、页面反而多出
+/// 几个不存在的变体行。`-tiered-*` 是独立模型（不在折叠范围内），不参与后缀剥离。
+///
+/// 后缀长度含连字符：low=4、medium=7、high=5、xhigh=6。
+pub(crate) const TRAFFIC_CTE: &str = "traffic AS ( \
+    SELECT u.id, u.account_id, u.timestamp, u.success, u.latency_ms, u.error_message, \
+           CASE \
+             WHEN a.provider_id = 'gemini-pro' AND u.model NOT LIKE '%-tiered-%' AND u.model LIKE '%-low' \
+               THEN substr(u.model, 1, length(u.model) - 4) \
+             WHEN a.provider_id = 'gemini-pro' AND u.model NOT LIKE '%-tiered-%' AND u.model LIKE '%-medium' \
+               THEN substr(u.model, 1, length(u.model) - 7) \
+             WHEN a.provider_id = 'gemini-pro' AND u.model NOT LIKE '%-tiered-%' AND u.model LIKE '%-high' \
+               THEN substr(u.model, 1, length(u.model) - 5) \
+             WHEN a.provider_id = 'gemini-pro' AND u.model NOT LIKE '%-tiered-%' AND u.model LIKE '%-xhigh' \
+               THEN substr(u.model, 1, length(u.model) - 6) \
+             ELSE u.model \
+           END AS model \
+    FROM usage_logs u JOIN accounts a ON a.id = u.account_id \
+  )";
+
+#[cfg(test)]
+mod traffic_cte_tests {
+    use super::TRAFFIC_CTE;
+
+    /// 只对 gemini-pro 账户的 effort 变体折回家族名；`-tiered-*`、`sonar` 和非
+    /// gemini-pro 账户的模型保持原样（它们本来就不在折叠范围内）。
+    #[tokio::test]
+    async fn traffic_cte_collapses_only_gemini_effort_variants() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE accounts (id INTEGER PRIMARY KEY, provider_id TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE usage_logs (id INTEGER PRIMARY KEY, account_id INTEGER, model TEXT, \
+             timestamp INTEGER, success INTEGER, latency_ms INTEGER, error_message TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO accounts (id, provider_id) VALUES (1,'gemini-pro'),(2,'custom')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (account, model) in [
+            (1, "gemini-4-hydrogen-low"),
+            (1, "gemini-4-hydrogen-medium"),
+            (1, "gemini-4-hydrogen-high"),
+            (1, "gemini-4-hydrogen-xhigh"),
+            (1, "gemini-4-hydrogen-tiered-high"),
+            (1, "gemini-4-hydrogen-sonar"),
+            (1, "gpt-oss-120b-medium"),
+            (2, "gpt-oss-120b-medium"),
+        ] {
+            sqlx::query("INSERT INTO usage_logs (account_id, model, timestamp, success) VALUES (?, ?, 0, 1)")
+                .bind(account)
+                .bind(model)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as(&format!("WITH {TRAFFIC_CTE} SELECT account_id, model FROM traffic ORDER BY id"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let got: Vec<(i64, &str)> = rows.iter().map(|(a, m)| (*a, m.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "gemini-4-hydrogen"),
+                (1, "gemini-4-hydrogen"),
+                (1, "gemini-4-hydrogen"),
+                (1, "gemini-4-hydrogen"),
+                (1, "gemini-4-hydrogen-tiered-high"),
+                (1, "gemini-4-hydrogen-sonar"),
+                (1, "gpt-oss-120b"),
+                (2, "gpt-oss-120b-medium"),
+            ]
+        );
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TestQueueState {
     pub is_running: bool,

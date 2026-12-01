@@ -125,15 +125,17 @@ async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
 
 async fn fetch_model_health(state: &AppState) -> anyhow::Result<Value> {
     // 与 /api/models/health 同源：真实流量 ∪ 拨测结果，展示「最近一次」。
-    let rows = sqlx::query(
-        "SELECT k.account_id, a.provider_id, k.model, a.limits_cache, a.limits_cache_updated_at, a.alias AS account_name, \
+    // 流量侧模型名经 `TRAFFIC_CTE` 折回展示名（gemini-pro 的 effort 变体 → 家族名）。
+    let query = format!(
+        "WITH {TRAFFIC_CTE} \
+         SELECT k.account_id, a.provider_id, k.model, a.limits_cache, a.limits_cache_updated_at, a.alias AS account_name, \
                 t.timestamp AS traffic_at, t.success AS traffic_ok, t.latency_ms AS traffic_latency, t.error_message AS traffic_err \
-         FROM (SELECT account_id, model FROM usage_logs UNION SELECT account_id, model FROM model_test_results) k \
+         FROM (SELECT account_id, model FROM traffic UNION SELECT account_id, model FROM model_test_results) k \
          JOIN accounts a ON a.id = k.account_id \
-         LEFT JOIN usage_logs t ON t.id = (SELECT id FROM usage_logs WHERE account_id = k.account_id AND model = k.model ORDER BY id DESC LIMIT 1)",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+         LEFT JOIN traffic t ON t.id = (SELECT id FROM traffic WHERE account_id = k.account_id AND model = k.model ORDER BY id DESC LIMIT 1)",
+        TRAFFIC_CTE = crate::routes::models::TRAFFIC_CTE,
+    );
+    let rows = sqlx::query(&query).fetch_all(&state.pool).await?;
     let tests = llmux_core::probe::load_test_results(&state.pool).await;
     let out: Vec<Value> = rows
         .iter()
