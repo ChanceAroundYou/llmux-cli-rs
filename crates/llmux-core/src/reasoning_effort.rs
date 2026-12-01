@@ -883,6 +883,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 观测表是进程级全局状态，这些测试各自 reset/写入；并行跑会互相清空，
+    /// 所以在测试期间串行化。每个测试都是 0.00s，串行的代价可以忽略。
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn cap(levels: &[&str]) -> BTreeSet<String> {
         set_of(levels)
     }
@@ -891,6 +898,7 @@ mod tests {
 
     #[test]
     fn pick_supported_takes_the_highest_level_at_or_below_the_request() {
+        let _serial = serial();
         let supported = cap(&["low", "medium", "high"]);
         assert_eq!(pick_supported("max", &supported), "high");
         assert_eq!(pick_supported("high", &supported), "high");
@@ -905,6 +913,7 @@ mod tests {
 
     #[test]
     fn step_down_walks_one_rung_and_stops_at_the_bottom() {
+        let _serial = serial();
         assert_eq!(step_down("max"), "xhigh");
         assert_eq!(step_down("xhigh"), "high");
         assert_eq!(step_down("none"), "");
@@ -915,6 +924,7 @@ mod tests {
 
     #[test]
     fn medium_and_high_are_unconditional_while_xhigh_and_max_are_opt_in() {
+        let _serial = serial();
         let gpt5 = static_capability("openai", "gpt-5");
         // medium/high 无条件
         assert!(gpt5.supported.contains("medium"));
@@ -929,6 +939,7 @@ mod tests {
 
     #[test]
     fn o_series_rejects_none_and_minimal_but_keeps_medium_and_high() {
+        let _serial = serial();
         let o3 = static_capability("openai", "o3-mini");
         assert_eq!(o3.supported, cap(&["low", "medium", "high"]));
         assert!(!o3.supported.contains("none"));
@@ -939,6 +950,7 @@ mod tests {
     /// 最长前缀优先：`gpt-5-pro` 不能被 `gpt-5` 的规则吃掉。
     #[test]
     fn longest_model_prefix_wins() {
+        let _serial = serial();
         // 两条规则目前同级，但断言走的是「先匹配 gpt-5 分支」这条路径
         assert_eq!(
             static_capability("openai", "gpt-5-pro").supported,
@@ -955,6 +967,7 @@ mod tests {
 
     #[test]
     fn a_provider_absent_from_the_table_is_unknown_not_portable() {
+        let _serial = serial();
         let c = static_capability("api123", "some-model");
         assert_eq!(c.source, Source::Unknown);
         assert!(c.supported.is_empty(), "缺失信号不等于支持");
@@ -962,6 +975,7 @@ mod tests {
 
     #[test]
     fn llmux_relay_providers_all_land_on_unknown() {
+        let _serial = serial();
         // 这些是 llmux 真实的上游，全是中转站：fail-closed 让它们不再裸传 max
         for provider in [
             "copilot",
@@ -992,6 +1006,7 @@ mod tests {
 
     #[test]
     fn fail_closed_means_no_effort_parameter_at_all() {
+        let _serial = serial();
         let d = decide("api123", "some-model", "max");
         assert_eq!(d.applied, "");
         assert!(d.adjusted);
@@ -1000,6 +1015,7 @@ mod tests {
 
     #[test]
     fn anthropic_gets_no_effort_and_says_why() {
+        let _serial = serial();
         let c = static_capability("anthropic", "claude-opus-5");
         assert!(c.supported.is_empty());
         assert!(c.reason.contains("thinking.budget_tokens"));
@@ -1013,6 +1029,7 @@ mod tests {
 
     #[test]
     fn an_absent_effort_leaves_the_request_untouched() {
+        let _serial = serial();
         let d = decide("openai", "gpt-5", "");
         assert_eq!(d.applied, "");
         assert!(!d.adjusted);
@@ -1020,6 +1037,7 @@ mod tests {
 
     #[test]
     fn a_supported_request_is_passed_through_verbatim() {
+        let _serial = serial();
         let d = decide("openai", "gpt-5", "high");
         assert_eq!(d.applied, "high");
         assert!(!d.adjusted);
@@ -1027,6 +1045,7 @@ mod tests {
 
     #[test]
     fn an_opt_in_tier_is_dropped_to_the_highest_level_the_table_allows() {
+        let _serial = serial();
         // gpt-5 有 xhigh 无 max → 落到 xhigh，不是直接丢弃
         let d = decide("openai", "gpt-5", "max");
         assert_eq!(d.applied, "xhigh");
@@ -1039,6 +1058,7 @@ mod tests {
 
     #[test]
     fn a_rejection_narrows_the_capability_of_the_same_deployment() {
+        let _serial = serial();
         reset_observations();
         // 未知 provider：先什么都不知道 → fail-closed
         assert_eq!(decide("api123", "m1", "high").applied, "");
@@ -1064,6 +1084,7 @@ mod tests {
 
     #[test]
     fn observations_are_scoped_per_deployment() {
+        let _serial = serial();
         reset_observations();
         note_unsupported("deepseek", "deepseek-v4", "high");
         assert!(!capability_for("deepseek", "deepseek-v4")
@@ -1079,6 +1100,7 @@ mod tests {
 
     #[test]
     fn the_exact_provider_code_is_recognized() {
+        let _serial = serial();
         assert!(is_effort_unsupported(
             r#"{"error":{"code":"reasoning_effort_not_supported"}}"#
         ));
@@ -1088,6 +1110,7 @@ mod tests {
     /// 得到 `[object Object]`，只看顶层会全部漏掉。
     #[test]
     fn nested_error_bodies_are_unwrapped_recursively() {
+        let _serial = serial();
         assert!(is_effort_unsupported(
             r#"{"error":{"message":"reasoning_effort_not_supported"}}"#
         ));
@@ -1106,6 +1129,7 @@ mod tests {
     /// 说 unsupported，两者隔着一百多字符。按字符距离判会漏掉这一条。
     #[test]
     fn the_param_and_message_split_of_a_vendor_error_is_recognized() {
+        let _serial = serial();
         assert!(is_effort_unsupported(
             r#"{"error":{"message":"Unsupported value: 'xhigh' is not supported with this model.","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_value"}}"#
         ));
@@ -1113,6 +1137,7 @@ mod tests {
 
     #[test]
     fn unrelated_upstream_errors_are_not_misread_as_effort_problems() {
+        let _serial = serial();
         // 误记的代价是「以后永远不发这个档位」，比漏记糟得多
         assert!(!is_effort_unsupported(
             r#"{"error":{"message":"Rate limit reached for requests"}}"#
@@ -1130,6 +1155,7 @@ mod tests {
 
     #[test]
     fn apply_rewrites_the_body_and_returns_a_note_carrying_what_was_sent() {
+        let _serial = serial();
         let mut body = json!({"model":"gpt-5","reasoning_effort":"max"});
         let note = apply_reasoning_effort(&mut body, "openai", "gpt-5", Protocol::Chat);
         assert_eq!(body["reasoning_effort"], "xhigh");
@@ -1138,6 +1164,7 @@ mod tests {
 
     #[test]
     fn apply_deletes_the_field_when_nothing_is_known() {
+        let _serial = serial();
         let mut body = json!({"model":"m","reasoning_effort":"max"});
         let note = apply_reasoning_effort(&mut body, "api123", "m", Protocol::Chat);
         assert!(
@@ -1149,6 +1176,7 @@ mod tests {
 
     #[test]
     fn apply_leaves_anthropic_and_gemini_targets_alone() {
+        let _serial = serial();
         let mut body = json!({"reasoning_effort":"high"});
         let note =
             apply_reasoning_effort(&mut body, "anthropic", "claude-opus-5", Protocol::Messages);
@@ -1165,6 +1193,7 @@ mod tests {
 
     #[test]
     fn a_body_without_effort_is_never_touched() {
+        let _serial = serial();
         let original = json!({"model":"gpt-5","messages":[]});
         let mut body = original.clone();
         let note = apply_reasoning_effort(&mut body, "openai", "gpt-5", Protocol::Chat);
@@ -1175,6 +1204,7 @@ mod tests {
     /// 验收标准第 3 条：一次 rejection 后，同一 deployment 的后续请求不再重复失败。
     #[test]
     fn one_rejection_stops_the_same_deployment_from_failing_again() {
+        let _serial = serial();
         reset_observations();
         // 第一轮：Unknown → 不发 effort。上游因为别的原因抱怨了 effort 字段
         // （模拟一个中转站对任何 effort 都炸），被记下来。
@@ -1196,6 +1226,7 @@ mod tests {
 
     #[test]
     fn a_rejection_note_ignores_errors_that_are_about_something_else() {
+        let _serial = serial();
         reset_observations();
         note_supported("deepseek", "v4", "high");
         let note = EffortNote {
@@ -1210,6 +1241,7 @@ mod tests {
 
     #[test]
     fn success_notes_the_level_that_worked() {
+        let _serial = serial();
         reset_observations();
         let note = EffortNote {
             provider: "deepseek".into(),
@@ -1229,6 +1261,7 @@ mod tests {
     /// `record_success` 见到空串就返回，表在生产上一直是 0 行。
     #[test]
     fn a_silent_success_still_teaches_an_unknown_provider_what_it_accepts() {
+        let _serial = serial();
         reset_observations();
         let mut body = json!({"reasoning_effort": "high"});
         let note = apply_reasoning_effort(&mut body, "api123", "m1", Protocol::Chat);
