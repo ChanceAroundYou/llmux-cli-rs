@@ -51,10 +51,10 @@ pub async fn messages(
     let requested_model = parsed
         .as_ref()
         .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
-    let prefix_hash = parsed.as_ref().map(super::cache_attr::prefix_hash);
+    let prefix_hashes = parsed.as_ref().map(super::cache_attr::hashes);
     super::helpers::with_usage_attribution(
         requested_model.as_deref(),
-        prefix_hash,
+        prefix_hashes,
         messages_inner(Extension(state), Extension(auth), axum::extract::OriginalUri(uri), headers, raw_body),
     )
     .await

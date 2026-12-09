@@ -4,9 +4,20 @@
 //! cannot see it. But `usage_logs` already carries the split — `input_tokens` is
 //! the re-prefill "read" length, `cache_read_input_tokens` is the reused prefix.
 //! This module turns that per-request split into a coarse classification of *why*
-//! a request re-prefilled, keyed by `(api_key_id, client_ip, prefix_hash)` where
-//! `prefix_hash` covers `system` + the first `user` message — the bytes that must
-//! stay byte-stable for basalt to reuse KV across turns/sessions.
+//! a request re-prefilled.
+//!
+//! Lineage identity is `(account_id, api_key_id, client_ip, system_hash,
+//! first_user_hash)`. The upstream **account id** is part of the key because KV
+//! reuse only happens within one upstream — a client that hops accounts (aggregate
+//! failover, manual model switch) must not be scored against another account's
+//! cache, which is what produced false `partial` rows before.
+//!
+//! `system_hash` and `first_user_hash` are hashed separately so the two failure
+//! modes stay distinct:
+//! - **system drift** (mechanism ①): same conversation — same first user — but the
+//!   `system` bytes changed between two requests → `variant`.
+//! - **new conversation**: a different first user is simply a cold start →
+//!   `no_match`, never `variant`.
 //!
 //! `fork_offset = last_total − reused`: how many tokens of this request's prompt
 //! were *already seen* on this lineage but had to be recomputed. Zero means the
@@ -14,15 +25,15 @@
 //! the cached prefix was dropped and re-prefilled.
 //!
 //! Classification (labels read off the `[cache] … kind=` log line):
-//! - `no_match` — no prior lineage for this prefix: cold start.
+//! - `no_match` — no prior lineage and no system drift: cold start / new conversation.
 //! - `partial`  — same lineage, `fork_offset ≥ FORK_THRESHOLD`: prefix reused but
 //!   the tail was recomputed (the dominant waste when a history forks).
-//! - `variant`  — same `(key, ip)` was recently talking with a *different* prefix:
-//!   the system prompt / first user bytes drifted, isolating a new lineage.
+//! - `variant`  — same conversation but `system` bytes drifted: lineage isolated
+//!   by an unstable system prompt (mechanism ①).
 //! - `extend`   — same lineage, `fork_offset < FORK_THRESHOLD`: clean append, no waste.
 //!
-//! The `extend` bucket is the "no waste" baseline — without it the three waste
-//! rates above would be diluted by every healthy turn and become unreadable.
+//! `extend` is the "no waste" baseline — without it the three waste rates above
+//! would be diluted by every healthy turn and become unreadable.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -32,8 +43,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// A lineage untouched for longer than this is treated as expired, so a returning
-/// user is classified `no_match` rather than a stale `partial`. 30 min.
+/// A lineage/conversation untouched for longer than this is treated as expired,
+/// so a returning user is classified `no_match` rather than a stale `partial`. 30 min.
 const LINEAGE_TTL: Duration = Duration::from_secs(30 * 60);
 /// `fork_offset` below this many tokens is a clean append (mostly new tail).
 const FORK_THRESHOLD: i64 = 256;
@@ -60,20 +71,27 @@ impl CacheKind {
     }
 }
 
+/// `(system_hash, first_user_hash)` — the two prefix components that must stay
+/// byte-stable for KV reuse, hashed separately so system drift is distinguishable
+/// from a mere new conversation.
+pub type PrefixHashes = (u64, u64);
+
 struct Lineage {
     last_total: i64,
     last_seen: Instant,
 }
 
-struct Client {
-    prefix_hash: u64,
+struct Conversation {
+    system_hash: u64,
     last_seen: Instant,
 }
 
 #[derive(Default)]
 struct Registry {
-    lineages: HashMap<(Option<i64>, Option<String>, u64), Lineage>,
-    clients: HashMap<(Option<i64>, Option<String>), Client>,
+    /// (account, key, ip, system_hash, first_user_hash) -> high-water prompt total.
+    lineages: HashMap<(i64, Option<i64>, Option<String>, u64, u64), Lineage>,
+    /// (account, key, ip, first_user_hash) -> last system_hash, to spot drift.
+    conversations: HashMap<(i64, Option<i64>, Option<String>, u64), Conversation>,
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -81,55 +99,57 @@ fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
 }
 
-/// Hash of the token prefix that must stay byte-stable for KV reuse:
-/// `system` + the first `user` message. Hashing the serialized `Value` is a
-/// faithful proxy — serde preserves the client's own object key order, so any
-/// formatting change the client actually sent will (correctly) change the hash.
-pub fn prefix_hash(v: &Value) -> u64 {
+fn hash_str(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
-    if let Some(sys) = v.get("system") {
-        sys.to_string().hash(&mut h);
-    }
-    if let Some(msgs) = v.get("messages").and_then(Value::as_array) {
-        if let Some(first_user) = msgs
-            .iter()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-        {
-            first_user.to_string().hash(&mut h);
-        }
-    }
+    s.hash(&mut h);
     h.finish()
 }
 
-/// Record one successful request and classify it against prior traffic.
-/// `reused` = `cache_read_input_tokens`; `total` = full prompt length
-/// (`input + cache_read + cache_creation`). Returns `(kind, fork_offset)`.
+/// `(system_hash, first_user_hash)` for the bytes that must stay byte-stable for
+/// KV reuse. Hashing the serialized `Value` is a faithful proxy — serde preserves
+/// the client's own object key order, so any formatting change the client actually
+/// sent will (correctly) change the hash.
+pub fn hashes(v: &Value) -> PrefixHashes {
+    let system_hash = v.get("system").map(|s| hash_str(&s.to_string())).unwrap_or(0);
+    let first_user_hash = v
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|msgs| {
+            msgs.iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        })
+        .map(|m| hash_str(&m.to_string()))
+        .unwrap_or(0);
+    (system_hash, first_user_hash)
+}
+
+/// Record one successful request and classify it against prior traffic for the
+/// same upstream account. `reused` = `cache_read_input_tokens`; `total` = full
+/// prompt length (`input + cache_read + cache_creation`).
+/// Returns `(kind, fork_offset)`.
 pub fn observe(
+    account_id: i64,
     api_key_id: Option<i64>,
     client_ip: Option<&str>,
-    prefix: u64,
+    hashes: PrefixHashes,
     total: i64,
     reused: i64,
 ) -> (CacheKind, i64) {
+    let (system_hash, first_user_hash) = hashes;
     let now = Instant::now();
     let ip = client_ip.map(str::to_string);
-    let lineage_key = (api_key_id, ip.clone(), prefix);
-    let client_key = (api_key_id, ip);
+    let lineage_key = (account_id, api_key_id, ip.clone(), system_hash, first_user_hash);
+    let conv_key = (account_id, api_key_id, ip, first_user_hash);
 
     let mut reg = registry().lock().unwrap();
     if reg.lineages.len() >= MAX_ENTRIES {
         reg.lineages.clear();
     }
-    if reg.clients.len() >= MAX_ENTRIES {
-        reg.clients.clear();
+    if reg.conversations.len() >= MAX_ENTRIES {
+        reg.conversations.clear();
     }
 
-    // Did this (key, ip) recently talk with a *different* prefix? → variant.
-    let variant = reg.clients.get(&client_key).is_some_and(|c| {
-        c.prefix_hash != prefix && now.duration_since(c.last_seen) < LINEAGE_TTL
-    });
-
-    // Prior total for this exact lineage (only if fresh).
+    // Prior total for this exact (account, key, ip, system, first-user) lineage.
     let last_total = reg
         .lineages
         .get(&lineage_key)
@@ -140,8 +160,20 @@ pub fn observe(
     let kind = match last_total {
         Some(_) if fork_off >= FORK_THRESHOLD => CacheKind::Partial,
         Some(_) => CacheKind::Extend,
-        None if variant => CacheKind::Variant,
-        None => CacheKind::NoMatch,
+        None => {
+            // No lineage for these exact bytes. If the same conversation (same
+            // first user) was recently seen with a *different* system hash, the
+            // system prompt drifted (mechanism ①); otherwise it's a plain cold
+            // start / new conversation.
+            let drifted = reg.conversations.get(&conv_key).is_some_and(|c| {
+                c.system_hash != system_hash && now.duration_since(c.last_seen) < LINEAGE_TTL
+            });
+            if drifted {
+                CacheKind::Variant
+            } else {
+                CacheKind::NoMatch
+            }
+        }
     };
 
     let new_total = last_total.map_or(total, |p| p.max(total));
@@ -149,7 +181,8 @@ pub fn observe(
         lineage_key,
         Lineage { last_total: new_total, last_seen: now },
     );
-    reg.clients.insert(client_key, Client { prefix_hash: prefix, last_seen: now });
+    reg.conversations
+        .insert(conv_key, Conversation { system_hash, last_seen: now });
 
     (kind, fork_off)
 }
@@ -167,46 +200,62 @@ mod tests {
     }
 
     #[test]
-    fn prefix_hash_is_stable_for_same_bytes_and_differs_for_content() {
-        assert_eq!(prefix_hash(&v("S", "u1")), prefix_hash(&v("S", "u1")));
-        assert_ne!(prefix_hash(&v("S", "u1")), prefix_hash(&v("S", "u2")));
-        assert_ne!(prefix_hash(&v("S1", "u1")), prefix_hash(&v("S2", "u1")));
-        // First user only — later turns don't affect the prefix.
+    fn hashes_are_stable_and_split() {
+        let (sys, u1) = hashes(&v("S", "u1"));
+        assert_eq!(hashes(&v("S", "u1")), (sys, u1));
+        // system change moves only system_hash
+        assert_ne!(hashes(&v("S2", "u1")), (sys, u1));
+        // first-user change moves only first_user_hash
+        assert_ne!(hashes(&v("S", "u2")), (sys, u1));
+        // later turns don't affect either component
         let mut a = v("S", "u1");
         a["messages"]
             .as_array_mut()
             .unwrap()
             .push(json!({"role": "user", "content": "later"}));
-        assert_eq!(prefix_hash(&v("S", "u1")), prefix_hash(&a));
+        assert_eq!(hashes(&a), (sys, u1));
     }
 
     #[test]
     fn classification_covers_all_four_kinds() {
-        // Unique key space per assertion so the global registry never collides.
-        let k = 7001;
+        let a = 9001;
+        let ip = Some("1.1.1.1");
+        let h = (111, 222);
         // cold
-        assert_eq!(observe(Some(k), Some("1.1.1.1"), 10, 1000, 0).0, CacheKind::NoMatch);
+        assert_eq!(observe(a, Some(1), ip, h, 1000, 0).0, CacheKind::NoMatch);
         // clean append: reused == prior total, small tail
-        assert_eq!(observe(Some(k), Some("1.1.1.1"), 10, 1300, 1000), (CacheKind::Extend, 0));
+        assert_eq!(observe(a, Some(1), ip, h, 1300, 1000), (CacheKind::Extend, 0));
         // partial fork: reused well below prior total
-        assert_eq!(observe(Some(k), Some("1.1.1.1"), 10, 1400, 200), (CacheKind::Partial, 1100));
-        // variant: same key/ip, different prefix, no lineage for it
-        assert_eq!(observe(Some(k), Some("1.1.1.1"), 11, 900, 0).0, CacheKind::Variant);
+        assert_eq!(observe(a, Some(1), ip, h, 1400, 200), (CacheKind::Partial, 1100));
+        // variant: same conversation (first_user), system hash drifted
+        assert_eq!(observe(a, Some(1), ip, (999, 222), 900, 0).0, CacheKind::Variant);
+    }
+
+    #[test]
+    fn new_conversation_is_no_match_not_variant() {
+        let a = 9002;
+        let ip = Some("2.2.2.2");
+        observe(a, Some(1), ip, (10, 20), 1000, 0);
+        // different first user, same system → new conversation → no_match
+        assert_eq!(observe(a, Some(1), ip, (10, 21), 800, 0).0, CacheKind::NoMatch);
+    }
+
+    #[test]
+    fn different_account_is_its_own_lineage() {
+        let ip = Some("3.3.3.3");
+        let h = (5, 6);
+        observe(100, Some(1), ip, h, 1000, 0);
+        // same client/hashes but a different upstream account: no lineage there
+        assert_eq!(observe(200, Some(1), ip, h, 1000, 0).0, CacheKind::NoMatch);
     }
 
     #[test]
     fn partial_needs_gap_above_threshold() {
-        let k = 7002;
-        observe(Some(k), Some("2.2.2.2"), 20, 1000, 0);
+        let a = 9003;
+        let ip = Some("4.4.4.4");
+        let h = (7, 8);
+        observe(a, Some(1), ip, h, 1000, 0);
         // reused=900 vs prior total 1000 → 100 < 256 → extend
-        assert_eq!(observe(Some(k), Some("2.2.2.2"), 20, 1150, 900), (CacheKind::Extend, 100));
-    }
-
-    #[test]
-    fn different_client_ip_is_its_own_lineage() {
-        let k = 7003;
-        observe(Some(k), Some("3.3.3.3"), 30, 1000, 0);
-        // different IP, same prefix: no lineage for that (key, ip) → cold, not partial
-        assert_eq!(observe(Some(k), Some("4.4.4.4"), 30, 1000, 0).0, CacheKind::NoMatch);
+        assert_eq!(observe(a, Some(1), ip, h, 1150, 900), (CacheKind::Extend, 100));
     }
 }
