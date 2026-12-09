@@ -1120,6 +1120,9 @@ pub struct UsageAttribution {
     pub requested_model: Option<String>,
     pub aggregate_alias: Option<String>,
     pub candidate_idx: Option<i64>,
+    /// `hash(system + 首条 user)`，仅 Messages 入口计算；见 `cache_attr`。
+    /// 只用于 P2 命中归因日志，不落库。
+    pub prefix_hash: Option<u64>,
 }
 
 impl UsageAttribution {
@@ -1151,14 +1154,17 @@ task_local! {
 
 /// 协议入口的统一 scope 包装。requested_model 取客户端 body/path 里原始值，
 /// 下游 dispatch 再通过 note_aggregate_candidate 补上聚合别名与候选下标。
+/// prefix_hash 只在 Messages 入口由 `cache_attr::prefix_hash` 计算，其余入口传 None。
 pub async fn with_usage_attribution<F: std::future::Future>(
     requested_model: Option<&str>,
+    prefix_hash: Option<u64>,
     fut: F,
 ) -> F::Output {
     USAGE_ATTRIBUTION
         .scope(
             RefCell::new(UsageAttribution {
                 requested_model: requested_model.map(str::to_string),
+                prefix_hash,
                 ..Default::default()
             }),
             fut,
@@ -1251,6 +1257,38 @@ pub fn spawn_log_usage_ip(
                     std::time::Instant::now(),
                 );
             }
+        }
+    }
+    // P2：命中归因。prefix_hash 只有 Messages 入口会填，所以这行对
+    // Chat / Responses / Gemini 入口保持静默。fork_off = 上次 total − 本次 reused，
+    // 即「本请求 prompt 里此前已见过、却仍需重算」的 token 数；kind 见 cache_attr。
+    if success {
+        if let Some(prefix) = attribution.prefix_hash {
+            let reused = cache_read_input_tokens;
+            let total = input_tokens + cache_read_input_tokens + cache_creation_input_tokens;
+            let hit = if total > 0 { reused as f64 * 100.0 / total as f64 } else { 0.0 };
+            let (kind, fork_off) = super::cache_attr::observe(
+                api_key_id,
+                client_ip.as_deref(),
+                prefix,
+                total,
+                reused,
+            );
+            let key_id = api_key_id.map_or_else(|| "none".to_string(), |v| v.to_string());
+            let ip = client_ip.as_deref().unwrap_or("none");
+            tracing::info!(
+                "[cache] model={} account={} key_id={} ip={} prompt={} reused={} read={} hit={:.1}% fork_off={} kind={}",
+                model,
+                account.alias,
+                key_id,
+                ip,
+                total,
+                reused,
+                input_tokens,
+                hit,
+                fork_off,
+                kind.as_str(),
+            );
         }
     }
     tokio::spawn(async move {

@@ -22,6 +22,7 @@ async fn attribution_follows_request_scope_and_aggregate_candidate_updates() {
                         requested_model: Some("X".into()),
                         aggregate_alias: Some("G".into()),
                         candidate_idx: Some(2),
+                        ..Default::default()
                     }
                 );
             },
@@ -97,6 +98,7 @@ async fn attribution_columns_record_requested_model_aggregate_and_candidate_inde
         requested_model: Some("X".into()),
         aggregate_alias: Some("G".into()),
         candidate_idx: Some(2),
+        ..Default::default()
     });
     send(UsageAttribution {
         requested_model: Some("X".into()),

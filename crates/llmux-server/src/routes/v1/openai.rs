@@ -106,6 +106,7 @@ pub async fn chat_completions(
     let requested_model = body.get("model").and_then(Value::as_str).map(str::to_string);
     super::helpers::with_usage_attribution(
         requested_model.as_deref(),
+        None,
         chat_completions_inner(Extension(state), Extension(auth), OriginalUri(uri), headers, Json(body)),
     )
     .await
@@ -157,6 +158,7 @@ pub async fn responses(
     let requested_model = body.get("model").and_then(Value::as_str).map(str::to_string);
     super::helpers::with_usage_attribution(
         requested_model.as_deref(),
+        None,
         responses_inner(Extension(state), Extension(auth), OriginalUri(uri), headers, Json(body)),
     )
     .await

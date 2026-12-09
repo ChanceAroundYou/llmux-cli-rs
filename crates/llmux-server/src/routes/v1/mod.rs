@@ -1,4 +1,5 @@
 pub mod anthropic;
+pub mod cache_attr;
 pub mod gemini;
 pub mod helpers;
 pub mod models;
