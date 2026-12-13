@@ -65,6 +65,14 @@ fn detect_kind_by_provider_id() {
         detect_kind("x", &[], "opencode"),
         Some(BalanceKind::OpenCode)
     ));
+    assert!(matches!(
+        detect_kind("x", &[], "antigravity"),
+        Some(BalanceKind::Antigravity)
+    ));
+    assert!(matches!(
+        detect_kind("x", &[], "agy"),
+        Some(BalanceKind::Antigravity)
+    ));
 
     // Fallback to provider_id sniffing when the field is empty.
     assert!(matches!(
@@ -87,6 +95,11 @@ fn detect_kind_by_provider_id() {
         detect_kind("opencode", &[], ""),
         Some(BalanceKind::OpenCode)
     ));
+    // gemini-pro 账户的 provider_id 固定为 gemini-pro（迁移 0042），自动检测靠它。
+    assert!(matches!(
+        detect_kind("gemini-pro", &[], ""),
+        Some(BalanceKind::Antigravity)
+    ));
 }
 
 #[test]
@@ -98,6 +111,10 @@ fn detect_kind_by_endpoint_host() {
         ("https://openrouter.ai/api/v1", Some(BalanceKind::OpenRouter)),
         ("https://api.commandcode.ai", Some(BalanceKind::CommandCode)),
         ("https://opencode.ai/_server", Some(BalanceKind::OpenCode)),
+        (
+            "https://daily-cloudcode-pa.googleapis.com/v1internal",
+            Some(BalanceKind::Antigravity),
+        ),
         ("https://api.siliconflow.cn/v1", None), // unsupported upstream → no balance
     ];
     for (ep, want) in cases {

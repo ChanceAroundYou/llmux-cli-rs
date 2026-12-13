@@ -59,7 +59,7 @@ pub async fn get_account_balance(
     use sqlx::Row as _;
 
     let row = match sqlx::query(
-        "SELECT category, provider_id, api_key, base_url, anthropic_base_url, chat_endpoint, responses_endpoint, messages_endpoint, balance_provider, balance_auth, codex_auth_json FROM accounts WHERE id = ?",
+        "SELECT alias, category, provider_id, api_key, base_url, anthropic_base_url, chat_endpoint, responses_endpoint, messages_endpoint, balance_provider, balance_auth, codex_auth_json FROM accounts WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -82,6 +82,7 @@ pub async fn get_account_balance(
 
     let category: String = row.try_get("category").unwrap_or_else(|_| "custom".to_string());
     let provider_id: String = row.try_get("provider_id").unwrap_or_default();
+    let alias: String = row.try_get("alias").unwrap_or_default();
     let enc_key: String = row.try_get("api_key").unwrap_or_default();
     let auth_cipher: String = row.try_get("balance_auth").unwrap_or_default();
     let endpoints: Vec<String> = ["base_url", "anthropic_base_url", "chat_endpoint", "responses_endpoint", "messages_endpoint"]
@@ -155,6 +156,41 @@ pub async fn get_account_balance(
         let credential = if uses_api_key { key_plain } else { auth_plain };
         (credential, uses_api_key)
     };
+
+    // gemini-pro 的 api_key 是 OAuth access_token，空闲账户会过期。余额探测和
+    // 加载模型/拨测一样先走 ensure_fresh，否则点「查询余额」只会看到 401。
+    // 刷新失败时保留原 token，让探测本身把上游错误报出来。
+    let mut credential = credential;
+    if category == "gemini-pro" {
+        let probe_account = llmux_core::adapters::Account {
+            id,
+            alias,
+            provider_id,
+            api_key: credential.clone(),
+            base_url: None,
+            anthropic_base_url: None,
+            is_active: 1,
+            weight: 1,
+            openai_compatible: 0,
+            chat_endpoint: None,
+            responses_endpoint: None,
+            messages_endpoint: None,
+            default_protocol: None,
+            balance_provider: String::new(),
+            balance_auth: String::new(),
+            codex_auth_json: String::new(),
+            category,
+        };
+        let fresh = llmux_core::gemini_auth::ensure_fresh(
+            &state.pool,
+            &probe_account,
+            &state.master_key,
+        )
+        .await;
+        if !fresh.api_key.trim().is_empty() {
+            credential = fresh.api_key;
+        }
+    }
 
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
