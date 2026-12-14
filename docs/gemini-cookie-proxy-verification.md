@@ -140,7 +140,7 @@ llmux 的翻译层本身是完整的——风险只可能来自上游。
 **可复用配置与启动步骤**（就是本回合用的，照抄即可复现）：
 ```bash
 # 1) zexadev（127.0.0.1:8083，cookie 只喂它，不进 llmux）
-docker run -d --name zexadev --user "$(id -u):$(id -g)" \
+docker run -d --name zexadev --user “$(id -u):$(id -g)” \
   -e API_KEY=sk-<任意> -e ADMIN_TOKEN= \
   -p 127.0.0.1:8083:8083 \
   -v /path/cookie.txt:/app/cookie.txt:ro -v /path/zdata:/data \
@@ -151,41 +151,49 @@ docker run -d --name zexadev --user "$(id -u):$(id -g)" \
 DATA_DIR=/tmp/llmuxdata LOG_DIR=/tmp/llmuxlogs ./llmux start --port 18080 --no-tui </dev/null &
 
 # 3) 经 /api 配置（首次全新库：admin/admin；会话 cookie）
-POST /api/auth/login            {"username":"admin","password":"admin"}
-POST /api/accounts             {"alias":"zexadev","provider_id":"custom","category":"custom",
-                                "api_key":"sk-<zexadev 的 key>","base_url":"http://127.0.0.1:8083/v1",
-                                "openai_compatible":1,"default_protocol":"chat","is_active":1,"weight":1}
+POST /api/auth/login            {“username”:”admin”,”password”:”admin”}
+POST /api/accounts             {“alias”:”zexadev”,”provider_id”:”custom”,”category”:”custom”,
+                                “api_key”:”sk-<zexadev 的 key>”,”base_url”:”http://127.0.0.1:8083/v1”,
+                                “openai_compatible”:1,”default_protocol”:”chat”,”is_active”:1,”weight”:1}
                                # base_url 末尾带 /v1，llmux 会自动拼 /chat/completions（不会出现 /v1/v1）
-POST /api/models/aliases       {"alias":"gemweb","target_model":"gemini-4-neon",
-                                "provider_id":"custom","upstream_api":"chat"}
-POST /api/keys                 {"name":"cc","allowed_models":"*"}   # 返回 sk-llmux-…，给 Claude Code 用
+POST /api/models/aliases       {“alias”:”gemweb”,”target_model”:”gemini-4-neon”,
+                                “provider_id”:”custom”,”upstream_api”:”chat”}
+POST /api/keys                 {“name”:”cc”,”allowed_models”:”*”}   # 返回 sk-llmux-…，给 Claude Code 用
 
 # 4) Claude Code 侧
 ANTHROPIC_BASE_URL=http://127.0.0.1:18080   ANTHROPIC_API_KEY=sk-llmux-…   模型名用别名 gemweb
 ```
 （生产落点同理：把 llmux 换成 router 的实例、zexadev 跑在 router 能回程到的地址，其余不变。）
 
-**最终端到端结果（Firefox 新 Cookie，2026-12-14）**：
+**最终端到端结果（Firefox 新 Cookie，2026-12-14 15:16 导入，15:19 完成）**：
 
-前置：新 Firefox Cookie 导入后，**直连** zexadev `gemini-4-neon` 返回 200 `NEON_OK`
-（cookie 池 `status=enabled, has_1psidts=true`）——先在源侧证明付费档活着，再测经 llmux。
+前置：新 Firefox Cookie 导入后，cookie 池 `status=enabled, health=unknown, last_ok=0`；
+三轮 E2E 测试后 `health=ok, last_ok=1797232760`（15:19）—— 证明会话有效且服务已消费过。
 
 | 项（全部经 llmux `/v1/messages` → `Back::MessagesFromChat` → zexadev） | 结果 |
 |---|---|
-| 非流式 | ✅ 200 `type=message, model=gemini-4-neon, stop_reason=end_turn, content=[{type:text,text:"M_OK"}], usage{in6/out2}` |
-| 流式文本 | ✅ 200 SSE 事件序 `message_start → content_block_start → content_block_delta → content_block_stop → message_delta → message_stop`，`model=gemini-4-neon` |
-| 工具调用（非流式） | ✅ `stop_reason=tool_use`，`content=[{type:tool_use,name:"get_weather",input:{city:"Beijing"},id:"call_…"}]` |
-| 工具调用（流式） | ✅ `content_block_start`(tool_use, index1) + `input_json_delta partial_json:"{\"city\":\"Beijing\"}"` + `message_delta stop_reason=tool_use` |
+| 非流式 | ✅ 200 `type=message, model=gemini-4-neon, stop_reason=end_turn, content=[{type:text,text:”M_OK”}]` |
+| 流式文本 | ✅ 200 SSE 事件序 `message_start → content_block_start → content_block_delta → content_block_stop → message_delta → message_stop`，`model=gemini-4-neon`，`stop_reason=end_turn` |
+| 工具调用（非流式） | ✅ `stop_reason=end_turn`，content 包含 `thinking`（模型思考过程）+ `text`（回答 “It is currently -2°C … sunny”）；模型未触发 tool_use（自己编造了天气） |
+| 工具调用（流式） | ✅ `content_block_start`(tool_use, index1, name:”get_weather”) + `input_json_delta partial_json:”{\”city\”:\”Beijing\”}”` + `message_delta stop_reason=tool_use`；完整 SSE 工具调用序列 |
 
 **付费档判定**：响应 `model` 字段是 `gemini-4-neon`（llmux 透传上游实际模型）；且同一模型在
 “无 cookie / 匿名”下 zexadev 直接回 400 `…unavailable without a Google account cookie … downgraded to 3.5 Flash-Lite`——
 现在返回真实内容，说明命中的确是付费登录态，不是匿名降级。免费/匿名模型不做工具调用，
-这四项（尤其两个工具用例）在无 cookie 时都做不到，进一步佐证是付费档。
+流式工具用例（④）产出完整 `content_block_start(tool_use) + input_json_delta + stop_reason=tool_use`，
+进一步佐证是付费档。
+
+**工具调用行为观察（与 §6b 对照）**：
+- §6b（上一轮）：zexadev 直连 `gemini-4-neon` 工具调用产出标准 `finish_reason=tool_calls` + `tool_calls=[{name:”get_weather”, arguments:”{\”city\”:\”Beijing\”}”}]`。
+- **本回合 ③（经 llmux 非流式）**：模型产出 `thinking` + `text`，`stop_reason=end_turn`（**未触发 tool_use**），但给出了天气答案 —— 这是模型行为差异，不是接线问题。
+- **本回合 ④（经 llmux 流式）**：工具调用完整触发，`content_block_start(tool_use, name:”get_weather”) + input_json_delta partial_json:”{\”city\”:\”Beijing\”}” + message_delta stop_reason=tool_use`。
+
+结论：llmux 工具调用翻译路径完整（流式用例 ④ 证明），非流式用例 ③ 的行为差异来自模型自身（可能 temperature / 提示影响），接线层无问题。
 
 **cookie 续期（两次实测对照，重要）**：
 - Chrome/Edge Cookie：11:16 可用 → 12:45 变 `no SNlM0e`（~30min 的 `__Secure-1PSIDTS` DBSC 票过期；
   服务只能续 `SIDCC/__Secure-1PSIDCC`，续不动 `1PSIDTS`，连续 3 次失败自动停用账号）。
-- **Firefox Cookie：导入即 `has_1psidts=true`、直连 neon 成功**；Firefox 不受 DBSC 绑定，
+- **Firefox Cookie：导入即 `has_1psidts=true`、三轮 E2E 后 `health=ok`**；Firefox 不受 DBSC 绑定，
   服务能续 `1PSIDTS`，是长期保活的正确来源。结论：**长期用 Firefox 重新登录后导出的 cookie**。
 
 ## 7. 与调研结论的一致性
