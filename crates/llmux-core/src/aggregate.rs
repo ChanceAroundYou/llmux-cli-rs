@@ -1285,6 +1285,7 @@ pub async fn get_account_by_id(
         balance_provider: row.try_get::<Option<String>, _>("balance_provider").ok().flatten().unwrap_or_default(),
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
+                dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
         category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
     }))
 }

@@ -378,6 +378,10 @@ pub(crate) async fn dispatch_with_conversion(
             // Google AI Pro：请求前按 expiry_date 刷新（空闲账户到期后不会自我锁死）。
             refreshed_owned = llmux_core::gemini_auth::ensure_fresh(&state.pool, account, &state.master_key).await;
             &refreshed_owned
+        } else if llmux_core::adapters::is_dots_native(account) {
+            // Dot：JWT exp 已过就先 refresh（与聚合 loop、拨测同逻辑，三路预刷新）。
+            refreshed_owned = llmux_core::subsystems::dots_auth::ensure_fresh(&state.pool, account, &state.master_key).await;
+            &refreshed_owned
         } else {
             account
         };
@@ -420,14 +424,47 @@ pub(crate) async fn dispatch_with_conversion(
             });
         }
 
-        let response = match execute_provider_request(&provider_request).await {
+        let mut response = match execute_provider_request(&provider_request).await {
             Ok(r) => r,
             Err(e) => {
-                tracing::error!("🔀 Account {} (id={}) request failed: {e}", account.alias, account.id);
-                last_error = Some(format!("Provider request failed: {e}"));
-                if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
-                failed_candidates += 1;
-                continue;
+                // Dot 401：execute 把 HTTP 401 折进 anyhow 文案（非 status 路径），
+                // 这里按文案判据刷新一次并重建重试。与 codex 的 status-401 门同职责，
+                // 路径不同是因为 dots 的错误面在 Err 而非 Response。
+                let is_dots_401 = llmux_core::adapters::is_dots_native(account) && e.to_string().contains("HTTP 401");
+                if is_dots_401 {
+                    match llmux_core::subsystems::dots_auth::refresh_and_save(&state.pool, account.id, &account.dots_auth_json, &state.master_key).await {
+                        Ok(new_json) => {
+                            tracing::info!("🔑 dots 401 → refreshed token for account {}, retrying once", account.alias);
+                            let mut refreshed = account.clone();
+                            refreshed.dots_auth_json = new_json;
+                            let mut retry_req = build_target_request(&refreshed, target, &forward_body, &anthropic_beta);
+                            retry_req.first_byte_timeout_secs = res.first_byte_timeout_secs;
+                            match execute_provider_request(&retry_req).await {
+                                Ok(r) => r,
+                                Err(e2) => {
+                                    tracing::error!("🔀 Account {} (id={}) dots retry failed: {e2}", account.alias, account.id);
+                                    last_error = Some(format!("Provider request failed: {e2}"));
+                                    if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
+                                    failed_candidates += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(re) => {
+                            tracing::error!("🔀 Account {} (id={}) dots token refresh failed: {re}", account.alias, account.id);
+                            last_error = Some(format!("Provider request failed: {e}"));
+                            if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
+                            failed_candidates += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    tracing::error!("🔀 Account {} (id={}) request failed: {e}", account.alias, account.id);
+                    last_error = Some(format!("Provider request failed: {e}"));
+                    if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
+                    failed_candidates += 1;
+                    continue;
+                }
             }
         };
         let mut status = response.status();
@@ -1357,6 +1394,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         if llmux_core::adapters::is_gemini_pro(&account) {
             account = llmux_core::gemini_auth::ensure_fresh(&state.pool, &account, &state.master_key).await;
         }
+        if llmux_core::adapters::is_dots_native(&account) {
+            account = llmux_core::subsystems::dots_auth::ensure_fresh(&state.pool, &account, &state.master_key).await;
+        }
         if llmux_core::adapters::is_codex_native(&account) {
             match llmux_core::codex_auth::load_creds(&account) {
                 Some(creds) if creds.is_expired() => {
@@ -1470,13 +1510,41 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 if let Some(capture) = request_capture.take() {
                     capture.finish(None, None, Some(e.to_string())).await;
                 }
-                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                last_error = Some(format!("Provider request failed: {e}"));
-                if let Some(tx) = &state.tui_tx {
-                    let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: 0, message: format!("Network error: {e}") });
+                // Dot 401 与普通 loop 同判据：execute 把 HTTP 401 折进 Err 文案。
+                let is_dots_401 = llmux_core::adapters::is_dots_native(&account) && e.to_string().contains("HTTP 401");
+                if is_dots_401 {
+                    match llmux_core::subsystems::dots_auth::refresh_and_save(&state.pool, account.id, &account.dots_auth_json, &state.master_key).await {
+                        Ok(new_json) => {
+                            tracing::info!("🔑 dots 401 → refreshed token for account {}, retrying once", account.alias);
+                            account = llmux_core::adapters::Account { dots_auth_json: new_json, ..account.clone() };
+                            let mut retry = build_target_request(&account, target, &forward_body, &anthropic_beta);
+                            retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
+                            match execute_provider_request(&retry).await {
+                                Ok(r) => { provider_request = retry; r }
+                                Err(e2) => {
+                                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                                    last_error = Some(format!("Dots retry request failed: {e2}"));
+                                    failed_candidates += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(re) => {
+                            state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                            last_error = Some(format!("Dots token refresh failed for {}: {re}（凭据失效，请重新登录）", account.alias));
+                            failed_candidates += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                    last_error = Some(format!("Provider request failed: {e}"));
+                    if let Some(tx) = &state.tui_tx {
+                        let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: 0, message: format!("Network error: {e}") });
+                    }
+                    failed_candidates += 1;
+                    continue;
                 }
-                failed_candidates += 1;
-                continue;
             }
         });
         let mut status = response.as_ref().expect("response just built").status();
@@ -4093,6 +4161,7 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
+            dots_auth_json: String::new(),
             category: category.to_string(),
         }
     }

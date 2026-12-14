@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Persisted account category. Keep in sync with the closed values accepted by the API.
-pub const ACCOUNT_CATEGORIES: [&str; 4] = ["custom", "codex", "zen", "gemini-pro"];
+pub const ACCOUNT_CATEGORIES: [&str; 5] = ["custom", "codex", "zen", "gemini-pro", "dots"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, PartialEq)]
 pub struct Account {
@@ -23,6 +23,7 @@ pub struct Account {
     pub balance_provider: Option<String>,
     pub balance_auth: Option<String>,
     pub codex_auth_json: Option<String>,
+    pub dots_auth_json: Option<String>,
     /// 账户类别，决定后端路由/处理路径。见迁移 0032/0035：custom / codex / zen。
     pub category: Option<String>,
     pub limits_cache: Option<String>,

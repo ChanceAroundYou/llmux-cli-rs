@@ -402,6 +402,7 @@ fn accounts_override() -> Option<Vec<llmux_core::adapters::Account>> {
                 balance_auth: String::new(),
                 // 非空 = 「已导入凭据」，与真实 codex 账户同形。
                 codex_auth_json: "{}".to_string(),
+                dots_auth_json: String::new(),
                 category: "codex".to_string(),
             })
             .collect(),

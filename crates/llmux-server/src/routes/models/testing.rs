@@ -167,6 +167,7 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
+            dots_auth_json: String::new(),
             category: "custom".into(),
         }
     }
@@ -722,6 +723,7 @@ pub async fn start_test_queue(
                                 balance_provider: row.try_get::<Option<String>, _>("balance_provider").ok().flatten().unwrap_or_default(),
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
+                dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
                 category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
                             }]),
                             Err(_) => Some(vec![]),
@@ -950,6 +952,7 @@ pub async fn test_model(
                                 balance_provider: row.try_get::<Option<String>, _>("balance_provider").ok().flatten().unwrap_or_default(),
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
+                dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
                 category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
                     }],
                     Err(_) => vec![],

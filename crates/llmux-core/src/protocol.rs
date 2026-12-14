@@ -1,5 +1,10 @@
 use crate::adapters::Account;
 
+/// Dot 原生哨兵 base：恒定字面量，build 识别后产出哨兵 ProviderRequest，
+/// execute 内分流到 WS。不代表真实 HTTP 地址，不得拼后缀发出。
+pub const DOTS_SENTINEL_BASE: &str = "llmux-dots://native";
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     Chat,
@@ -70,6 +75,15 @@ pub fn endpoint_for(a: &Account, p: Protocol) -> Option<&str> {
     if a.category.as_str() == "codex" && p != Protocol::Messages {
         return Some(crate::codex_compat::CODEX_BACKEND_BASE);
     }
+    // Dot 原生账户：后端是 WS（codex-cloud-backend），没有 HTTP base。
+    // 只声明 Chat 可用（实际 URL 由 build 的哨兵接管）；
+    // Responses/Messages 返回 None，走 llmux 的转换分支落到 Chat。
+    if crate::adapters::is_dots_native(a) {
+        return match p {
+            Protocol::Chat => Some(DOTS_SENTINEL_BASE),
+            _ => None,
+        };
+    }
     // Google AI Pro 的额度在 Antigravity 通道，且只接受 Gemini
     // `generateContent` 形状。这里只声明「Chat 可用」，实际 URL/body 由
     // `code_assist::build_request`（异步读取 project）构造 —— 不要让旧的
@@ -117,7 +131,7 @@ pub fn target_protocol(
     // 拼 `/chat/completions` 只会 404。所以别名把 upstream_api 配成 /chat 时
     // **不能照办** —— 否则配置一错，路由就静默拼出一个不存在的路径。
     // 放在最前面：任何 mode（含 forced）都不例外，配置对 codex 不再有影响。
-    if crate::adapters::is_gemini_pro(account) {
+    if crate::adapters::is_gemini_pro(account) || crate::adapters::is_dots_native(account) {
         return Protocol::Chat;
     }
     if crate::adapters::is_codex_native(account) {

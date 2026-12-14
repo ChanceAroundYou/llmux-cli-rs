@@ -19,6 +19,7 @@ fn gemini_pro_account() -> Account {
         balance_provider: String::new(),
         balance_auth: String::new(),
         codex_auth_json: String::new(),
+        dots_auth_json: String::new(),
         category: "gemini-pro".into(),
     }
 }

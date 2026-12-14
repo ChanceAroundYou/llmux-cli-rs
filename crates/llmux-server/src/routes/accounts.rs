@@ -179,6 +179,7 @@ pub async fn get_account_balance(
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
+            dots_auth_json: String::new(),
             category,
         };
         let fresh = llmux_core::gemini_auth::ensure_fresh(
@@ -245,7 +246,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
         "SELECT a.id, a.alias, a.provider_id, a.base_url, a.anthropic_base_url, \
                 a.is_active, a.weight, a.notes, a.openai_compatible, a.created_at, \
                 a.chat_endpoint, a.responses_endpoint, a.messages_endpoint, \
-                a.default_protocol, a.balance_provider, a.limits_cache, a.codex_auth_json, a.gemini_auth_json, a.category, \
+                a.default_protocol, a.balance_provider, a.limits_cache, a.codex_auth_json, a.dots_auth_json AS dots_configured, a.gemini_auth_json, a.category, \
                 COALESCE(s.c5, 0) AS c5, COALESCE(s.c24, 0) AS c24, COALESCE(s.c7, 0) AS c7 \
          FROM accounts a \
          LEFT JOIN ( \
@@ -290,6 +291,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
         balance_provider: Option<String>,
         limits_cache: Option<String>,
         codex_auth_json: Option<String>,
+        dots_configured: Option<String>,
         gemini_auth_json: Option<String>,
         category: Option<String>,
         c5: f64,
@@ -337,6 +339,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
                 balance_provider: r.try_get::<Option<String>, _>("balance_provider").unwrap_or_default(),
                 limits_cache: r.try_get::<Option<String>, _>("limits_cache").unwrap_or_default(),
                 codex_auth_json: r.try_get::<Option<String>, _>("codex_auth_json").unwrap_or_default(),
+                dots_configured: r.try_get::<Option<String>, _>("dots_configured").unwrap_or_default(),
                 gemini_auth_json: r.try_get::<Option<String>, _>("gemini_auth_json").unwrap_or_default(),
                 category: r.try_get::<Option<String>, _>("category").unwrap_or_default(),
                 c5,
@@ -392,6 +395,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
                 "balance_provider": r.balance_provider,
                 "balance_auth": Value::Null,
                 "codex_configured": r.codex_auth_json.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+                "dots_configured": r.dots_configured.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
                 "gemini_configured": r.gemini_auth_json.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
                 "category": r.category.unwrap_or_else(|| "custom".to_string()),
                 // Activity (read-only, for UI ordering / hints)
@@ -511,7 +515,7 @@ pub async fn create_account(
 
     if alias.is_empty()
         || provider_id.is_empty()
-        || (category != "codex" && category != "gemini-pro" && api_key_plain.trim().is_empty())
+        || (category != "codex" && category != "gemini-pro" && category != "dots" && api_key_plain.trim().is_empty())
     {
         return crate::error::simple_error(
             "alias, provider_id, and api_key must not be empty",
@@ -607,6 +611,7 @@ pub async fn create_account(
         balance_provider: balance_provider.clone(),
         balance_auth: balance_auth_plain.clone(),
         codex_auth_json: body["codex_auth_json"].as_str().unwrap_or("").to_string(),
+        dots_auth_json: body["dots_auth_json"].as_str().unwrap_or("").to_string(),
         category: category.clone(),
     };
 
@@ -656,8 +661,8 @@ pub async fn create_account(
     };
 
     match sqlx::query(
-        "INSERT INTO accounts (alias, provider_id, api_key, base_url, anthropic_base_url, is_active, weight, notes, openai_compatible, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, balance_auth, codex_auth_json, category)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO accounts (alias, provider_id, api_key, base_url, anthropic_base_url, is_active, weight, notes, openai_compatible, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, balance_auth, codex_auth_json, dots_auth_json, category)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&alias)
     .bind(&provider_id)
@@ -675,6 +680,7 @@ pub async fn create_account(
     .bind(&balance_provider)
     .bind(&balance_auth_cipher)
     .bind(body["codex_auth_json"].as_str().unwrap_or("").trim())
+    .bind(body["dots_auth_json"].as_str().unwrap_or("").trim())
     .bind(&category)
     .execute(&state.pool)
     .await
@@ -704,7 +710,7 @@ pub async fn update_account(
 ) -> Response {
     // Verify the account exists.
     let existing = sqlx::query_as::<_, llmux_core::models::Account>(
-        "SELECT id, alias, provider_id, api_key, base_url, anthropic_base_url, is_active, weight, notes, limits_cache, limits_cache_updated_at, openai_compatible, created_at, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, balance_auth, codex_auth_json, category FROM accounts WHERE id = ?",
+        "SELECT id, alias, provider_id, api_key, base_url, anthropic_base_url, is_active, weight, notes, limits_cache, limits_cache_updated_at, openai_compatible, created_at, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, balance_auth, codex_auth_json, dots_auth_json, category FROM accounts WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -837,6 +843,11 @@ pub async fn update_account(
         Some(Value::Null) => String::new(),
         Some(v) => v.as_str().unwrap_or("").trim().to_string(),
     };
+    let dots_auth_json = match body.get("dots_auth_json") {
+        None => existing.dots_auth_json.clone().unwrap_or_default(),
+        Some(Value::Null) => String::new(),
+        Some(v) => v.as_str().unwrap_or("").trim().to_string(),
+    };
 
     // New multi-endpoint fields: explicit null/empty = disabled; missing = keep existing; legacy fallback only for create.
     let has_chat_key = body.as_object().map(|m| m.contains_key("chat_endpoint")).unwrap_or(false);
@@ -944,6 +955,7 @@ pub async fn update_account(
         balance_provider: balance_provider.clone(),
         balance_auth: balance_auth_plain.clone(),
         codex_auth_json: body["codex_auth_json"].as_str().unwrap_or("").to_string(),
+        dots_auth_json: body["dots_auth_json"].as_str().unwrap_or("").to_string(),
         category: category.clone(),
             };
 
@@ -984,7 +996,7 @@ pub async fn update_account(
     };
 
     let update_res = sqlx::query(
-        "UPDATE accounts SET alias = ?, provider_id = ?, api_key = ?, base_url = ?, anthropic_base_url = ?, is_active = ?, weight = ?, notes = ?, openai_compatible = ?, chat_endpoint = ?, responses_endpoint = ?, messages_endpoint = ?, default_protocol = ?, balance_provider = ?, balance_auth = ?, codex_auth_json = ?, category = ? WHERE id = ?",
+        "UPDATE accounts SET alias = ?, provider_id = ?, api_key = ?, base_url = ?, anthropic_base_url = ?, is_active = ?, weight = ?, notes = ?, openai_compatible = ?, chat_endpoint = ?, responses_endpoint = ?, messages_endpoint = ?, default_protocol = ?, balance_provider = ?, balance_auth = ?, codex_auth_json = ?, dots_auth_json = ?, category = ? WHERE id = ?",
     )
     .bind(&alias)
     .bind(&provider_id)
@@ -1002,6 +1014,7 @@ pub async fn update_account(
     .bind(&balance_provider)
     .bind(&balance_auth_cipher)
     .bind(&codex_auth_json)
+    .bind(&dots_auth_json)
     .bind(&category)
     .bind(id)
     .execute(&state.pool)

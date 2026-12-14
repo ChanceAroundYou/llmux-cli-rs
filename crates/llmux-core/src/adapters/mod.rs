@@ -130,10 +130,63 @@ pub async fn execute_provider_request(
 /// 真正的实现。`first_byte_timeout` 只在 `#[cfg(test)]` 下被调小，生产永远走上面的
 /// 30s —— 提成参数是为了让测试能在秒级内跑完，而不是为了在生产里配置它。
 /// ponytail: 真要按 provider 分别配时再说，现在没有 UI 要它。
+/// Dot 原生执行：桥 → 截断 → WS 运行 → 校验 → 合成 chat.completion 响应。
+/// 错误用 anyhow 返回，映射与普通上游失败一致（dispatch 记 last_error）。
+/// 401 不在这里特殊处理：token 失效时 WS/HTTP 会回 401 文案，上层预刷新门已在分发前处理。
+async fn execute_dots_native(request: &ProviderRequest, first_byte_timeout: Duration) -> anyhow::Result<reqwest::Response> {
+    let auth_json = request.headers.get("x-llmux-dots-auth").cloned().unwrap_or_default();
+    let endpoint = request.headers.get("x-llmux-dots-endpoint").cloned().unwrap_or_else(|| crate::dots_connection::DEFAULT_ENDPOINT.to_string());
+    let api_base = request.headers.get("x-llmux-dots-api-base").cloned().unwrap_or_else(|| crate::dots_connection::DEFAULT_API_BASE.to_string());
+    let creds = crate::subsystems::dots_auth::DotsCreds::from_auth_json(&auth_json)
+        .map_err(|e| anyhow::anyhow!("dots account not configured: {e}"))?;
+    let settings = creds.to_settings(&endpoint, &api_base);
+    let bridge = crate::dots_compat::prepare_bridge(&request.body)?;
+    let max_bytes = std::env::var("LLMUX_DOTS_MAX_PROMPT_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(crate::dots_compat::DEFAULT_MAX_PROMPT_BYTES);
+    let fitted = crate::dots_compat::fit_prompt(&bridge.prompt, max_bytes);
+    let (text, attachments) = tokio::time::timeout(first_byte_timeout.max(Duration::from_secs(300)), crate::dots_connection::run_dot(&settings, &fitted))
+        .await
+        .map_err(|_| anyhow::anyhow!("Upstream sent no response headers within {}s", first_byte_timeout.as_secs()))??;
+    let parsed = crate::dots_compat::parse_remote_assistant(&text, &bridge)?;
+    let mut message = parsed["message"].clone();
+    if attachments > 0 && message.get("content").and_then(|c| c.as_str()).map(|s| s.is_empty()).unwrap_or(true) {
+        if let Some(obj) = message.as_object_mut() {
+            obj.insert("content".into(), serde_json::Value::String(format!("[The Dot attached {attachments} file(s); open the Dot in ChatGPT to view them.]")));
+        }
+    }
+    let model = request.body.get("model").and_then(|m| m.as_str()).unwrap_or("dots-agent");
+    let completion = serde_json::json!({
+        "id": format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
+        "object": "chat.completion",
+        "created": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        "model": model,
+        "choices": [serde_json::json!({
+            "index": 0,
+            "message": message,
+            "finish_reason": parsed["finish_reason"],
+        })],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    });
+    let body = serde_json::to_string(&completion)?;
+    let http_resp = http::Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(body)
+        .map_err(|e| anyhow::anyhow!("failed to build dots response: {e}"))?;
+    Ok(reqwest::Response::from(http_resp))
+}
+
 async fn execute_provider_request_with(
     request: &ProviderRequest,
     first_byte_timeout: Duration,
 ) -> anyhow::Result<reqwest::Response> {
+    // Dot 原生：哨兵 URL 分流到 WS 运行流，合成 chat-completion 响应回填现有链路。
+    if request.url == crate::protocol::DOTS_SENTINEL_BASE {
+        return execute_dots_native(request, first_byte_timeout).await;
+    }
     let client = get_client();
     let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
     let bound_first_byte = bound_first_byte_timeout(&request.body);
@@ -455,6 +508,7 @@ pub struct Account {
     /// （请求会带空 Bearer 去上游拿 401，不是回退到别的地址 —— 见
     /// [`is_codex_native`]）。
     pub codex_auth_json: String,
+    pub dots_auth_json: String,
     /// 账户类别，决定后端路由/处理路径：custom / codex / zen。
     /// 空 = 按 custom 处理（老数据未迁移时的兜底）。
     pub category: String,
@@ -469,7 +523,7 @@ pub struct Account {
 pub const ACCOUNT_COLUMNS: &str = "id, alias, provider_id, api_key, base_url, \
      anthropic_base_url, is_active, weight, openai_compatible, chat_endpoint, \
      responses_endpoint, messages_endpoint, default_protocol, balance_provider, \
-     balance_auth, codex_auth_json, category";
+     balance_auth, codex_auth_json, dots_auth_json, category";
 
 impl From<crate::models::Account> for Account {
     fn from(value: crate::models::Account) -> Self {
@@ -490,6 +544,7 @@ impl From<crate::models::Account> for Account {
             balance_provider: value.balance_provider.unwrap_or_default(),
             balance_auth: value.balance_auth.unwrap_or_default(),
             codex_auth_json: value.codex_auth_json.unwrap_or_default(),
+            dots_auth_json: value.dots_auth_json.unwrap_or_default(),
             category: value.category.unwrap_or_default(),
         }
     }
@@ -515,6 +570,7 @@ impl From<Account> for crate::models::Account {
             balance_provider: None,
             balance_auth: None,
             codex_auth_json: if value.codex_auth_json.is_empty() { None } else { Some(value.codex_auth_json) },
+            dots_auth_json: if value.dots_auth_json.is_empty() { None } else { Some(value.dots_auth_json) },
             category: if value.category.is_empty() { None } else { Some(value.category) },
             limits_cache: None,
             limits_cache_updated_at: None,
@@ -682,6 +738,24 @@ pub fn build_passthrough_with_beta(
     anthropic_beta: Option<&str>,
 ) -> ProviderRequest {
     let proto = protocol;
+    // Dot 原生账户：没有 HTTP 上游。产出哨兵请求交给 execute 分流到 WS 运行流；
+    // creds JSON 放一个内部 header，避免给 ProviderRequest 加字段波及全部构造点。
+    if is_dots_native(account) {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("x-llmux-dots-auth".to_string(), account.dots_auth_json.clone());
+        headers.insert("x-llmux-dots-endpoint".to_string(), crate::dots_connection::DEFAULT_ENDPOINT.to_string());
+        headers.insert("x-llmux-dots-api-base".to_string(), crate::dots_connection::DEFAULT_API_BASE.to_string());
+        return ProviderRequest {
+            method: "POST".to_string(),
+            url: crate::protocol::DOTS_SENTINEL_BASE.to_string(),
+            headers,
+            body: body.clone(),
+            effort: Default::default(),
+            max_tokens: Default::default(),
+            first_byte_timeout_secs: None,
+            upstream_model: body.get("model").and_then(|m| m.as_str()).map(|s| s.to_string()),
+        };
+    }
     // codex 原生账户：直连 codex 私有后端，私有头 + payload 预处理。
     let is_codex_native = is_codex_native(account);
     let is_zen = is_zen_native(account);
@@ -834,6 +908,14 @@ pub fn is_gemini_pro(account: &Account) -> bool {
 /// 不分免费/付费。go 账户是 `custom`，天然走不到 zen 分支。
 pub fn is_zen_native(account: &Account) -> bool {
     account.category == "zen"
+}
+
+/// Dot 原生账户判定：`category=dots`。唯一门，与 codex/gemini-pro/zen 同形 ——
+/// `provider_id` 只是身份，原生行为只认 category。执行走 WS（`dots_connection`），
+/// 不走 HTTP；`build_passthrough_with_beta` 对 dots 返回哨兵请求，`execute_provider_request`
+/// 内分流到 `dots_connection::run_dot`。
+pub fn is_dots_native(account: &Account) -> bool {
+    account.category == "dots"
 }
 
 fn normalize_base_url(value: &str) -> String {

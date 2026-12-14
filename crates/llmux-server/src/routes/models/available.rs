@@ -583,6 +583,7 @@ pub async fn fetch_provider_models_with_version(
         };
     }
     let account = llmux_core::codex_auth::ensure_fresh(pool, account).await;
+    let account = llmux_core::subsystems::dots_auth::ensure_fresh(pool, &account, secret).await;
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -624,6 +625,27 @@ pub async fn fetch_provider_models_with_version(
             // 凭据在这里必然已刷新（函数开头 `ensure_fresh`）；缺失时不断言 ——
             // 让请求带空 Bearer 去上游拿 401，错得清楚（与真实流量路径一致）。
             let (token, account_id) = llmux_core::codex_auth::load_creds(&account)
+                .map(|c| (c.access_token, c.account_id))
+                .unwrap_or_default();
+            headers.insert("authorization".to_string(), format!("Bearer {}", token));
+            headers.insert(
+                "originator".to_string(),
+                llmux_core::codex_compat::CODEX_ORIGINATOR.to_string(),
+            );
+            if !account_id.is_empty() {
+                headers.insert("ChatGPT-Account-ID".to_string(), account_id);
+            }
+            (url, headers)
+        }
+        "dots" => {
+            let version = client_version;
+            let url = format!(
+                "{}/models?client_version={}",
+                crate::codex_update::codex_backend_base().trim_end_matches('/'),
+                version
+            );
+            let mut headers = std::collections::BTreeMap::new();
+            let (token, account_id) = llmux_core::subsystems::dots_auth::load_creds(&account)
                 .map(|c| (c.access_token, c.account_id))
                 .unwrap_or_default();
             headers.insert("authorization".to_string(), format!("Bearer {}", token));

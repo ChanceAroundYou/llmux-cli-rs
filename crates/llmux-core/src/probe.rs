@@ -322,6 +322,8 @@ async fn send_probe(
 fn native_provider(account: &Account, provider_type: &str) -> Option<&'static str> {
     if crate::adapters::is_gemini_pro(account) {
         Some("gemini")
+    } else if crate::adapters::is_dots_native(account) {
+        Some("dots")
     } else if provider_type == "anthropic" {
         Some("anthropic")
     } else if provider_type == "gemini" {
@@ -419,6 +421,45 @@ async fn native_probe(
     model: &str,
     provider_type: &str,
 ) -> ProtocolProbe {
+    // Dot 原生探活：没有 HTTP 端点。经哨兵走 execute 的 WS 运行流发一条
+    // 最小请求（PROBE_PROMPT），200 且 body 不报失败即账户可用。
+    if provider_type == "dots" {
+        let start = std::time::Instant::now();
+        let request = crate::adapters::build_passthrough_with_beta(
+            account,
+            Protocol::Chat,
+            &json!({
+                "model": model,
+                "messages": [{"role": "user", "content": PROBE_PROMPT}],
+                "max_tokens": PROBE_MAX_TOKENS
+            }),
+            None,
+        );
+        return match crate::adapters::execute_provider_request(&request).await {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let failure = body_reports_failure(&body);
+                let ok = status.is_success() && failure.is_none();
+                ProtocolProbe {
+                    protocol: Protocol::Chat,
+                    ok,
+                    status: status.as_u16(),
+                    error: if ok { String::new() } else { failure.unwrap_or_else(|| body.clone()) },
+                    body,
+                    latency_ms: start.elapsed().as_millis() as i64,
+                }
+            }
+            Err(e) => ProtocolProbe {
+                protocol: Protocol::Chat,
+                ok: false,
+                status: 0,
+                error: e.to_string(),
+                body: String::new(),
+                latency_ms: start.elapsed().as_millis() as i64,
+            },
+        };
+    }
     let (protocol, request) = if provider_type == "anthropic" {
         let base = endpoint_for(account, Protocol::Messages)
             .or(account.base_url.as_deref())
@@ -1217,6 +1258,7 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
+        dots_auth_json: String::new(),
             category: "custom".to_string(),
         }
     }
@@ -1304,7 +1346,8 @@ mod tests {
     fn codex_probe_without_credentials_still_uses_the_fixed_backend() {
         // 凭据为空**不**回退到遗留地址（旧判据是会回退的，那正是拨测打
         // codex-api 的另一条路径）。宁可带空 Bearer 去上游拿 401。
-        let a = Account { codex_auth_json: String::new(), ..codex_account("http://codex-api:18080/v1") };
+        let a = Account { codex_auth_json: String::new(),
+        dots_auth_json: String::new(), ..codex_account("http://codex-api:18080/v1") };
         let req = build_probe_request(&a, "gpt-6-luna", Protocol::Responses);
         assert_eq!(req.url, "https://chatgpt.com/backend-api/codex/responses");
     }

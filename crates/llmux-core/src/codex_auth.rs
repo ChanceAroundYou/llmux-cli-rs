@@ -11,9 +11,9 @@ use sqlx::SqlitePool;
 
 /// sidecar 的 OAuth client_id（ChatGPT 网页登录的公共 client，固定值）。
 /// `codex_device`（界面里的设备码登录）与刷新共用同一个 client —— 换掉就等于换会话。
-pub(crate) const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub(crate) const AUTH_ISSUER: &str = "https://auth.openai.com";
-const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
+pub const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 /// 提前 30 秒判定过期（与 sidecar `tokenFresh` 一致）。
 const EXPIRY_BUFFER_SECS: i64 = 30;
 
@@ -373,6 +373,7 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
+            dots_auth_json: String::new(),
             category: "codex".into(),
         };
         assert!(load_creds(&account).is_none());
@@ -396,6 +397,7 @@ mod tests {
             balance_provider: "codex".into(),
             balance_auth: String::new(),
             codex_auth_json: auth_json.into(),
+            dots_auth_json: String::new(),
             category: category.into(),
         }
     }

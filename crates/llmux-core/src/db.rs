@@ -46,6 +46,7 @@ pub const MIGRATION_0040: &str = include_str!("migrations/0040_gemini_pro_auth.s
 pub const MIGRATION_0041: &str = include_str!("migrations/0041_gemini_pro_antigravity.sql");
 pub const MIGRATION_0042: &str = include_str!("migrations/0042_gemini_pro_provider_id.sql");
 pub const MIGRATION_0043: &str = include_str!("migrations/0043_gemini_pro_model_cache.sql");
+const MIGRATION_0044: &str = include_str!("migrations/0044_dots_auth.sql");
 
 pub async fn connect_sqlite(database_url: &str) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str(database_url)?
@@ -115,6 +116,7 @@ pub async fn init_db(pool: &SqlitePool) -> Result<()> {
         ("0041", MIGRATION_0041),
         ("0042", MIGRATION_0042),
         ("0043", MIGRATION_0043),
+        ("0044", MIGRATION_0044),
     ];
     for (name, sql) in &migrations {
         for statement in sql.split(';') {
