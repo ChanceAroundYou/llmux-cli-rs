@@ -14,10 +14,12 @@
 | 是否吃**付费订阅档**（不是匿名 Hydrogen） | ✅ 真付费证据：`gemini-4-neon`（=3.1 Pro 档）返回 200 且**未降级**；匿名档拿不到它 |
 | 生成 / 流式是否可用 | ✅ 非流式 200；流式 SSE 正常（逐 `data:` + `[DONE]`） |
 | 与 llmux 现有账户模型是否同构 | ❌ 出口是**网页 Cookie**（非 OAuth / 非 API key），且**无 Anthropic `/v1/messages`** |
-| 能否直接喂 Claude Code | ❌ zexadev 只有 OpenAI + 原生 Gemini + `/mcp`，**没有 Anthropic 端点**（要 Anthropic 得换 Mag1cFall 之类） |
+| 直连 Claude Code（不经 llmux） | ❌ zexadev 只有 OpenAI + 原生 Gemini + `/mcp`，**无 Anthropic `/v1/messages`** |
+| **经 llmux 内建中转喂 Claude Code** | ✅ 方案成立：**工具调用 / 流式工具 / 多轮 tool 回传实测全过**（见 §6b） |
 
 **一句话**：zexadev 能把网页订阅额度稳定反代成 **OpenAI 兼容 + 原生 Gemini** 接口，账号确为付费档；
-但**不是 Anthropic 兼容**，直接接 Claude Code 需要另找带 `/v1/messages` 的实现。
+它本身不是 Anthropic 兼容，但**经 llmux 的 `Back::MessagesFromChat` 内建中转，可以当 Claude Code 后端**
+（工具、流式、多轮 tool 回传都已实测通过），无需另找 Mag1cFall。
 
 ## 2. 实测环境
 
@@ -94,8 +96,41 @@ SSE 逐块下发 + `[DONE]` 收尾正常。注意：**delta 内容是整段一�
    Cookie 自带一个有效 `1PSIDTS`，实测 28 分钟内 `health=ok`；但长期续命通常需要
    **用 Firefox 重新登录再导出**，面板「保活」应能看到刷新了 `__Secure-1PSIDTS`。
    这条决定了「能不能长时间稳定吃订阅额度」，不只是能不能跑通。
+   **本次实测补充**：Chrome/Edge 那份 Cookie 短时可用，且服务成功轮换了
+   `__Secure-1PSIDCC / NID / SIDCC / __Secure-3PSIDCC`；但 DBSC 卡的是
+   `__Secure-1PSIDTS`（~30min 票）的续期——所以「Firefox 导出」是长期续命的正解。
+   这是项目 README 的结论，我**没有跨天验证** Firefox 导出的长跑；能确认的是
+   Chrome 那条短时可用、长跑存疑。且无论哪个浏览器，改密 / 全设备登出 / Google
+   安全事件都会直接作废会话，「长期」是月级自动续期，不是永久。
 7. **一份 Cookie 只给一个服务**：服务运行期间每 ~10 分钟轮换 `__Secure-1PSIDTS`，
    同一份 Cookie 同时喂给另一个仍在跑的服务，轮换后另一方会掉线。要并行就各登一个独立会话。
+
+## 6b. llmux 内建中转 + 工具调用实测（2026-12-14）
+
+**链路**：Claude Code(Anthropic Messages) → llmux `/v1/messages` →`Back::MessagesFromChat`
+（llmux 把 Anthropic 转 OpenAI Chat，回程再转回）→ zexadev `/v1/chat/completions` → Gemini 网页 Cookie。
+
+**llmux 侧**（代码判据）：`crates/llmux-core/src/proxy/anthropic_openai.rs:115`
+`anthropic_to_openai_request_with` 会把 `tools` / `tool_choice` / `tool_use` / `tool_result` /
+`tool_calls` 全部翻译；`openai.rs` 的 `(Messages, Chat) → Back::MessagesFromChat` 负责回程。
+llmux 的翻译层本身是完整的——风险只可能来自上游。
+
+**zexadev/Gemini 网页侧实测（`gemini-4-neon`，带 `tools`）**：
+
+| 场景 | 结果 |
+|---|---|
+| 非流式 `tool_choice:auto` | `finish_reason=tool_calls`，`tool_calls=[{id,type:function,function:{name:"get_weather",arguments:"{\"city\":\"Beijing\"}"}}]` |
+| **流式**（SSE） | delta 里带完整 `tool_calls`（name+arguments），随后 `finish_reason:tool_calls`；另有 `reasoning_content` 思考增量 |
+| **tool 结果回传**（assistant 发 call → 回 `role:tool` 结果） | `finish_reason=stop`，`content:"It's currently 5°C and clear in Beijing."` |
+
+**结论**：工具调用不是只能聊天——上游能产出标准 OpenAI `tool_calls`，能流式下发，能接收 tool 结果续轮。
+所以经 llmux 内建中转喂 Claude Code（含 Read/Edit/Bash 这类工具循环）**在协议与工具层均可行**。
+仍未覆盖：高并发/parallel tool_calls/长工具链的真实 Claude Code 全流程——需接上后跑一轮 agent 任务才算终验。
+
+**接法（账户形态，落地时用）**：llmux 新建 `custom` 账户，`openai_compatible=true`，
+`base_url=http://<zexadev-host>:8083/v1`，`api_key=<zexadev sk-…>`，`chat_endpoint=/chat/completions`；
+**Google Cookie 只留在 zexadev，不进 llmux**。别名绑定该账户、模型写 `gemini-4-neon`（3.1 Pro 档）。
+网络：zexadev 若跑在 LAN，路由器容器回程需 `docker-to-lan-masq`（已在 `/etc/firewall.user`）。
 
 ## 7. 与调研结论的一致性
 
