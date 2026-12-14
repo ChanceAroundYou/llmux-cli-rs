@@ -228,6 +228,66 @@ Business Premium**（$100/seat/mo 年付，$125 月付）；Enterprise（含 Edu
 5. 如果"反代"的真实诉求是"要一个可自托管的 always-on agent"而非接官方 Dot，
    `AFK-surf/Comma`（839★，AGPL）是现成的开源自托管替代。
 
+## 6. 订阅要求与使用方法（2026-12-14 补）
+
+### dot2api：需要订阅（Dots 本身就要）
+
+- **前提**：Dots 只对 **ChatGPT Pro / Business Premium** 开放（Free/Plus 完全无），
+  dot2api 反代的是你自己的 Dot —— 所以**必须先有订阅和一个 Dot**。它只是把套餐额度
+  暴露成 API，**不创造额度**（额度机制见 §3）。
+- **部署**（需公网 HTTPS —— Dot 从 OpenAI 网络连入；服务只监听 loopback :8788，
+  前面要放 TLS 反代）：
+  ```bash
+  git clone https://github.com/Pluviobyte/dot2api.git && cd dot2api
+  docker compose build
+  docker compose run --rm dot2api init
+  docker compose run --rm dot2api setup   # 输出 api_key + dot_token，只显示一次（只存指纹）
+  docker compose up -d
+  ```
+  源码路线：Python 3.11+ 与 `uv`（`uv sync --frozen --no-dev` → `dot2api init/setup/serve`）。
+- **接入 Dot**：走 **ChatGPT 官方的自定义 MCP 连接器**（Plugins → Add → Create custom
+  MCP server）—— 地址 `https://<域名>/mcp`，`dot_token` 作 bearer；连接器发不了认证头时
+  用 `DOT2API_CAPABILITY_URLS=1` 走 `/mcp/<dot_token>`。然后让 Dot 监听队列 `dot` 的
+  `task.available` 事件，并给一段常驻指令（列任务→claim→回答→complete；完整提示词
+  在 `docs/dot.md`）。
+- **调用**：`POST /v1/chat/completions`（OpenAI）或 `/v1/messages`（Anthropic），
+  `Authorization: Bearer <api_key>`，`model` 任意值。客户端 timeout 要大于
+  `DOT2API_COMPLETION_TIMEOUT`（默认 300s），或 `stream:true` 用保活帧撑连接。
+- **为什么它被认为"安全"**：X 上"完全安全不封号"的说法有依据 —— 它**不逆向 web UI、
+  不碰 OpenAI 凭据**，走的是 ChatGPT 官方支持的自定义 MCP 连接器 + 公开 MCP 2.0 Events
+  协议。但这仍是把订阅能力挪作 API 用途，ToS 边界并未官方确认，风险不是零。
+- **安全警告**：持 `api_key` 的任何人都能 prompt 你的 Dot（可能触及已连接应用）——
+  key 只发给"与你同等信任"的调用方。
+
+### free-astra / free-gpt-api：不需要付费订阅（Prism 免费账号即可）
+
+- **前提**：一个登录的 `prism.openai.com` 会话；README 称免费账号即可
+  （Prism 报告 `entitlements: not_required`）+ 本地 `codex` CLI 已登录。
+- **用法**：
+  ```bash
+  git clone https://github.com/Zhao73/free-astra && cd free-astra
+  ./install.sh                    # 首次：会话、模型列表、接线
+  codex exec --model prism-astra "fix the failing test"
+  ```
+- **实质限制**（README 列了四条绕行 + 多条硬限制）：
+  - 整个对话必须塞进**一条消息**（历史轮全丢）；模型要伪装成"只产出下一个 JSON 动作的
+    非执行组件"；Codex 的 ~60KB developer instructions 默认剥离（`PRISM_KEEP_INSTRUCTIONS=1` 保留）；
+    sandbox token 要预热，冷启动要几分钟然后 504。
+  - **无流式、无 token 计费**；会话过期（约 12h，自动刷新需 chrome-use CLI + Prism 项目 URL，
+    手动 `./install.sh --resession`）。
+  - **Prism allowlist 无预警变动**：`gpt-6-astra` 曾一天内从可用变成
+    `400: Unsupported assistant model`，项目靠自动替换到仍可用的模型兜底。
+  - README 自己警告"Accounts have been restricted for less"（已有账号被限制的先例）。
+- **状态**：两个项目 2026-09-17 后都无 push，停滞；依赖的 Prism 通道随时可封。
+  **适合实验，不适合生产依赖。**
+
+### 一句话对比
+
+- 有 Pro/Business 订阅、想把 **Dot 的 agent 能力**接进自己的自动化 → dot2api（官方 MCP
+  连接器路径，最不容易封号，但慢、纯文本、单发）。
+- 没有订阅、只想白嫖 **Astra 模型本身** → free-astra 一类 Prism 方案（免费账号即可，
+  但通道随时断、已停滞、有封号先例）。
+
 ## 5. 信息来源与局限
 
 - 2026-12-14 经 anysearch skill（batch_search）+ GitHub API/README（raw）抓取；
