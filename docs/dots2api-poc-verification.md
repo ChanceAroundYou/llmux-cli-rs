@@ -210,9 +210,28 @@ llmux 与 nginx 只是把这条 502 透传下去，**从不自己产生 400**。
   截图（3）里 18:14–18:15 那一串 `gpt-6.2-astra / dots-agent` 行，正是 Claude Code 对同一条超大请求每 ~4–5 s 重试一次的失败簇。
   Claude Code 每轮都重发完整历史，所以**会话一旦序列化后越过 ~98KB（约 24k token 上下文），后续每一轮都必然 400**——表现为「聊着聊着就全挂」。
 
-**这是 dots2api「整段历史压进一条消息」的设计撞上 Dot 单消息上限的固有限制，llmux 侧无法修复**。可缓解但都改语义、不建议默认做：
-① 缩短会话/及时压缩，把系统提示与工具数量压小以维持 <98KB；② 改 dots2api 在超限时截断或分块历史（丢失上下文，可能让 Dot 困惑）。
+**这是 dots2api「整段历史压进一条消息」的设计撞上 Dot 单消息上限的固有限制，llmux 侧无法修复**。两种缓解：① 用法上缩短会话/及时压缩、精简系统提示与工具数；② dots2api 侧超限截断（**已实现，见下节 `b08ba6e`**，代价是丢部分旧上下文）。
 
 **复现取法**（本机直打 dots2api，零外呼 llmux）：
 `KEY=$(cat /home/xiaokubao/projects/dots2api-data/api-key.txt)`，构造 `{"model":"dots-agent","messages":[{"role":"user","content":"...<pad>..."}],"tools":[...]}`，
 把 body 分别调到 ~97KB 与 ~100KB，POST `http://127.0.0.1:3010/v1/chat/completions`（`Host: 127.0.0.1:3010`、`Authorization: Bearer $KEY`），对比 200 与 502。
+
+## 兜底：超限截断（2026-12-14 已实现，dots2api `b08ba6e`）
+
+dots2api 在把 prompt 作为单条消息 POST 之前，用 `fitPrompt()` 把它压到 `DOTS_MAX_PROMPT_BYTES`（默认 **90 KiB**，留 ~8KB 余量低于 98KB 实测上限；可用环境变量覆盖）：
+
+- **策略**：先按「保留开头 system/developer 消息 + 从尾部回填最近的对话轮次」丢弃最旧的消息，**始终保留最后一条（当前任务）**；若单条消息本身就超限，再保留它的**尾部文本**。删除/截断发生时插入一条 `[dots2api] … truncated …` 提示，让 Dot 知道历史不全。
+- **工具不丢**：只裁 `messages`，`tools` / `tool_choice` / `response_schema` 原样保留，所以返回的工具调用仍能通过 `parseRemoteAssistant` 校验。
+- **纯文本模式**（无工具）保留尾部。
+
+**验证（直打 :3010 与经生产 llmux 两条路径）**：
+- 原会 400 的单条 146KB 请求 → 现在 **200**（35.6s）。
+- 167KB / 112 条消息 + Bash 工具 → **200，finish=tool_calls**，返回 `Bash {"command":"ls -la"}`；把工具结果回灌后再要 DONE → **200，finish=stop，content=DONE**（工具往返通）。
+- 经生产 llmux（别名 `gpt-6.2-astra` → account 75）发 136.7KB / 92 条消息 → **200，tool_call Bash**（111.8s）。
+
+**剩余风险 / 权衡**：
+- 丢的是**最旧的上下文**，Dot 不再知道早期对话；需长期全量记忆的任务会答偏——这是用上下文换可用性的取舍。
+- 大 prompt 即使截到 90KB，Dot 单轮仍可能跑 **60–110s+**，逼近别名 `first_byte_timeout_secs`（当前 120s）。若某次超 120s，llmux 会以「Upstream sent no response headers within 120s」502（与本次 400 不同）。压小系统提示/工具数能同时降耗时。
+- 若单条 system 提示自身就 >90KB（极端场景），截断拿不掉它，仍可能 400。
+
+**用法层面缓解（与截断叠加，强烈建议）**：Claude Code 这类每轮重发全历史的客户端，**越早压缩会话越好**；保持系统提示与工具 schema 精简（工具越少、描述越短，序列化越小）；长任务拆成多个短会话；避免把超大文件整段贴进对话。
