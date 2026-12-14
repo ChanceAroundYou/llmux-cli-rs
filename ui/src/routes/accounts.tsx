@@ -377,21 +377,13 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
                   // 第二组及以后：行首加组名简写，如「Claude 5小时」
                   const prefix = gi > 0 && g.group ? shortGroup(g.group) + ' ' : '';
                   return (
-                    <div key={w.label} className="space-y-1.5">
-                      <div className="flex items-baseline justify-between gap-3 min-w-0">
-                        <span className="text-sm font-semibold text-foreground whitespace-nowrap">{prefix}{phase}</span>
-                        <span className={cn('font-mono text-sm font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
-                      </div>
-                      <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                        <div
-                          className={cn('h-full rounded-full', exhausted ? 'bg-muted-foreground/40' : 'bg-success')}
-                          style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
-                        />
-                      </div>
+                    <div key={w.label} className="flex items-baseline justify-between gap-3 min-w-0">
+                      <span className="text-sm font-semibold text-foreground whitespace-nowrap">{prefix}{phase}</span>
+                      <span className={cn('font-mono text-sm font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
                       {timeStr && (
-                        <div className="text-[11px] text-muted-foreground font-mono text-right">
+                        <span className="text-[11px] text-muted-foreground font-mono shrink-0">
                           {exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`}
-                        </div>
+                        </span>
                       )}
                     </div>
                   );
