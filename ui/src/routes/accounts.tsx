@@ -281,6 +281,17 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
       return groupOrder(ga.group) - groupOrder(gb.group) || phaseOrder(ga.phase) - phaseOrder(gb.phase);
     });
   }, [balance?.windows]);
+  // 按模型组把窗口聚成段（sortedWindows 已保证同组相邻、Gemini 组在前）
+  const windowGroups = useMemo(() => {
+    const groups: { group: string; windows: typeof sortedWindows }[] = [];
+    for (const w of sortedWindows) {
+      const { group } = splitLabel(w.label);
+      const last = groups[groups.length - 1];
+      if (last && last.group === group) last.windows.push(w);
+      else groups.push({ group, windows: [w] });
+    }
+    return groups;
+  }, [sortedWindows]);
   // 仅当存在 windows 时才按订阅样式渲染；zen 钱包等 windows 为空但 rows 有余额时走计费分支
   const hasWindows = sortedWindows.length > 0;
   const isSubscription = hasWindows && (balance?.provider === 'commandcode' || balance?.provider === 'opencode' || balance?.provider === 'opencode-go' || balance?.provider === 'api123');
@@ -288,19 +299,23 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
 
   const collapsedContent = (() => {
     if (hasData && balance!.ok) {
-      if (sortedWindows.length > 0) {
+      if (windowGroups.length > 0) {
         return (
-          <div className="flex items-center flex-wrap gap-1.5 min-w-0">
-            {sortedWindows.map(w => {
-              const { group, phase } = splitLabel(w.label);
-              return (
-                <span key={w.label} className="inline-flex items-center gap-1 rounded-full bg-muted/60 px-2 py-0.5 text-xs">
-                  <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', w.exceeded ? 'bg-muted-foreground/40' : 'bg-success')} />
-                  <span className="text-muted-foreground">{group ? shortGroup(group) + ' ' : ''}{phase}</span>
-                  <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
-                </span>
-              );
-            })}
+          <div className="space-y-0.5 min-w-0">
+            {windowGroups.map((g, gi) => (
+              <div key={g.group || `__g${gi}`} className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs min-w-0">
+                {g.group && <span className="font-medium text-foreground shrink-0">{shortGroup(g.group)}</span>}
+                {g.windows.map(w => {
+                  const { phase } = splitLabel(w.label);
+                  return (
+                    <span key={w.label} className="inline-flex items-center gap-1">
+                      <span className="text-muted-foreground">{phase}</span>
+                      <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
+                    </span>
+                  );
+                })}
+              </div>
+            ))}
           </div>
         );
       }
@@ -351,33 +366,40 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
       </div>
       {open && hasData && balance!.ok && (
         <div className="border-t border-border/50 bg-background/60 px-2.5 py-2.5 space-y-2 animate-in fade-in slide-in-from-top-1 duration-200">
-          {sortedWindows.map(w => {
-            const { group, phase } = splitLabel(w.label);
-            const pct = Math.round(w.percent);
-            const exhausted = !!w.exceeded;
-            const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
-            return (
-              <div key={w.label} className="rounded-xl border border-border/40 bg-card/60 px-3 py-2.5 space-y-2">
-                <div className="flex items-baseline justify-between gap-3 min-w-0">
-                  <div className="flex items-baseline gap-1.5 min-w-0">
-                    <span className="text-sm font-semibold text-foreground whitespace-nowrap">{phase}</span>
-                    {group && <span className="text-[11px] text-muted-foreground truncate">{shortGroup(group)}</span>}
-                  </div>
-                  <span className={cn('font-mono text-sm font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
-                </div>
-                <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                  <div
-                    className={cn('h-full rounded-full', exhausted ? 'bg-muted-foreground/40' : 'bg-success')}
-                    style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-3 text-[11px] text-muted-foreground min-w-0">
-                  <span className="truncate">{group || '剩余'}</span>
-                  <span className="font-mono shrink-0">{timeStr ? (exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`) : '—'}</span>
-                </div>
+          {windowGroups.map((g, gi) => (
+            <div key={g.group || `__g${gi}`} className={cn(gi > 0 && 'pt-2.5 border-t border-border/40')}>
+              {g.group && (
+                <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{g.group}</div>
+              )}
+              <div className="space-y-2.5">
+                {g.windows.map(w => {
+                  const { phase } = splitLabel(w.label);
+                  const pct = Math.round(w.percent);
+                  const exhausted = !!w.exceeded;
+                  const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
+                  return (
+                    <div key={w.label} className="space-y-1.5">
+                      <div className="flex items-baseline justify-between gap-3 min-w-0">
+                        <span className="text-sm font-semibold text-foreground whitespace-nowrap">{phase}</span>
+                        <span className={cn('font-mono text-sm font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                        <div
+                          className={cn('h-full rounded-full', exhausted ? 'bg-muted-foreground/40' : 'bg-success')}
+                          style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
+                        />
+                      </div>
+                      {timeStr && (
+                        <div className="text-[11px] text-muted-foreground font-mono text-right">
+                          {exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            );
-          })}
+            </div>
+          ))}
           {!isSubscription && (balance!.rows ?? []).length > 0 && (
             <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1 border-t border-border/30 text-xs text-muted-foreground">
               {(balance!.rows ?? []).map(r => (
