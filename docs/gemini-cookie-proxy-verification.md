@@ -15,7 +15,7 @@
 | 生成 / 流式是否可用 | ✅ 非流式 200；流式 SSE 正常（逐 `data:` + `[DONE]`） |
 | 与 llmux 现有账户模型是否同构 | ❌ 出口是**网页 Cookie**（非 OAuth / 非 API key），且**无 Anthropic `/v1/messages`** |
 | 直连 Claude Code（不经 llmux） | ❌ zexadev 只有 OpenAI + 原生 Gemini + `/mcp`，**无 Anthropic `/v1/messages`** |
-| **经 llmux 内建中转喂 Claude Code** | ✅ 方案成立：**工具调用 / 流式工具 / 多轮 tool 回传实测全过**（见 §6b） |
+| **经 llmux 内建中转喂 Claude Code** | 🟡 链路已跑通：`/v1/messages` 经 llmux 的 plain + 流式实测通过（见 §6c）；工具调用直连 zexadev 已验（§6b，需付费档）；**经 llmux 的付费档 + 工具端到端待活 cookie**（本次 cookie 已过期，§6c） |
 
 **一句话**：zexadev 能把网页订阅额度稳定反代成 **OpenAI 兼容 + 原生 Gemini** 接口，账号确为付费档；
 它本身不是 Anthropic 兼容，但**经 llmux 的 `Back::MessagesFromChat` 内建中转，可以当 Claude Code 后端**
@@ -131,6 +131,60 @@ llmux 的翻译层本身是完整的——风险只可能来自上游。
 `base_url=http://<zexadev-host>:8083/v1`，`api_key=<zexadev sk-…>`，`chat_endpoint=/chat/completions`；
 **Google Cookie 只留在 zexadev，不进 llmux**。别名绑定该账户、模型写 `gemini-4-neon`（3.1 Pro 档）。
 网络：zexadev 若跑在 LAN，路由器容器回程需 `docker-to-lan-masq`（已在 `/etc/firewall.user`）。
+
+## 6c. 本地端到端联调实测（llmux 内建中转，2026-12-14）
+
+目标：不碰生产 router、不碰用户数据，用**临时本地 llmux**（全新 DATA_DIR，admin/admin，跑完即删）
+把 zexadev 配成 `custom` OpenAI 上游，验证 Claude Code 走 `/v1/messages` 经 llmux 翻译到 Gemini。
+
+**可复用配置与启动步骤**（就是本回合用的，照抄即可复现）：
+```bash
+# 1) zexadev（127.0.0.1:8083，cookie 只喂它，不进 llmux）
+docker run -d --name zexadev --user "$(id -u):$(id -g)" \
+  -e API_KEY=sk-<任意> -e ADMIN_TOKEN= \
+  -p 127.0.0.1:8083:8083 \
+  -v /path/cookie.txt:/app/cookie.txt:ro -v /path/zdata:/data \
+  ghcr.io/zexadev/gemini-web2api-go:latest \
+  --db /data/g.db --port 8083 --cookie-file /app/cookie.txt
+
+# 2) 本地 llmux（临时 DATA_DIR/PORT；--no-tui 必须，且要 </dev/null，否则 TUI 报 os error 6）
+DATA_DIR=/tmp/llmuxdata LOG_DIR=/tmp/llmuxlogs ./llmux start --port 18080 --no-tui </dev/null &
+
+# 3) 经 /api 配置（首次全新库：admin/admin；会话 cookie）
+POST /api/auth/login            {"username":"admin","password":"admin"}
+POST /api/accounts             {"alias":"zexadev","provider_id":"custom","category":"custom",
+                                "api_key":"sk-<zexadev 的 key>","base_url":"http://127.0.0.1:8083/v1",
+                                "openai_compatible":1,"default_protocol":"chat","is_active":1,"weight":1}
+                               # base_url 末尾带 /v1，llmux 会自动拼 /chat/completions（不会出现 /v1/v1）
+POST /api/models/aliases       {"alias":"gemweb","target_model":"gemini-4-neon",
+                                "provider_id":"custom","upstream_api":"chat"}
+POST /api/keys                 {"name":"cc","allowed_models":"*"}   # 返回 sk-llmux-…，给 Claude Code 用
+
+# 4) Claude Code 侧
+ANTHROPIC_BASE_URL=http://127.0.0.1:18080   ANTHROPIC_API_KEY=sk-llmux-…   模型名用别名 gemweb
+```
+（生产落点同理：把 llmux 换成 router 的实例、zexadev 跑在 router 能回程到的地址，其余不变。）
+
+**本回合实测结果**：
+
+| 项 | 结果 |
+|---|---|
+| `POST /v1/messages` 非流式（别名 `gemfree`→`gemini-3.6-flash`） | ✅ 200，Anthropic 形状：`type=message, role=assistant, model=gemini-3.6-flash, stop_reason=end_turn, content=[{type:text,text:"M_OK"}], usage` 齐全 |
+| `POST /v1/messages` 流式 | ✅ 200，SSE 事件序列完整：`message_start → content_block_start → content_block_delta → content_block_stop → message_delta → message_stop`，delta 文本正常 |
+| llmux→zexadev 连通 + 错误回传 | ✅ 付费模型那次 zexadev 报 `no SNlM0e`，llmux 原样以 502 透出（说明请求确实到达 zexadev） |
+| 付费档（`gemini-4-neon`）真实命中 | ❌ **未完成**：cookie 已过期（见下） |
+| 经 llmux 的工具调用 | ❌ **未完成**：匿名/免费档模型不做工具调用（`gemini-3.6-flash` 直连 zexadev 也说“没有 get_weather 工具”）；工具能力在付费档 `gemini-4-neon`（§6b 直连已验证），需活 cookie |
+
+**⚠️ 本次卡点（= 文档一直警告的那条）**：用户提供的 Chrome/Edge Cookie **约 2 小时后已过期**——
+同一份 cookie 11:16 还能跑（直连 zexadev 工具调用成功），到 12:45 变
+`cookie 池 0/1 可用，no SNlM0e in page (cookie expired or not signed in)`。
+zexadev 日志显示它只能轮换 `SIDCC/__Secure-1PSIDCC`（CSRF 票），
+**换不动 `__Secure-1PSIDTS`（~30min 登录票）**，连续 3 次鉴权失败后自动停用账号。
+这就是 Device Bound Session Credentials：Chrome/Edge 导出的 cookie 无法被服务续期。
+
+**要完成“付费档 + 工具”的最终端到端**：需要一份**新鲜的 Cookie，最好是 Firefox 重新登录后导出**
+（Firefox 不受 DBSC 绑定，服务能续 `1PSIDTS`，可长期保活）。拿到后：重启 zexadev 重新导入 →
+别名 `gemweb` 已经指向 `gemini-4-neon` → 重跑 §6c 的 plain/stream/tool 三连即可。
 
 ## 7. 与调研结论的一致性
 
