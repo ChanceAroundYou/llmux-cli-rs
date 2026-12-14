@@ -235,3 +235,38 @@ dots2api 在把 prompt 作为单条消息 POST 之前，用 `fitPrompt()` 把它
 - 若单条 system 提示自身就 >90KB（极端场景），截断拿不掉它，仍可能 400。
 
 **用法层面缓解（与截断叠加，强烈建议）**：Claude Code 这类每轮重发全历史的客户端，**越早压缩会话越好**；保持系统提示与工具 schema 精简（工具越少、描述越短，序列化越小）；长任务拆成多个短会话；避免把超大文件整段贴进对话。
+
+## 原生吸收进 llmux（2026-12-15 已完成退役）
+
+dots2api 的核心逻辑已移植进 llmux，成为与 codex/zen/gemini-pro 并列的原生上游类别 `category=dots`，3010 服务与 `/openai_dot/` 入口退役。生产链现有形态：
+
+```
+Claude Code → llmux(别名 gpt-6.2-astra → 账户 75, category=dots)
+            → wss://codex-cloud-backend.chatgpt.com（initialize/thread/read 小 RPC）
+            + https://chatgpt.com/backend-api（/tbo/primary、/messaging 单条消息 + 轮询）
+```
+
+**实现（floss llmux 本地提交）**：
+
+- `91d8fca` 凭据迁移脚本 `scripts/migrate_dots_creds.py`：解密 dots2api SQLite `accounts.credentials`（AES-256-GCM `iv||tag||ct`，`master.key` 原始 32B），写入账户 75 的 `dots_auth_json`（迁移 0044 新增列），accessToken 按 llmux `crypto.rs` 格式（scrypt recommended + `v1:salt:nonce:ct`）镜像进 `api_key`。脚本默认 dry-run，只打印字段名与长度。
+- `1c1d1fe` 原生 adapter：`dots_compat.rs`（JSON 工具桥 + 单消息 90KiB 截断 + 回复严格校验）、`dots_connection.rs`（WS JSON-RPC + HTTP messaging 运行流）、`subsystems/dots_auth.rs`（与 `codex_auth` 同款刷新生命周期，两条派发循环各有请求前刷新与 401 刷新重试一，prometheus 无）。接入用哨兵 URL `llmux-dots://native` 在 `execute_provider_request` 拦截，protocol 门强制 Chat（下游 Responses/Messages 经 llmux 既有转换器落 Chat）。
+- `94320e3` 并行验证抓到的两处修复：dispatcher/aggregate 账户 SELECT 漏 `dots_auth_json` 列（运行时恒空）；桥 `response_schema` 的 tool_calls 项多要求 `id`——Dot 照 schema 以「requires a call ID」拒绝整轮——改为与 dots2api `z.strictObject({name, arguments})` 一字不差（call id 由本地生成），instructions 同步对齐。
+
+**验证（隔离本地实例 + 生产原生链，双路全绿）**：
+
+- 本地隔离实例（独立 alias、独立账户）：基础对话 PONG（33.9s）、工具调用往返（`finish=tool_calls` → 回灌结果 → `finish=stop` 且正确引用时间）、169KB 纯文本超限截断（26.1s，无 400）、169KB 带工具超限（26.4s，`finish=tool_calls`）。
+- 生产链（在停掉 3010 之前）：基础对话（70.3s）、工具调用（81.4s）、169KB 超限（96.3s）均 200。
+- 退役后复测：停 3010 与摘 nginx 块后，生产别名直发 `FINAL-OK`（35.7s）200、health 200——生产链已完全脱钩旧入口。
+
+**退役三步（按授权顺序执行，2026-12-15）**：
+
+1. 部署新 binary 到生产（四处 md5 一致 `e4acce53…`；迁移 0044 在生产库执行，`dots_auth_json` 列出现）。
+2. 凭据迁移：账户 75 置 `category=dots`、`dots_auth_json` 写入（4167 字节）、`api_key` 镜像加密；`provider_id`/别名 `gpt-6.2-astra`(358) 未动。
+3. 停旧服务：`systemctl --user disable --now dots2api`（3010 不再监听），删除 docker nginx 容器内 `/etc/nginx/conf.d/home/openai-dot.conf` 并去掉 `home.conf` 的对应 include 后 reload（老入口 `/openai_dot/` 现落主页 catch-all 回首页 HTML，用户确认保留，不加显式 404）。
+
+**判据（重跑取法）**：
+
+- 生产是否跑原生：账户 75 `category=dots` 且 `dots_auth_json` 非空——`ssh router python3` 查 `/root/docker/llmux/data/llmux_db.db` 的 accounts 行（只看长度）。
+- 旧入口是否真断：`ss -ltn | grep 3010` 应无监听；`https://home.xiaokubao.space/openai_dot/v1/models` 应不再是 dots2api 的 JSON（现为首页 HTML）。
+
+**剩余风险（与前节相同，原生版不改变这些上限）**：单消息 ~98KB 硬上限与 90KiB 截断兜底、Dot 单轮 30–110s 时延逼近别名首字节超时、走的是未公开后端有 ToS/风控风险。原生执行超时取 `max(first_byte_timeout, 300s)`，别名 120s 设置对 dots 实际放宽到 300s（Dot 运行不是「首字节」语义）。
