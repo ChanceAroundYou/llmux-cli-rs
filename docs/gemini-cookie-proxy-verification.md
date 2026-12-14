@@ -313,6 +313,47 @@ Binds=[.../cookie.txt:/app/cookie.txt:ro, .../zexadev-data:/data]
 
 **结论**：容器 running、属主匹配、链路通、付费档 `gemini-4-neon` 命中（非流式/流式/工具三入口），三个遗留项全部维持修复态。
 
+## 6f. 挡位 / thinking / 上下文实测（2026-12-14 17:30 CST，直连 zexadev）
+
+方法：直连本机常驻 zexadev `http://192.168.1.6:8083`，用一套 reasoning 题（bat-and-ball Classic）各打一次小请求，记录响应形状。以下结论范围**仅限这条网页代理路径**（`gemini.google.com` 会话），不是 Gemini 官方 API 的行为。
+
+### 6f.1 挡位映射（见 §4，此处只补全）
+
+§4 已有 `strict_model` 判别表：`gemini-4-neon`（3.1 Pro 档）200 未降级、`gemini-4-carbon`（4 Argon 档）429 `model_downgraded` 降成 4 Hydrogen、`gemini-4-hydrogen`（免费登录档）200。
+
+登录态 `/v1/models` 共 22 个模型。其 `description` 字段原文给出语义（本轮实测拉取，节选）：
+
+| ID（部分） | description 原文语义 |
+|---|---|
+| `gemini-4-carbon`（别名 `gemini-4-argon`） | 4 Carbon "most complex work"；PAID/Ultra；免费号被切成 4 Hydrogen |
+| `gemini-4-neon`（别名 `gemini-3.1-pro`） | 4 Neon "deeper analysis"；PAID/Ultra |
+| `gemini-4-hydrogen` | 免费登录档（免费号可用）；付费档额度耗尽时的落点 |
+| `gemini-3.6-flash`（及 `3.7`/`3.8`） | 默认 Flash 路线，登录后实际指向 4 Hydrogen |
+| `gemini-3.5-flash-lite` | 最快最轻；登录免费号时反而给 4 Hydrogen |
+| `gemini-canvas` / `gemini-image` / `gemini-music` / `gemini-video` | Canvas HTML / 生图(Nano Banana) / 生乐(Lyria) / 生视频(Veo) |
+
+### 6f.2 thinking 实测结论
+
+同题（`A bat and a ball cost $1.10 total...`）直连三发：
+
+| 请求 | `model` 回传 | 响应关键字段 | 内容 |
+|---|---|---|---|
+| A) `gemini-4-neon`（无后缀） | `gemini-4-neon` | `reasoning_content` 存在，`reasoning_tokens=9`，`content="0.05"` | 正确答案 |
+| B) `gemini-4-neon-thinking`（带后缀） | `gemini-4-neon-thinking` | `reasoning_content` 存在，`reasoning_tokens=11` | 正确答案 |
+| C) `gemini-4-neon` + `"reasoning_effort":"high"` | `gemini-4-neon` | 与 A 相同，无报错，`reasoning_tokens=9` | `content="$0.05"` |
+
+判定：
+1. **带不带 `-thinking` 都有内部推理回传**——A/B 均返回 `reasoning_content`，tokens 仅差 2。"没带 thinking = 不会思考" 在这条路径上**错**。网页端永远在算，只是量由模型槽位决定。
+2. **思考深度的档位是模型 ID 后缀，不是参数**：无后缀=普通档、`-thinking`=High（扩展思考）、`-thinking-medium`（仅 `argon` 有）= 中档且服务端思考**不回传** `reasoning_content`。
+3. **当前 neon-thinking / argon-thinking 的 High 已被上游掐掉**（`/v1/models` 描述原文：*"the request slot that stops Neon from hanging disables High"*），实际回落普通档。上表中 B 的 tokens 11 ≈ A 的 9 与之自洽。**当前真正在跑思考档的是 `gemini-4-argon-thinking-medium`。**
+4. **OpenAI 的 `reasoning_effort` 参数对这条路径无效**：C 传了 `"high"`，请求不报错，但 `reasoning_tokens` 仍是 9（与 A 完全一致）。zexadev 不把它映射到网页模型槽位——要调深度就换模型 ID 后缀。
+
+### 6f.3 上下文大小
+
+- **zexadev 不报 `context_length`**：本轮实测 `GET /v1/models` 22 个模型**无一含该字段**（每项只有 `id`/`object`/`created`/`owned_by`/`description`）。
+- **llmux 内置表也不覆盖 `gemini-4-*`**：`crates/llmux-core/src/context.rs` 只登记 `gemini-3* → 1M`。`gemini-4-neon` 等查不到 → llmux 不填 `context_length` 字段（裸模型）；`gemini-3.6-flash` 命中 `gemini-3` 显示 1M —— **那是 llmux 查表的结果，不是上游承诺**（上游没报）。
+- **网页代理的真实窗口上限未测**：由 `gemini.google.com` 会话决定，链路从未验证到上限。公开资料称 Gemini 3 Pro API 标称 1M 输入，但**这条 cookie 网页代理的可用上限不宜按 1M 依赖**。
+
 ## 7. 与调研结论的一致性
 
 | 调研结论（上轮） | 本回合实测 | 是否一致 |
