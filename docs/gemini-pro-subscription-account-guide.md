@@ -125,15 +125,15 @@ medium=8192、high=16384、xhigh=32768，因此 xhigh 能与 high 区分。`sona
 gemini-4 三族（hydrogen / neon / carbon）在模型页进一步折成一个统一名
 `gemini`（`gemini_catalog::UNIFIED_MODEL`）：三族变体齐备时清单只出一行
 `gemini`，缺任一族则退回各自家族名，不用残缺的统一名挡住可用模型。
-llmux 里需要建一条别名 `gemini` 绑该账户、target 用 `gemini-4-hydrogen`
-（任一族的家族名即可当路由锚点，实际选族在请求时决定）。
+llmux 里需要建一条别名 `gemini` 绑该账户、target 用内部锚点 `gemini-4`
+（实际选族在请求时决定，不依赖清单里是否有这个裸名）。
 
 请求档位到族的映射（在选族内变体之前先选族）：
 
 | 客户端 effort | thinkingBudget | 族 | 族内变体 |
 |---|---|---|---|
 | 未带 / none / minimal / low | 无 / 0 / 512 / 1024 | hydrogen | low（无变体时按最近低档→高档回落） |
-| medium | 8192 | hydrogen | medium |
+| medium | 8192 | neon | medium |
 | high | 16384 | neon | high |
 | xhigh / max | 32768 | carbon | xhigh（无则回落 high） |
 

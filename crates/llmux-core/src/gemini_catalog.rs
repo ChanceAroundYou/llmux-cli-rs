@@ -59,21 +59,58 @@ impl EffortTier {
 }
 
 /// 整个 Gemini 模型组对外只暴露这一个名字（llmux 自定的别名就叫它，
-/// target 绑 `gemini-4-hydrogen`）；carbon/neon/hydrogen 三族只在内部按
+/// target 绑 `gemini-4`）；carbon/neon/hydrogen 三族只在内部按
 /// effort 选。分组只在展示层折叠与请求层选择里认这个名字。
 pub const UNIFIED_MODEL: &str = "gemini";
 
-/// `gemini` 的三族与 effort 档位的映射（用户约定）：
-/// 没带思考预算 / 低档 → hydrogen，中档 → neon，高档及以上 → carbon。
-/// 注意 `None` 在这里落到 hydrogen，与单族家族名的默认 medium 刻意不同：
-/// 单族保持「无预算走 medium 变体」，统一名是「无预算走最弱的一族」。
-pub fn unified_family(tier: EffortTier) -> &'static str {
-    match tier {
-        EffortTier::Low | EffortTier::Medium => "gemini-4-hydrogen",
-        EffortTier::High => "gemini-4-neon",
-        EffortTier::XHigh => "gemini-4-carbon",
+/// antigravity 账户内部的统一锚点模型：账户模型清单里没有这个裸名，
+/// 它只存在于 llmux 自己的逻辑里（别名 `gemini` 的 target、请求层两个
+/// 名字都认）。选族后实际发往上游的永远是三族的 effort 变体。
+pub const UNIFIED_ANCHOR: &str = "gemini-4";
+
+/// `gemini`（对外别名）与 `gemini-4`（内部锚点）是同一个统一模型的两个名字：
+/// 请求层选族、输出钳制、bootstrap 三处都认这两个名字。
+pub fn is_unified_model(model: &str) -> bool {
+    model == UNIFIED_MODEL || model == UNIFIED_ANCHOR
+}
+
+/// 统一模型的思考预算分界（客户端 effort 档位）：
+/// 无预算 / `none` / `low` → hydrogen，`medium`/`high` → neon，
+/// `xhigh`/`max` → carbon。
+///
+/// 注意预算为 `None`（客户端没带思考预算）时统一模型落到 hydrogen，
+/// 与单族家族名的默认 medium 刻意不同：单族保持「无预算走 medium 变体」，
+/// 统一名是「无预算走最弱的一族」。effort 字符串先经
+/// `thinking_budget_for_effort` 换成预算再进这里，口径只有这一处。
+pub fn unified_family_from_budget(budget: Option<i64>) -> &'static str {
+    match budget {
+        None => "gemini-4-hydrogen",
+        Some(b) if b <= 2_048 => "gemini-4-hydrogen",
+        Some(b) if b <= 12_000 => "gemini-4-neon",
+        Some(b) if b <= 24_000 => "gemini-4-neon",
+        Some(_) => "gemini-4-carbon",
     }
 }
+
+/// 客户端 effort 字符串 → thinkingBudget（OpenAI 七档词表）。
+/// `chat_to_gemini` 与统一模型的族选择共用这一份换算，避免两处口径漂移。
+pub fn thinking_budget_for_effort(effort: &str) -> i64 {
+    match effort {
+        "none" => 0,
+        "minimal" => 512,
+        "low" => 1_024,
+        "medium" => 8_192,
+        "high" => 16_384,
+        "xhigh" | "max" => 32_768,
+        _ => 0,
+    }
+}
+
+pub fn unified_family(tier: EffortTier) -> &'static str {
+    unified_family_from_budget(Some(thinking_budget_for_effort(tier.as_str())))
+}
+
+/// 统一模型的输出钳制（见 [`UNIFIED_MAX_OUTPUT_TOKENS`]），三档共用同一值。
 
 /// 上次任务实测（docs/gemini-cookie-proxy-verification.md §6f.4）：三档长输出
 /// 都完整回到同一篇 8892 字符文本，本地 zexadev 记录里三族各有一条同形状的
@@ -109,7 +146,7 @@ fn split_variant(id: &str) -> Option<(&str, EffortTier)> {
 /// 在账户可用 id 里为家族名挑一个变体：优先请求档位，其次最近的低档，
 /// 再其次最近的高档。不是家族名就返回 `None`（调用方保持原 model）。
 pub fn select_variant(model: &str, ids: &[String], tier: EffortTier) -> Option<String> {
-    let family = if model == UNIFIED_MODEL {
+    let family = if is_unified_model(model) {
         unified_family(tier)
     } else {
         model
@@ -551,15 +588,24 @@ mod tests {
             "gemini-4-carbon-medium",
             "gemini-4-carbon-high",
         ]);
-        // none/low 与无预算 → hydrogen；medium 仍在 hydrogen（档内变体选 medium）；
-        // high → neon；xhigh/max 预算 → carbon（carbon 没有 xhigh 变体时回落 high）。
+        // none/low 与无预算 → hydrogen；medium/high → neon；
+        // xhigh/max 预算 → carbon（carbon 没有 xhigh 变体时回落 high）。
+        // 锚点名 gemini-4 与对外名 gemini 走同一选择。
         assert_eq!(
             select_variant(UNIFIED_MODEL, &available, EffortTier::Low).as_deref(),
             Some("gemini-4-hydrogen-low")
         );
         assert_eq!(
             select_variant(UNIFIED_MODEL, &available, EffortTier::Medium).as_deref(),
-            Some("gemini-4-hydrogen-medium")
+            Some("gemini-4-neon-medium")
+        );
+        assert_eq!(
+            select_variant(UNIFIED_ANCHOR, &available, EffortTier::High).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            select_variant(UNIFIED_ANCHOR, &available, EffortTier::XHigh).as_deref(),
+            Some("gemini-4-carbon-high")
         );
         assert_eq!(
             select_variant(UNIFIED_MODEL, &available, EffortTier::High).as_deref(),

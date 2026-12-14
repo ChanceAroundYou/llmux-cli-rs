@@ -416,17 +416,9 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
         }
     }
     if let Some(effort) = body.get("reasoning_effort").and_then(Value::as_str) {
-        let budget = match effort {
-            "none" => 0,
-            "minimal" => 512,
-            "low" => 1024,
-            "medium" => 8192,
-            "high" => 16_384,
-            // xhigh 必须与 high 区分开：两者都落到 16384 时，
-            // Antigravity 的 -xhigh 变体永远选不中。
-            "xhigh" | "max" => 32_768,
-            _ => 0,
-        };
+        // xhigh 必须与 high 区分开：两者都落到 16384 时，
+        // Antigravity 的 -xhigh 变体永远选不中。
+        let budget = crate::gemini_catalog::thinking_budget_for_effort(effort);
         if budget > 0 || effort == "none" {
             generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
         }
@@ -438,15 +430,7 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
             .pointer("/reasoning/effort")
             .and_then(Value::as_str)
         {
-            let budget = match effort {
-                "none" => 0,
-                "minimal" => 512,
-                "low" => 1024,
-                "medium" => 8192,
-                "high" => 16_384,
-                "xhigh" | "max" => 32_768,
-                _ => 0,
-            };
+            let budget = crate::gemini_catalog::thinking_budget_for_effort(effort);
             generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
         }
     }
