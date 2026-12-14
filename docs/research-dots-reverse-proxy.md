@@ -86,12 +86,34 @@ always-on "super agent"，**替代** Dots 而非反代）、`qybaihe/botark`（2
   暴露三个模型：`dots-agent`（chat）、`dots-image`（你的 Dot）、`muse-image`（自己的
   muse.ai 账号），加 React web console（账号、任务历史、图像预览、API 指南）。
 - **栈**：Bun 1.3+，Linux + user systemd，SQLite，AES-256-GCM 加密凭据。`install.sh`
-  无需 root，复制到 `~/.local/share/dots2api/app`，启用 `dots2api` 用户服务。
-- **限制**：走**未公开路径** `wss://codex-cloud-backend.chatgpt.com`（伪装 Codex 客户端头），
-  OpenAI 随时可改/封；仅个人使用，无用户分离/限速/计费；图像 `size`/`quality` 仅提示
-  （Dot 决定）；纯文本回复返回 502（`image_not_generated`）；不支持 masks/variations/JSON
-  图像 URL。测试用 fixtures，从不打真 Dot。
-- **许可**：MIT。★2，个人项目。
+  无需 root，复制到 `~/.local/share/dots2api/app`，启用 `dots2api` 用户服务；默认端口
+  3010，**无 Dockerfile**。OAuth 用 Codex CLI 的公开 client_id（`app_EMoamEEZ73f0CkXaXp7hrann`）
+  + PKCE 设备流，拿到的是标准 ChatGPT access token。
+- **工具调用：有，且是调研中唯一能接 agent 循环的 Dot 项目**（2026-12-14 拉源码核实，
+  `src/chat-bridge.ts`）。不是原生 function calling，而是**提示词 JSON 桥**：把完整对话
+  历史 + tools schema + 严格信封指令序列化成一个 prompt，明确要求 Dot「自己不要跑工具/浏览/
+  读写文件，只输出 `{content, tool_calls}` JSON」；返回用 zod 严格校验（工具名必须已声明、
+  tool_choice/并行限制/参数类型不符即 502 不重试），再生成真实 `call_*` ID 回标准 OpenAI
+  `tool_calls` + `finish_reason:"tool_calls"`；工具结果以 `role:"tool"` 在下一轮带回。
+  作者真实账号工具往返 2026-10-04 为 3/3（样本小），其余测试全是 fixtures。
+- **给 Claude Code 用的评估**：
+  - 只有 `/v1/chat/completions`（`/v1/responses` 显式 422，**无 Anthropic 端点**），
+    Claude Code 前面需 llmux 做 Anthropic→OpenAI 翻译。已核实 llmux chat 转换
+    （`anthropic_openai.rs` 的 `map_tools_to_openai`）**不发 `strict`**、tool_choice
+    映射兼容，正好避开它的 422（仅 `strict:true` 才拒）。
+  - **无真流式**：整回合跑完才一次性返回（`X-Dots2api-Streaming: buffered`），等待期不发
+    字节；每次工具往返 = 一次完整 Dot 运行（秒到分钟），agentic 多轮工具调用体验慢。
+  - 无 usage（恒 unknown）；标称上下文 272k，整段历史每轮重新序列化进 prompt。
+  - API 硬编码只接受 loopback Host 头（非 127.0.0.1/localhost 直接 403 `invalid_host`）；
+    公网/跨机反代需同机 nginx 改写 Host 或 SSH 隧道，不用改源码。
+- **风险**：走**未公开路径** `wss://codex-cloud-backend.chatgpt.com`（Codex 客户端头 +
+  真实 OAuth token），与 llmux 已在线的 codex 原生路径是同类账号风险，但属另一私有面
+  （Dot 云后端 vs `/backend-api/codex`），OpenAI 随时可改可封；仅个人使用，无用户分离/
+  限速/计费。配额：作者称「Dot 聊天据说不计入 ChatGPT 限额，但 deep-work 限额存在」；
+  JSON 桥刻意把每轮约束成「只写 JSON 的聊天」以避开 deep-work，但这是 prompt 约束不是
+  沙箱，Dot 若真去浏览/操作云电脑即产生 deep work 与副作用，**配额是否真不计未验证**。
+  图像 `size`/`quality` 仅提示；纯文本回复返回 502（`image_not_generated`）。
+- **许可**：MIT。★2，最后 push 2026-11-11，个人项目。
 
 #### Wing900/dots2api —— **dots.ai 反代**（非 OpenAI Dots）
 
@@ -205,7 +227,7 @@ Business Premium**（$100/seat/mo 年付，$125 月付）；Enterprise（含 Edu
 | 诉求 | 推荐 | 理由 |
 |---|---|---|
 | **把 Dot 当模型/后端调用**（网关反代，llmux 场景最相关） | **Pluviobyte/dot2api** | **热点项目**（X 热传"无限 Astra"）；唯一用**公开 MCP 2.0 协议**、不碰 OpenAI 凭据、不逆向 web UI 的方案；★222，最活跃 |
-| 轻量个人网关 + 图像生成 | yelixir-dev/dots2api | TS/Bun，支持 `dots-agent`/`dots-image`/`muse-image`；但走未公开 `wss://codex-cloud-backend`，随时可封 |
+| 轻量个人网关 + 图像生成 + **agent 工具循环** | yelixir-dev/dots2api | TS/Bun，支持 `dots-agent`/`dots-image`/`muse-image`；**唯一带工具调用桥**（提示词 JSON 信封，2026-12-14 源码核实），可接 Claude Code 类 agent，但无真流式、分钟级延迟、走未公开 `wss://codex-cloud-backend`，随时可封 |
 | **直接反代 Astra 模型**（不经过 Dots） | Zhao73/free-astra / marongwork/free-gpt-api | 基于 Prism 会话，"零 API 账单"；但 2026-09-17 后停滞，依赖 Prism 随时可封 |
 | 远程操作 Dot 的云端计算机 | dots-tailscale | SSH/Tailscale 直入，非 root 可装，状态持久化设计最完整 |
 | 把 Dot 接进聊天平台（Matrix/Beeper） | beeper/chatgpt-dots | 原生协议、身份保留、审批流完整；AGPL 注意传染性 |
@@ -218,6 +240,12 @@ Business Premium**（$100/seat/mo 年付，$125 月付）；Enterprise（含 Edu
    **延迟秒到分钟、纯文本、无逐 token 流式、token usage 报 0、不适合编码 agent 或实时
    聊天**；适合定时任务、自动化、bot、agent-to-agent 委托。**不适合直接生产依赖**，
    适合借鉴协议形态。
+   - **编码 agent（Claude Code）诉求**：dot2api 纯文本 + 工具块 400，此路不通；唯一带
+     工具循环的是 **yelixir-dev/dots2api**（提示词 JSON 桥，2026-12-14 源码核实，详见
+     §2 该项目小节）。链路 Claude Code → llmux `/v1/messages` → chat 上游 → dots2api
+     已确认协议兼容（llmux chat 转换不发 `strict`、tool_choice 映射兼容），但无真流式、
+     每轮分钟级、JSON 信封不合规即 502、配额是否真不计 deep-work 未验证。本地 PoC 是
+     下一步；要稳定的 Claude Code 体验，llmux 已在线的 Codex 原生路径仍是更优解。
 2. **直接反代 Astra**（不经 Dots）：free-astra / free-gpt-api 基于 Prism 会话，
    但 2026-09-17 后停滞，依赖 Prism 随时可封；**不建议生产依赖**。
 3. **所有方案共同的根本风险**：协议全部非官方（OpenAI 未开放 Dots API），ChatGPT 侧
