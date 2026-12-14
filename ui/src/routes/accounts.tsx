@@ -39,8 +39,8 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 
 const PROTOCOLS = ['chat', 'responses', 'messages'] as const;
 type Protocol = typeof PROTOCOLS[number];
-type AccountCategory = 'custom' | 'codex' | 'zen' | 'gemini-pro';
-const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini-pro'];
+type AccountCategory = 'custom' | 'codex' | 'zen' | 'gemini-pro' | 'dots';
+const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini-pro', 'dots'];
 
 // 固定端点账户（codex / gemini-pro）的上游地址由代码决定
 // （`llmux_core::codex_compat::CODEX_BACKEND_BASE` /
@@ -49,17 +49,18 @@ const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini
 // zen 是普通账户同形，地址账户自配（spec §7），不进这套。
 const CODEX_FIXED_ENDPOINT = 'https://chatgpt.com/backend-api/codex';
 const GEMINI_PRO_FIXED_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1internal';
-type FixedCategory = 'codex' | 'gemini-pro';
+const DOTS_FIXED_ENDPOINT = 'wss://codex-cloud-backend.chatgpt.com';
+type FixedCategory = 'codex' | 'gemini-pro' | 'dots';
 
 /// 该类别是否属于「上游地址由代码钉死」。是则返回它的类别键（用于展示哪几个
 /// 协议 / 哪个地址），否则 null。
 const fixedEndpointCategory = (category: string): FixedCategory | null =>
-  category === 'codex' || category === 'gemini-pro' ? (category as FixedCategory) : null;
+  category === 'codex' || category === 'gemini-pro' || category === 'dots' ? (category as FixedCategory) : null;
 
 /// 固定端点账户提交时的默认协议：codex 只有 responses，gemini-pro 只有 chat，
 /// 其余走用户选择。
 const defaultProtocolFor = (category: string, fallback: string): string =>
-  category === 'codex' ? 'responses' : category === 'gemini-pro' ? 'chat' : fallback;
+  category === 'codex' ? 'responses' : category === 'gemini-pro' || category === 'dots' ? 'chat' : fallback;
 
 // 需要网页登录凭据（Cookie/Token）而非 API Key 的余额查询类型。
 const COOKIE_KINDS = ['copilot', 'commandcode', 'opencode', 'opencode-go', 'opencode-zen', 'deepseek', 'chatgpt', 'openai', 'bailian', 'newapi'];
@@ -406,7 +407,7 @@ function t_balanceHint(): string {
 ///
 /// codex 只列 responses，gemini-pro（Antigravity）只列 chat。
 function FixedEndpointNotice({ label, category }: { label: string; category: FixedCategory }) {
-  const base = category === 'codex' ? CODEX_FIXED_ENDPOINT : GEMINI_PRO_FIXED_ENDPOINT;
+  const base = category === 'codex' ? CODEX_FIXED_ENDPOINT : category === 'dots' ? DOTS_FIXED_ENDPOINT : GEMINI_PRO_FIXED_ENDPOINT;
   const protocols = category === 'codex' ? ['responses'] : ['chat'];
   return (
     <div className="space-y-1.5 border-t border-border pt-3">
@@ -839,9 +840,9 @@ export default function Accounts() {
                   <StatusDot status={acc.is_active === 1 ? 'online' : 'offline'} />
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  {acc.category === 'codex' && (
-                    <span className={acc.codex_configured ? "text-success text-xs" : "text-warning text-xs"}>
-                      {acc.codex_configured ? t('accounts.codexConfigured') : t('accounts.codexNotConfigured')}
+                  {(acc.category === 'codex' || acc.category === 'dots') && (
+                    <span className={(acc.category === 'dots' ? acc.dots_configured : acc.codex_configured) ? "text-success text-xs" : "text-warning text-xs"}>
+                      {(acc.category === 'dots' ? acc.dots_configured : acc.codex_configured) ? t('accounts.codexConfigured') : t('accounts.codexNotConfigured')}
                     </span>
                   )}
                   {acc.category === 'gemini-pro' && (

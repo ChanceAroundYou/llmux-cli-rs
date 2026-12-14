@@ -336,7 +336,8 @@
       "custom": "自定义",
       "codex": "Codex",
       "zen": "Zen",
-      "gemini-pro": "Antigravity"
+      "gemini-pro": "Antigravity",
+      "dots": "Dot"
     },
     "codexConfigured": "已登录",
     "codexNotConfigured": "Codex 还没登录",

@@ -30,6 +30,7 @@ export interface Account {
   // codex 账户是否已存 OAuth 凭据（codex_auth_json 非空）。界面用它决定
   // 「Codex 登录」按钮是「已登录，可重登」还是「待登录」。
   codex_configured?: boolean;
+  dots_configured?: boolean;
   // gemini-pro 账户是否已存 Google AI Pro 的 OAuth 凭据（gemini_auth_json 非空）。
   gemini_configured?: boolean;
 }
@@ -41,8 +42,8 @@ interface AccountsState {
   keys: Record<number, string>;
   fetchAccounts: (force?: boolean) => Promise<void>;
   fetchAccountKey: (id: number) => Promise<string | null>;
-  addAccount: (account: { alias: string; provider_id: string; category?: 'custom' | 'codex' | 'zen' | 'gemini-pro'; api_key?: string; chat_endpoint?: string | null; responses_endpoint?: string | null; messages_endpoint?: string | null; default_protocol?: string; balance_provider?: string; balance_auth?: string; openai_compatible?: number; skip_validation?: boolean }) => Promise<number>;
-  updateAccount: (id: number, account: { alias?: string; provider_id?: string; category?: 'custom' | 'codex' | 'zen' | 'gemini-pro'; api_key?: string; chat_endpoint?: string | null; responses_endpoint?: string | null; messages_endpoint?: string | null; default_protocol?: string; balance_provider?: string; balance_auth?: string; notes?: string; openai_compatible?: number; skip_validation?: boolean }) => Promise<void>;
+  addAccount: (account: { alias: string; provider_id: string; category?: 'custom' | 'codex' | 'zen' | 'gemini-pro' | 'dots'; api_key?: string; chat_endpoint?: string | null; responses_endpoint?: string | null; messages_endpoint?: string | null; default_protocol?: string; balance_provider?: string; balance_auth?: string; openai_compatible?: number; skip_validation?: boolean }) => Promise<number>;
+  updateAccount: (id: number, account: { alias?: string; provider_id?: string; category?: 'custom' | 'codex' | 'zen' | 'gemini-pro' | 'dots'; api_key?: string; chat_endpoint?: string | null; responses_endpoint?: string | null; messages_endpoint?: string | null; default_protocol?: string; balance_provider?: string; balance_auth?: string; notes?: string; openai_compatible?: number; skip_validation?: boolean }) => Promise<void>;
   deleteAccount: (id: number) => Promise<void>;
   toggleActive: (id: number, currentStatus: number) => Promise<void>;
 }

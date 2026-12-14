@@ -39,6 +39,18 @@ fn pin_fixed_endpoints(
         *default_protocol = "chat".to_string();
         return;
     }
+    if category == "dots" {
+        // Dot 原生账户：真实入口由代码钉死（WS wss://codex-cloud-backend +
+        // HTTPS messaging），这里写回只为 UI/校验有值，与 gemini-pro 同惯例。
+        let fixed = llmux_core::dots_connection::DEFAULT_API_BASE.to_string();
+        *base_url = Some(fixed.clone());
+        *chat_endpoint = Some(llmux_core::protocol::DOTS_SENTINEL_BASE.to_string());
+        let _ = &fixed;
+        *responses_endpoint = None;
+        *messages_endpoint = None;
+        *default_protocol = "chat".to_string();
+        return;
+    }
     if category != "codex" {
         return;
     }

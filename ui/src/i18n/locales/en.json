@@ -334,7 +334,8 @@
       "custom": "Custom",
       "codex": "Codex",
       "zen": "Zen",
-      "gemini-pro": "Antigravity"
+      "gemini-pro": "Antigravity",
+      "dots": "Dot"
     },
     "codexConfigured": "signed in",
     "codexNotConfigured": "Codex sign-in required",
