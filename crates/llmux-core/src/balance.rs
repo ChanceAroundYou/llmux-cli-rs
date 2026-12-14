@@ -33,6 +33,8 @@ pub enum BalanceKind {
     ChatGPT,
     OpenAI,
     NewApi,
+    /// Google AI Pro subscription (`category=gemini-pro`) via Antigravity.
+    Antigravity,
 }
 
 impl BalanceKind {
@@ -51,6 +53,7 @@ impl BalanceKind {
             Self::ChatGPT => "chatgpt",
             Self::OpenAI => "openai",
             Self::NewApi => "newapi",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -77,6 +80,7 @@ pub fn detect_kind(provider_id: &str, endpoints: &[&str], balance_provider: &str
             "chatgpt" | "chatgpt-plus" | "codex" => Some(BalanceKind::ChatGPT),
             "openai" | "openai-api" => Some(BalanceKind::OpenAI),
             "newapi" | "new-api" | "new_api" => Some(BalanceKind::NewApi),
+            "antigravity" | "gemini-pro" | "gemini_pro" | "agy" => Some(BalanceKind::Antigravity),
             _ => None, // "none"/unknown → disabled
         };
     }
@@ -91,6 +95,7 @@ pub fn detect_kind(provider_id: &str, endpoints: &[&str], balance_provider: &str
         "opencode-go" | "opencode_go" | "go" => Some(BalanceKind::OpenCodeGo),
         "chatgpt" | "chatgpt-plus" | "codex" => Some(BalanceKind::ChatGPT),
         "openai" => Some(BalanceKind::OpenAI),
+        "gemini-pro" | "gemini_pro" | "antigravity" | "agy" => Some(BalanceKind::Antigravity),
         // Host sniffing: the UI creates accounts with provider_id='custom',
         // so the endpoint host is the real signal.
         _ => endpoints.iter().find_map(|ep| {
@@ -127,6 +132,7 @@ pub fn detect_kind(provider_id: &str, endpoints: &[&str], balance_provider: &str
                 // 语义不变：只有 balance_provider 为空时才会走到这里。
                 h if h.contains("chatgpt.com") => Some(BalanceKind::ChatGPT),
                 h if h.contains("api.openai.com") => Some(BalanceKind::OpenAI),
+                h if h.contains("cloudcode-pa.googleapis.com") => Some(BalanceKind::Antigravity),
                 _ => None,
             }
         }),
@@ -220,6 +226,7 @@ pub async fn fetch_balance(
         BalanceKind::ChatGPT => fetch_chatgpt(credential, endpoints).await,
         BalanceKind::OpenAI => fetch_openai(credential, endpoints).await,
         BalanceKind::NewApi => fetch_newapi(credential, use_api_key, endpoints).await,
+        BalanceKind::Antigravity => fetch_antigravity(credential).await,
     }
     .unwrap_or_else(|e| err_result(kind.as_str(), &e.to_string()))
 }
@@ -317,6 +324,56 @@ mod tests {
         assert_eq!(jwt_chatgpt_account_id("Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.sig"), None);
         assert_eq!(jwt_chatgpt_account_id("not.a.jwt"), None);
     }
+
+    #[test]
+    fn parse_antigravity_quota_maps_groups_and_windows() {
+        use super::parse_antigravity_quota;
+        let v = serde_json::json!({
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"window": "weekly", "displayName": "Weekly Limit Remaining",
+                         "resetTime": "2026-12-20T06:05:46Z", "remainingFraction": 0.73349},
+                        {"window": "5h", "displayName": "Five Hour Limit Remaining",
+                         "resetTime": "2026-12-14T00:24:37Z", "remainingFraction": 0.0}
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"window": "weekly", "displayName": "Weekly Limit Remaining",
+                         "remainingFraction": 1.0},
+                        {"window": "5h", "displayName": "Five Hour Limit Remaining",
+                         "remainingFraction": 1.0}
+                    ]
+                }
+            ]
+        });
+        let out = parse_antigravity_quota(&v).unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["provider"], "antigravity");
+        assert_eq!(out["summary"], "Gemini Models · 5小时 0%");
+        let windows = out["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 4);
+        assert_eq!(windows[0]["label"], "Gemini Models · 每周");
+        assert_eq!(windows[0]["percent"], 73.3);
+        assert!(windows[0]["resets_at"].as_u64().unwrap() > 0);
+        assert_eq!(windows[1]["exceeded"], true);
+        assert_eq!(windows[2]["label"], "Claude and GPT models · 每周");
+        assert_eq!(windows[2]["percent"], 100.0);
+        assert!(windows[2].get("resets_at").is_none());
+        let rows = out["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["value"], "每周 73.3% · 5小时 0%");
+    }
+
+    #[test]
+    fn parse_antigravity_quota_rejects_missing_groups() {
+        use super::parse_antigravity_quota;
+        assert!(parse_antigravity_quota(&serde_json::json!({})).is_err());
+        assert!(parse_antigravity_quota(&serde_json::json!({"groups": []})).is_err());
+    }
 }
 
 async fn get_json(
@@ -348,6 +405,177 @@ async fn get_json(
     let v = serde_json::from_str(&text)
         .map_err(|e| anyhow!("invalid JSON (HTTP {}): {e}", status.as_u16()))?;
     Ok((status, v))
+}
+
+async fn post_json(
+    url: &str,
+    headers: &[(&str, String)],
+    body: Value,
+) -> Result<(reqwest::StatusCode, Value)> {
+    let req = crate::adapters::ProviderRequest {
+        method: "POST".to_string(),
+        url: url.to_string(),
+        headers: headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+        body,
+        effort: Default::default(),
+        max_tokens: Default::default(),
+        first_byte_timeout_secs: None,
+        upstream_model: None,
+    };
+    let resp = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        crate::adapters::execute_provider_request(&req),
+    )
+    .await
+    .map_err(|_| anyhow!("timeout"))??;
+    let status = resp.status();
+    let text = resp.text().await?;
+    let v = serde_json::from_str(&text)
+        .map_err(|e| anyhow!("invalid JSON (HTTP {}): {e}", status.as_u16()))?;
+    Ok((status, v))
+}
+
+// ─── Antigravity (Google AI Pro) ─────────────────────────────────────────────
+
+/// `:retrieveUserQuotaSummary` 是 Antigravity 客户端 `/quota` 命令的数据源。
+/// 它在同一个 base 上与 `:fetchAvailableModels` 并列，返回按模型组分组的
+/// 每周 / 5 小时窗口：
+///
+/// ```json
+/// {"groups":[{"displayName":"Gemini Models","buckets":[
+///   {"window":"weekly","displayName":"Weekly Limit Remaining",
+///    "resetTime":"2026-12-20T06:05:46Z","remainingFraction":0.733},
+///   {"window":"5h","displayName":"Five Hour Limit Remaining",
+///    "resetTime":"2026-12-14T00:24:37Z","remainingFraction":0}]}]}
+/// ```
+///
+/// 不要改成 `:retrieveUserQuota`：那个只回每模型一条当前窗口，没有每周窗口。
+async fn fetch_antigravity(credential: &str) -> Result<Value> {
+    let token = credential.trim();
+    let token = token
+        .strip_prefix("Bearer ")
+        .or_else(|| token.strip_prefix("bearer "))
+        .unwrap_or(token)
+        .trim();
+    if token.is_empty() {
+        return Err(anyhow!("缺少 Antigravity 访问令牌"));
+    }
+    let url = format!(
+        "{}:retrieveUserQuotaSummary",
+        crate::gemini_auth::ANTIGRAVITY_BASE
+    );
+    let headers = [
+        ("content-type", "application/json".to_string()),
+        ("authorization", format!("Bearer {token}")),
+        (
+            "user-agent",
+            crate::gemini_auth::ANTIGRAVITY_USER_AGENT.to_string(),
+        ),
+    ];
+    let (status, v) = post_json(&url, &headers, json!({})).await?;
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(anyhow!(
+            "Antigravity 凭据无效或已过期（HTTP {}）",
+            status.as_u16()
+        ));
+    }
+    if !status.is_success() {
+        let msg = v
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("上游返回非 JSON 错误");
+        return Err(anyhow!(
+            "Antigravity 额度查询失败（HTTP {}）：{msg}",
+            status.as_u16()
+        ));
+    }
+    parse_antigravity_quota(&v)
+}
+
+fn antigravity_window_label(bucket: &Value) -> String {
+    let window = bucket
+        .get("window")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let display = bucket
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if window.contains("week") || display.to_lowercase().contains("week") {
+        "每周".to_string()
+    } else if window.contains("5") || display.to_lowercase().contains("five") {
+        "5小时".to_string()
+    } else if !display.is_empty() {
+        display.to_string()
+    } else {
+        "额度".to_string()
+    }
+}
+
+fn parse_antigravity_quota(v: &Value) -> Result<Value> {
+    let groups = v
+        .get("groups")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("Antigravity 额度响应缺少 groups"))?;
+    let mut windows = Vec::new();
+    let mut rows = Vec::new();
+    let mut lowest: Option<(f64, String)> = None;
+    for group in groups {
+        let group_name = group
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("Antigravity");
+        let mut parts = Vec::new();
+        for bucket in group
+            .get("buckets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let frac = bucket
+                .get("remainingFraction")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let pct = (frac * 1000.0).round() / 10.0;
+            let window_label = antigravity_window_label(bucket);
+            let label = format!("{group_name} · {window_label}");
+            let mut w = json!({
+                "label": label,
+                "percent": pct,
+                "exceeded": frac <= 0.0,
+            });
+            if let Some(ms) = bucket.get("resetTime").and_then(parse_time_val) {
+                w["resets_at"] = json!(ms);
+            }
+            windows.push(w);
+            parts.push(format!("{window_label} {pct}%"));
+            if lowest.as_ref().map(|(f, _)| frac < *f).unwrap_or(true) {
+                lowest = Some((frac, format!("{label} {pct}%")));
+            }
+        }
+        rows.push(json!({
+            "label": group_name,
+            "value": parts.join(" · "),
+        }));
+    }
+    if windows.is_empty() {
+        return Err(anyhow!("Antigravity 额度响应没有任何窗口"));
+    }
+    let summary = lowest
+        .map(|(_, label)| label)
+        .unwrap_or_else(|| "Antigravity".to_string());
+    Ok(ok_result(
+        BalanceKind::Antigravity.as_str(),
+        summary,
+        "模型组共享每周 / 5 小时额度".to_string(),
+        Value::Array(windows),
+        Value::Array(rows),
+    ))
 }
 
 // ─── DeepSeek ────────────────────────────────────────────────────────────────

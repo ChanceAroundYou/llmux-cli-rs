@@ -200,8 +200,9 @@ Google 链路。用它测出口 IP 时，要先把 `手动选择` 临时指到 `
    `xh_apply` 之后回注；新组必须在规则注入前已存在；改动本身属于生产网络变更，需要人批准。
    另一条路是 llmux 增加 **按账户/按上游的 egress proxy**（代码改动 + 新字段 + UI），
    当前没有这个能力。
-3. **订阅额度 vs API 计费可见性**：llmux 只展示 `loadCodeAssist` 得到的 tier 名称
-   （登录结果），没有数字配额卡；`gemini-pro` 账户的 balance 接口不可用（此前实测 422）。
+3. **订阅额度 vs API 计费可见性**：llmux 登录时展示 `loadCodeAssist` 得到的 tier 名称
+   （登录结果）；账户页的余额查询读 Antigravity `:retrieveUserQuotaSummary`（与
+   `agy -p /quota` 同源，按模型组返回每周 / 5 小时剩余比例），可看到数字窗口。
    `usage_logs` 可以按账户统计请求数/ token（近 30 天账户 69：102 次请求、40 次成功，
    39.22%，口径同 `health.rs` 的 30 天窗口），但**不能**证明扣的是订阅额度而不是 API 账单。
    要确认只能登录 Google 账户的用量页人工核对（需用户本人参与）。官方文档口径：

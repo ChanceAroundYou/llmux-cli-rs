@@ -996,6 +996,7 @@ export default function Accounts() {
                 <option value="bailian">阿里百炼</option>
                 <option value="chatgpt">ChatGPT 订阅</option>
                 <option value="openai">OpenAI API</option>
+                <option value="antigravity">Google AI Pro（Antigravity）</option>
                 <option value="none">{t('accounts.balanceDisabled', '禁用查询')}</option>
               </select>
               <p className="text-xs text-muted-foreground">{t('accounts.balanceProviderHint', '决定余额查询走哪个上游接口；自动检测按名称/地址推断')}</p>
@@ -1213,6 +1214,7 @@ export default function Accounts() {
                 <option value="bailian">阿里百炼</option>
                 <option value="chatgpt">ChatGPT 订阅</option>
                 <option value="openai">OpenAI API</option>
+                <option value="antigravity">Google AI Pro（Antigravity）</option>
                 <option value="none">{t('accounts.balanceDisabled', '禁用查询')}</option>
               </select>
               <p className="text-xs text-muted-foreground">{t('accounts.balanceProviderHint', '决定余额查询走哪个上游接口；自动检测按名称/地址推断')}</p>
