@@ -1,7 +1,8 @@
 # dots2api (yelixir) 端到端验证报告
 
 **日期**：2026-12-14  
-**状态**：✅ **端到端成功**
+**状态**：✅ **端到端成功**  
+**最后更新**：2026-12-14 20:04
 
 ## 配置总结
 
@@ -31,6 +32,42 @@
   - target_model: `dots-agent`
   - upstream_api: `chat`
   - first_byte_timeout_secs: **60**（关键：dots2api 每轮 30-60s，超过默认 30s）
+
+## 故障排除与修复（2026-12-14）
+
+### 症状
+所有 dot 请求失败：`Provider returned 502 Bad Gateway: {"error":{"message":"Dot rejected the request (HTTP 400).","code":"upstream_unconfirmed"}}`
+
+### 根本原因
+**llmux 别名配置被外部改动**：
+1. alias `dot` (id=349) 的 `account_ids` 被清空（变为 `null`）—— 使 llmux 无法路由到 account 75
+2. `first_byte_timeout_secs` 被改为 120（之前是 60）
+3. 存在重复别名 `gpt-6.2-astra` (id=354) 的 `target_model` 指向 `"dot"`（指向别名而非模型）
+
+### 诊断步骤
+1. 检查 llmux 日志（`docker logs llmux --since 15m`）：发现大量 502，但主要是驭风-codex 的 context window 错误
+2. 查询 llmux API 确认 alias 配置：发现 `account_ids: null`，timeout=120
+3. 验证 dots2api 本身：直接调用本地 :3010 成功（35.7s），确认上游服务健康
+
+### 修复步骤
+```bash
+# 1. 删除重复别名
+ssh router python3 -c "..." # DELETE /api/models/aliases/354
+
+# 2. 恢复 alias 349 配置（POST 方法，带 id 字段）
+{
+  'alias': 'dot',
+  'target_model': 'dots-agent',
+  'id': 349,
+  'account_ids': [75],
+  'first_byte_timeout_secs': 60,
+  'upstream_api': 'chat'
+}
+```
+
+### 修复后验证
+- ✅ 基线聊天：25.7s，返回 "PONG"
+- ✅ 工具调用：47.3s，返回正确的 `tool_calls`（get_time → Tokyo）
 
 ## 端到端测试结果
 
