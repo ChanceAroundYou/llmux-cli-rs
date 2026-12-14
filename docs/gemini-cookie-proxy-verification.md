@@ -174,7 +174,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:18080   ANTHROPIC_API_KEY=sk-llmux-…   模
 |---|---|
 | 非流式 | ✅ 200 `type=message, model=gemini-4-neon, stop_reason=end_turn, content=[{type:text,text:”M_OK”}]` |
 | 流式文本 | ✅ 200 SSE 事件序 `message_start → content_block_start → content_block_delta → content_block_stop → message_delta → message_stop`，`model=gemini-4-neon`，`stop_reason=end_turn` |
-| 工具调用（非流式） | ✅ `stop_reason=end_turn`，content 包含 `thinking`（模型思考过程）+ `text`（回答 “It is currently -2°C … sunny”）；模型未触发 tool_use（自己编造了天气） |
+| 工具调用（非流式） | ✅ 两次均 200；15:19 首跑 `stop_reason=end_turn`（`thinking`+`text` 直接作答、未调工具）；15:36 复跑（prompt 加 “Use the tool.”）`stop_reason=tool_use`，含 `tool_use get_weather {"city":"Beijing"}` —— 非流式工具路径已确认，调不调取决于提示 |
 | 工具调用（流式） | ✅ `content_block_start`(tool_use, index1, name:”get_weather”) + `input_json_delta partial_json:”{\”city\”:\”Beijing\”}”` + `message_delta stop_reason=tool_use`；完整 SSE 工具调用序列 |
 
 **付费档判定**：响应 `model` 字段是 `gemini-4-neon`（llmux 透传上游实际模型）；且同一模型在
@@ -185,10 +185,15 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:18080   ANTHROPIC_API_KEY=sk-llmux-…   模
 
 **工具调用行为观察（与 §6b 对照）**：
 - §6b（上一轮）：zexadev 直连 `gemini-4-neon` 工具调用产出标准 `finish_reason=tool_calls` + `tool_calls=[{name:”get_weather”, arguments:”{\”city\”:\”Beijing\”}”}]`。
-- **本回合 ③（经 llmux 非流式）**：模型产出 `thinking` + `text`，`stop_reason=end_turn`（**未触发 tool_use**），但给出了天气答案 —— 这是模型行为差异，不是接线问题。
-- **本回合 ④（经 llmux 流式）**：工具调用完整触发，`content_block_start(tool_use, name:”get_weather”) + input_json_delta partial_json:”{\”city\”:\”Beijing\”}” + message_delta stop_reason=tool_use`。
+- **15:19 首跑 ③（经 llmux 非流式）**：模型产出 `thinking` + `text`，`stop_reason=end_turn`（**未触发 tool_use**），但给出了天气答案 —— 这是模型行为差异，不是接线问题。
+- **15:19 首跑 ④（经 llmux 流式）**：工具调用完整触发，`content_block_start(tool_use, name:”get_weather”) + input_json_delta partial_json:”{\”city\”:\”Beijing\”}” + message_delta stop_reason=tool_use`。
+- **15:36 复跑（同一 Firefox cookie 重新导入新容器，prompt 加 “Use the tool.”）**：③ 非流式干净返回 `stop_reason=tool_use` + `tool_use get_weather {"city":"Beijing"}`；④ 流式同样完整触发。非流式工具路径由此补齐确认。
 
-结论：llmux 工具调用翻译路径完整（流式用例 ④ 证明），非流式用例 ③ 的行为差异来自模型自身（可能 temperature / 提示影响），接线层无问题。
+结论：llmux 工具调用翻译路径完整（流式与非流式均有 tool_use 证据）；调不调用工具对提示敏感（温度/措辞），接线层无问题。
+
+**15:36 复跑要点（对前述结论的精确化）**：
+- **同一份 Firefox cookie 隔 ~20 分钟重新导入全新 zexadev 容器仍可用**：启动后 `health` 由 `unknown` 转 `ok`，轮换日志 `刷新了 __Secure-1PSIDTS, __Secure-3PSIDTS, __Secure-1PSIDCC`（SIDCC 保活一条 `RotateCookies 429` 限流退避 10 分钟，非致命；`1PSIDTS` 刷新成功）；整套 E2E 后仍 `health=ok fail_count=0`。这修正了早先「服务消费一次、导出就废」的过概括：**Firefox 非 DBSC cookie 的长期 `SID/SAPISID` 能在新实例重新引导出新票**；“一份只喂一个服务”真正指**不能两个活实例同时跑抢轮换**（互相作废对方票、各自 401），实例删掉后用同一导出重新 import 是可以的。
+- 临时实例为全新 DB，`/admin/api/config` 读到 `strict_model=false`（§2 的 `true` 属最初调研那个旧 DB）。本节付费档判定不依赖该开关：响应 `model=gemini-4-neon` + 真实内容 + 工具调用为正证据，同日匿名态 400 为负对照。
 
 **cookie 续期（两次实测对照，重要）**：
 - Chrome/Edge Cookie：11:16 可用 → 12:45 变 `no SNlM0e`（~30min 的 `__Secure-1PSIDTS` DBSC 票过期；
