@@ -1,0 +1,122 @@
+# Gemini 网页订阅额度 Cookie 反代验证记录（zexadev/gemini-web2api-go，2026-12-14）
+
+> 目标：把 **Google One 的 Gemini 网页/App 订阅额度**（和 Antigravity 是两套独立额度池）
+> 经 Cookie 反向代理暴露成 API，补 Antigravity 不足的那部分。
+> **本文不涉及 Antigravity**：不碰它的凭据、账户、代码路径，只验证「网页 Cookie → OpenAI/Gemini API」这条路。
+>
+> Cookie 属完整账户凭据：本文不含任何 cookie / token 值，只记结构与结论。
+
+## 1. 结论先行
+
+| 问题 | 结果 |
+|---|---|
+| zexadev/gemini-web2api-go 能否跑起来 | ✅ Docker 正常启动，Cookie 导入成功（账户 `health=ok`） |
+| 是否吃**付费订阅档**（不是匿名 Hydrogen） | ✅ 真付费证据：`gemini-4-neon`（=3.1 Pro 档）返回 200 且**未降级**；匿名档拿不到它 |
+| 生成 / 流式是否可用 | ✅ 非流式 200；流式 SSE 正常（逐 `data:` + `[DONE]`） |
+| 与 llmux 现有账户模型是否同构 | ❌ 出口是**网页 Cookie**（非 OAuth / 非 API key），且**无 Anthropic `/v1/messages`** |
+| 能否直接喂 Claude Code | ❌ zexadev 只有 OpenAI + 原生 Gemini + `/mcp`，**没有 Anthropic 端点**（要 Anthropic 得换 Mag1cFall 之类） |
+
+**一句话**：zexadev 能把网页订阅额度稳定反代成 **OpenAI 兼容 + 原生 Gemini** 接口，账号确为付费档；
+但**不是 Anthropic 兼容**，直接接 Claude Code 需要另找带 `/v1/messages` 的实现。
+
+## 2. 实测环境
+
+- 镜像：`ghcr.io/zexadev/gemini-web2api-go:latest`（digest `sha256:352e1e27…`，2026-12-14 拉取）
+- 容器：非 root（uid 65532），端口 `127.0.0.1:8083`；bind-mount 一次性 `cookie.txt` + 数据目录
+- 配置：`strict_model: true`（关键，见 §4）、`log_requests: true`
+- 账号：单 Cookie（来自用户提供，`__Secure-1PSID`/`__Secure-3PSID`/`OSID`/`SID`/`SAPISID`
+  等 22 个字段齐全），导入后 `/admin/api/cookies` 显示 `status=enabled`、`health=ok`、
+  `has_1psidts=true`、`has_osid=true`、10 个 key cookie 全部就位。
+
+## 3. 可连通端点（按代码路由 + 实测标注）
+
+| 端点 | 是否存在 | 本回合是否实测 |
+|---|---|---|
+| `GET  /v1/models` | 是 | ✅ 200，22 个模型（含 neon/carbon/argon/hydrogen） |
+| `POST /v1/chat/completions`（非流式） | 是 | ✅ 见 §4 |
+| `POST /v1/chat/completions`（流式 SSE） | 是 | ✅ 见 §5 |
+| `POST /v1/responses`（OpenAI Responses 形状） | 是 | 未单独打（路由在 `app.go` 里注册） |
+| `POST /v1beta/models/{model}:generateContent`（原生 Gemini） | 是 | 未单独打 |
+| `GET  /v1/models/{model}:…`（google-genai 3.x action） | 是 | 未单独打 |
+| `POST /mcp` | 是 | 未单独打 |
+| `POST /v1/videos` | 是 | 未单独打 |
+| `POST /v1/messages`（**Anthropic**） | **否** | —（`grep v1/messages\|anthropic` 全仓 0 命中） |
+| `GET  /admin/api/{login,stats,cookies,usage,config,…}` | 是 | ✅ cookies / usage 打到 200 |
+
+## 4. 关键证据：账户到底是不是付费档（strict_model 判别）
+
+`/v1/models` 列出 neon/carbon **只证明「已登录」**——登录态会列出整张目录，不代表有该模型权限。
+真正的档位要用 `strict_model` 逼出来：打开它后，若上游把请求**静默降级**成免费模型，
+服务端会改回 HTTP 429（而不是 200 掩盖）。
+
+| 请求 `model` | HTTP | 响应要点 | 判读 |
+|---|---|---|---|
+| `gemini-4-carbon`（=4 Argon 档，Mode 8） | **429** | `{"error":{"code":"model_downgraded","message":"requested 4 Carbon but upstream answered with 4 Hydrogen (account quota for this model is likely exhausted; strict_model is on)","type":"insufficient_quota"}}` | 上游把 4 Carbon 降成了 4 Hydrogen |
+| `gemini-4-neon`（=3.1 Pro 档，Mode 3） | **200** | `content:"N_OK"`，`model:"gemini-4-neon"`，**无降级日志** | 真正拿到 3.1 Pro 档 |
+| `gemini-4-hydrogen`（=4 Hydrogen，免费登录档） | **200** | `content:"H_OK"` | 免费档本身可用 |
+
+**判读**：
+- 账号确为**付费档**——至少 `gemini-4-neon`（3.1 Pro）真实可用、没被降级；匿名态拿不到它。
+- `gemini-4-carbon`（4 Argon/Carbon）被降级成 4 Hydrogen。应用提示「该模型账户配额可能已耗尽」，
+  但**应用无法区分**是「这个模型本档不含」还是「配额真的用完了」；两种都会表现为同一句降级。
+  精确结论到此为止：该账号对 4 Carbon 当前不可用，对 3.1 Pro 可用。
+
+## 5. 流式证据（SSE）
+
+`POST /v1/chat/completions`，`model=gemini-3.6-flash`，`stream=true`，提示「就回 1 到 5 每行一个」：
+
+```
+data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null,...}],...}
+data: {"choices":[{"delta":{"content":"1\n2\n3\n4\n5"},"finish_reason":null,...}],...}
+data: {"choices":[{"delta":{},"finish_reason":"stop",...}],...}
+data: [DONE]
+```
+
+SSE 逐块下发 + `[DONE]` 收尾正常。注意：**delta 内容是整段一次性给**（不是逐 token 抖动），
+与上游网页一次成型的特点一致——对兼容性没影响，但别指望 token 级流式节奏。
+
+## 6. 实测限制
+
+1. **无 Anthropic `/v1/messages`**：这是与「直接接 Claude Code」目标最大的落差。zexadev 只有
+   OpenAI Chat/Responses + 原生 Gemini + `/mcp`。llmux 自己会把 Anthropic↔OpenAI 互转，
+   所以「llmux 当上游账户」这条路在协议层不是死路；但若要脱离 llmux 直连，需 Mag1cFall 之类
+   带 `/v1/messages` 的实现（**本回合未测**，zexadev 已够用就没有再起第二个）。
+2. **付费档模型不全**：4 Carbon/Argon 被降级；实际可用的是 3.1 Pro（neon）与免费系列。
+   具体哪些模型"真可用"要逐个过 strict_model 才知道，不要按 `/v1/models` 列表下结论。
+3. **凭据形态是网页 Cookie**：不是 OAuth / 不是 API key。它是**整号凭据**——泄露等于交出该
+   Google 账户的网页登录态。稳定性依赖上游网页接口，随时可能因 Google 改动失效。
+4. **ToS / 风控**：用订阅额度做程序化反代属预期外用法，有账号风控风险（与 llmux 接 Codex/
+   Zen 私有后端的风险性质相同）。
+5. **并发限速**：`/admin/api/usage` 默认 `rpm=30 / rph=80 / 并发=5`（"直连"代理组）。
+6. ⚠️ **续期坑（来自项目 README，直接影响长期可用）**：新版 **Chrome/Edge** 的
+   Device Bound Session Credentials 把会话绑在设备上，导致 `__Secure-1PSIDTS`
+   （约 30 分钟过期的那张票）**换发会 401** —— Cookie 约半小时后会被当匿名。本次提供的
+   Cookie 自带一个有效 `1PSIDTS`，实测 28 分钟内 `health=ok`；但长期续命通常需要
+   **用 Firefox 重新登录再导出**，面板「保活」应能看到刷新了 `__Secure-1PSIDTS`。
+   这条决定了「能不能长时间稳定吃订阅额度」，不只是能不能跑通。
+7. **一份 Cookie 只给一个服务**：服务运行期间每 ~10 分钟轮换 `__Secure-1PSIDTS`，
+   同一份 Cookie 同时喂给另一个仍在跑的服务，轮换后另一方会掉线。要并行就各登一个独立会话。
+
+## 7. 与调研结论的一致性
+
+| 调研结论（上轮） | 本回合实测 | 是否一致 |
+|---|---|---|
+| zexadev 是 Go 静态二进制 + SQLite + Cookie 池 + 管理面板，`--cookie-file` 播种 | 完全吻合（distroless 非 root，admin 接口齐全） | ✅ |
+| 走 OpenAI 兼容 + 原生 Gemini，**不含 Anthropic** | 确认：无 `/v1/messages` | ✅（关键，影响 Claude Code 用途） |
+| 免费档匿名只给 `gemini-3.6-flash`/`3.5-flash-lite`；登录后目录变大 | 登录后 22 个模型，含 neon/carbon/argon | ✅ |
+| 付费档靠上游静默降级，需 `strict_model` 才能识别真实档位 | `strict_model` 逼出 429 `model_downgraded`，正是设计用途 | ✅ |
+| Mag1cFall 是带 Anthropic 的备选 | 未测（zexadev 已满足 OpenAI/Gemini 需求，未触发备选） | 未验证 |
+
+## 8. 对 llmux 的落点（建议，非本次改动）
+
+- 若只想给 llmux 加一个「Gemini 网页订阅额度」上游账户：zexadev 的 **OpenAI `/v1/chat/completions`**
+  可被 llmux 当普通 OpenAI 兼容上游接（llmux 自己再做 Anthropic↔OpenAI 翻译）。
+- 但账户凭据是 Cookie，与 llmux 现有的「API key / OAuth」账户模型不同构，需要单独一类账户
+  存储 Cookie 并处理续期（Cookie 会过期，`__Secure-1PSIDTS` 会轮转）。
+- 直连 Claude Code（不经 llmux）则需要有 `/v1/messages` 的实现（Mag1cFall 待验证）。
+
+## 9. 清理
+
+- 容器 `gw2a-verify` 已删除，`:8083` 已释放。
+- 临时目录 `/tmp/gc-verify`（含一次性 cookie 副本、配置、证据 json）与辅助脚本已删。
+- **保留**用户放置的凭据文件：`~/.config/llmux-verify/gemini-cookie.txt`（chmod 600）。
