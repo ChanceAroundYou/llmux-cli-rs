@@ -83,6 +83,18 @@ pub async fn build_request(
             );
         }
     }
+    // 统一名 `gemini` 的三族共用同一输出钳制（见 gemini_catalog 的常量说明）：
+    // 只压大值，不放大、不改写更小的请求值。原生 Gemini 入口的
+    // generationConfig.maxOutputTokens 与 OpenAI 入口转来的都在这同一位置。
+    if model == crate::gemini_catalog::UNIFIED_MODEL {
+        if let Some(slot) = request.pointer_mut("/generationConfig/maxOutputTokens") {
+            if let Some(v) = slot.as_i64() {
+                if v > crate::gemini_catalog::UNIFIED_MAX_OUTPUT_TOKENS {
+                    *slot = json!(crate::gemini_catalog::UNIFIED_MAX_OUTPUT_TOKENS);
+                }
+            }
+        }
+    }
     if let Some(obj) = request.as_object_mut() {
         obj.insert("sessionId".to_string(), json!(session.clone()));
         obj.insert(

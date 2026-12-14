@@ -58,6 +58,32 @@ impl EffortTier {
     }
 }
 
+/// 整个 Gemini 模型组对外只暴露这一个名字（llmux 自定的别名就叫它，
+/// target 绑 `gemini-4-hydrogen`）；carbon/neon/hydrogen 三族只在内部按
+/// effort 选。分组只在展示层折叠与请求层选择里认这个名字。
+pub const UNIFIED_MODEL: &str = "gemini";
+
+/// `gemini` 的三族与 effort 档位的映射（用户约定）：
+/// 没带思考预算 / 低档 → hydrogen，中档 → neon，高档及以上 → carbon。
+/// 注意 `None` 在这里落到 hydrogen，与单族家族名的默认 medium 刻意不同：
+/// 单族保持「无预算走 medium 变体」，统一名是「无预算走最弱的一族」。
+pub fn unified_family(tier: EffortTier) -> &'static str {
+    match tier {
+        EffortTier::Low | EffortTier::Medium => "gemini-4-hydrogen",
+        EffortTier::High => "gemini-4-neon",
+        EffortTier::XHigh => "gemini-4-carbon",
+    }
+}
+
+/// 上次任务实测（docs/gemini-cookie-proxy-verification.md §6f.4）：三档长输出
+/// 都完整回到同一篇 8892 字符文本，本地 zexadev 记录里三族各有一条同形状的
+/// 5000 output_tokens——那是样本最大值，不是上游硬上限；该文档没有给出
+/// 按档不同的数值上限。按更弱的族钳制会把客户端合法的长输出静默砍短，
+/// 而 `max_tokens.rs` 学到的上限机制对认不出的错误本就保持克制。所以三族
+/// 共用同一钳制值：取实测样本能证明可完整返回的 5000，只在客户端写了
+/// 更大的 maxOutputTokens 时才对它生效，不放大、不改写更小的请求值。
+pub const UNIFIED_MAX_OUTPUT_TOKENS: i64 = 5_000;
+
 /// 请求体里的 `generationConfig.thinkingConfig.thinkingBudget`。
 pub fn thinking_budget(body: &Value) -> Option<i64> {
     body.pointer("/generationConfig/thinkingConfig/thinkingBudget")
@@ -83,10 +109,15 @@ fn split_variant(id: &str) -> Option<(&str, EffortTier)> {
 /// 在账户可用 id 里为家族名挑一个变体：优先请求档位，其次最近的低档，
 /// 再其次最近的高档。不是家族名就返回 `None`（调用方保持原 model）。
 pub fn select_variant(model: &str, ids: &[String], tier: EffortTier) -> Option<String> {
+    let family = if model == UNIFIED_MODEL {
+        unified_family(tier)
+    } else {
+        model
+    };
     let mut by_tier: [Option<&str>; 4] = [None; 4];
     for id in ids {
-        if let Some((family, t)) = split_variant(id) {
-            if family == model {
+        if let Some((fam, t)) = split_variant(id) {
+            if fam == family {
                 by_tier[t.index()] = Some(id.as_str());
             }
         }
@@ -129,6 +160,10 @@ pub fn strip_thinking_budget(body: &mut Value) {
         config.remove("thinkingConfig");
     }
 }
+
+/// `gemini-4-{carbon,neon,hydrogen}` 三族的家族名；统一名折叠只认这三族，
+/// 其它家族（flash 等）保持各自折叠成自己的家族名。
+const UNIFIED_FAMILIES: [&str; 3] = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"];
 
 /// 展示层把 `family-{low,medium,high,xhigh}` 折成一行家族名。
 ///
@@ -173,6 +208,10 @@ pub fn collapse_family_rows(rows: &[Value]) -> Vec<Value> {
         return rows.to_vec();
     }
 
+    // 统一名：三族在清单里齐备时只留一行 `gemini`；任一族缺席就不合并，
+    // 仍按各自家族折叠，避免用一个缺族的名字挡住可用的那些。
+    let unified_present = UNIFIED_FAMILIES.iter().all(|f| families.contains_key(*f));
+
     let mut skip = vec![false; rows.len()];
     for (_, variant_idxs, base) in families.values() {
         for &i in variant_idxs {
@@ -182,11 +221,45 @@ pub fn collapse_family_rows(rows: &[Value]) -> Vec<Value> {
             skip[*i] = true;
         }
     }
+    let mut emit_unified = false;
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         if let Some((family, (_, variant_idxs, base))) =
             families.iter().find(|(_, (emit, _, _))| *emit == i)
         {
+            if unified_present && UNIFIED_FAMILIES.contains(&family.as_str()) {
+                if emit_unified {
+                    continue;
+                }
+                emit_unified = true;
+                // 三族里任一行当模板：取最大的 context_length，其余字段沿用它
+                let mut template = rows[*variant_idxs.first().unwrap_or(&i)].clone();
+                let mut context: Option<u64> = None;
+                let mut any_enabled = false;
+                for f in UNIFIED_FAMILIES {
+                    let (_, member_idxs, member_base) = &families[f];
+                    for &j in member_idxs.iter().chain(member_base.iter()) {
+                        if let Some(ctx) = rows[j].get("context_length").and_then(Value::as_u64) {
+                            context = Some(context.map_or(ctx, |c: u64| c.max(ctx)));
+                        }
+                        if rows[j].get("disabled").and_then(Value::as_bool) != Some(true) {
+                            any_enabled = true;
+                        }
+                    }
+                }
+                if let Some(obj) = template.as_object_mut() {
+                    obj.insert("id".to_string(), json!(UNIFIED_MODEL));
+                    obj.insert("name".to_string(), json!(UNIFIED_MODEL));
+                    if let Some(ctx) = context {
+                        obj.insert("context_length".to_string(), json!(ctx));
+                    }
+                    if any_enabled {
+                        obj.remove("disabled");
+                    }
+                }
+                out.push(template);
+                continue;
+            }
             let mut family_row = rows[*variant_idxs.first().unwrap_or(&i)].clone();
             let context = variant_idxs
                 .iter()
@@ -461,6 +534,86 @@ mod tests {
                 "claude-sonnet-4-6",
             ]
         );
+    }
+
+    #[test]
+    fn unified_model_selects_carbon_neon_hydrogen_by_effort() {
+        let available = ids(&[
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+        ]);
+        // none/low 与无预算 → hydrogen；medium 仍在 hydrogen（档内变体选 medium）；
+        // high → neon；xhigh/max 预算 → carbon（carbon 没有 xhigh 变体时回落 high）。
+        assert_eq!(
+            select_variant(UNIFIED_MODEL, &available, EffortTier::Low).as_deref(),
+            Some("gemini-4-hydrogen-low")
+        );
+        assert_eq!(
+            select_variant(UNIFIED_MODEL, &available, EffortTier::Medium).as_deref(),
+            Some("gemini-4-hydrogen-medium")
+        );
+        assert_eq!(
+            select_variant(UNIFIED_MODEL, &available, EffortTier::High).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            select_variant(UNIFIED_MODEL, &available, EffortTier::XHigh).as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+        // 显式家族名行为不变（旧别名照常）。
+        assert_eq!(
+            select_variant("gemini-4-neon", &available, EffortTier::Low).as_deref(),
+            Some("gemini-4-neon-low")
+        );
+    }
+
+    #[test]
+    fn unified_model_family_rows_collapse_to_one_name() {
+        let rows: Vec<Value> = [
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-sonar",
+            "gemini-4-neon-low",
+            "gemini-4-neon-high",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-3.8-flash-low",
+            "gemini-3.8-flash-medium",
+        ]
+        .iter()
+        .map(|id| json!({"id": id, "name": id, "context_length": 1_000_000}))
+        .collect();
+        let collapsed: Vec<String> = collapse_family_rows(&rows)
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        // 三族齐备 → 只剩一行 gemini；sonar 与其它家族各自保留。
+        assert_eq!(collapsed.len(), 3);
+        assert!(collapsed.contains(&"gemini".to_string()));
+        assert!(collapsed.contains(&"gemini-4-hydrogen-sonar".to_string()));
+        assert!(collapsed.contains(&"gemini-3.8-flash".to_string()));
+        assert!(!collapsed.iter().any(|id| id.contains("-low") || id.contains("-medium")));
+
+        // 任一族缺席 → 不合并，老的各自家族折叠照常。
+        let partial: Vec<Value> = ["gemini-4-neon-low", "gemini-4-neon-high"]
+            .iter()
+            .map(|id| json!({"id": id, "name": id}))
+            .collect();
+        let collapsed: Vec<String> = collapse_family_rows(&partial)
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(collapsed, vec!["gemini-4-neon"]);
     }
 
     #[test]
