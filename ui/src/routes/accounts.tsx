@@ -300,22 +300,19 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
   const collapsedContent = (() => {
     if (hasData && balance!.ok) {
       if (windowGroups.length > 0) {
+        // 收起：只显示第一组的窗口百分比，不显示组名前缀
+        const first = windowGroups[0];
         return (
-          <div className="space-y-0.5 min-w-0">
-            {windowGroups.map((g, gi) => (
-              <div key={g.group || `__g${gi}`} className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs min-w-0">
-                {g.group && <span className="font-medium text-foreground shrink-0">{shortGroup(g.group)}</span>}
-                {g.windows.map(w => {
-                  const { phase } = splitLabel(w.label);
-                  return (
-                    <span key={w.label} className="inline-flex items-center gap-1">
-                      <span className="text-muted-foreground">{phase}</span>
-                      <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
-                    </span>
-                  );
-                })}
-              </div>
-            ))}
+          <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs min-w-0">
+            {first.windows.map(w => {
+              const { phase } = splitLabel(w.label);
+              return (
+                <span key={w.label} className="inline-flex items-center gap-1">
+                  <span className="text-muted-foreground">{phase}</span>
+                  <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
+                </span>
+              );
+            })}
           </div>
         );
       }
@@ -372,15 +369,17 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
                 <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{g.group}</div>
               )}
               <div className="space-y-2.5">
-                {g.windows.map(w => {
+                {g.windows.map((w, wi) => {
                   const { phase } = splitLabel(w.label);
                   const pct = Math.round(w.percent);
                   const exhausted = !!w.exceeded;
                   const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
+                  // 第二组及以后：行首加组名简写，如「Claude 5小时」
+                  const prefix = gi > 0 && g.group ? shortGroup(g.group) + ' ' : '';
                   return (
                     <div key={w.label} className="space-y-1.5">
                       <div className="flex items-baseline justify-between gap-3 min-w-0">
-                        <span className="text-sm font-semibold text-foreground whitespace-nowrap">{phase}</span>
+                        <span className="text-sm font-semibold text-foreground whitespace-nowrap">{prefix}{phase}</span>
                         <span className={cn('font-mono text-sm font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
                       </div>
                       <div className="h-1.5 rounded-full bg-muted overflow-hidden">
