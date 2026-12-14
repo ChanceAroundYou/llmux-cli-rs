@@ -15,7 +15,7 @@
 | 生成 / 流式是否可用 | ✅ 非流式 200；流式 SSE 正常（逐 `data:` + `[DONE]`） |
 | 与 llmux 现有账户模型是否同构 | ❌ 出口是**网页 Cookie**（非 OAuth / 非 API key），且**无 Anthropic `/v1/messages`** |
 | 直连 Claude Code（不经 llmux） | ❌ zexadev 只有 OpenAI + 原生 Gemini + `/mcp`，**无 Anthropic `/v1/messages`** |
-| **经 llmux 内建中转喂 Claude Code** | 🟡 链路已跑通：`/v1/messages` 经 llmux 的 plain + 流式实测通过（见 §6c）；工具调用直连 zexadev 已验（§6b，需付费档）；**经 llmux 的付费档 + 工具端到端待活 cookie**（本次 cookie 已过期，§6c） |
+| **经 llmux 内建中转喂 Claude Code** | ✅ 端到端跑通（Firefox 新 cookie）：`/v1/messages` 非流式 / 流式 / 工具（含流式工具）经 llmux 翻译，付费档 `gemini-4-neon` 真实命中（§6c） |
 
 **一句话**：zexadev 能把网页订阅额度稳定反代成 **OpenAI 兼容 + 原生 Gemini** 接口，账号确为付费档；
 它本身不是 Anthropic 兼容，但**经 llmux 的 `Back::MessagesFromChat` 内建中转，可以当 Claude Code 后端**
@@ -165,26 +165,28 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:18080   ANTHROPIC_API_KEY=sk-llmux-…   模
 ```
 （生产落点同理：把 llmux 换成 router 的实例、zexadev 跑在 router 能回程到的地址，其余不变。）
 
-**本回合实测结果**：
+**最终端到端结果（Firefox 新 Cookie，2026-12-14）**：
 
-| 项 | 结果 |
+前置：新 Firefox Cookie 导入后，**直连** zexadev `gemini-4-neon` 返回 200 `NEON_OK`
+（cookie 池 `status=enabled, has_1psidts=true`）——先在源侧证明付费档活着，再测经 llmux。
+
+| 项（全部经 llmux `/v1/messages` → `Back::MessagesFromChat` → zexadev） | 结果 |
 |---|---|
-| `POST /v1/messages` 非流式（别名 `gemfree`→`gemini-3.6-flash`） | ✅ 200，Anthropic 形状：`type=message, role=assistant, model=gemini-3.6-flash, stop_reason=end_turn, content=[{type:text,text:"M_OK"}], usage` 齐全 |
-| `POST /v1/messages` 流式 | ✅ 200，SSE 事件序列完整：`message_start → content_block_start → content_block_delta → content_block_stop → message_delta → message_stop`，delta 文本正常 |
-| llmux→zexadev 连通 + 错误回传 | ✅ 付费模型那次 zexadev 报 `no SNlM0e`，llmux 原样以 502 透出（说明请求确实到达 zexadev） |
-| 付费档（`gemini-4-neon`）真实命中 | ❌ **未完成**：cookie 已过期（见下） |
-| 经 llmux 的工具调用 | ❌ **未完成**：匿名/免费档模型不做工具调用（`gemini-3.6-flash` 直连 zexadev 也说“没有 get_weather 工具”）；工具能力在付费档 `gemini-4-neon`（§6b 直连已验证），需活 cookie |
+| 非流式 | ✅ 200 `type=message, model=gemini-4-neon, stop_reason=end_turn, content=[{type:text,text:"M_OK"}], usage{in6/out2}` |
+| 流式文本 | ✅ 200 SSE 事件序 `message_start → content_block_start → content_block_delta → content_block_stop → message_delta → message_stop`，`model=gemini-4-neon` |
+| 工具调用（非流式） | ✅ `stop_reason=tool_use`，`content=[{type:tool_use,name:"get_weather",input:{city:"Beijing"},id:"call_…"}]` |
+| 工具调用（流式） | ✅ `content_block_start`(tool_use, index1) + `input_json_delta partial_json:"{\"city\":\"Beijing\"}"` + `message_delta stop_reason=tool_use` |
 
-**⚠️ 本次卡点（= 文档一直警告的那条）**：用户提供的 Chrome/Edge Cookie **约 2 小时后已过期**——
-同一份 cookie 11:16 还能跑（直连 zexadev 工具调用成功），到 12:45 变
-`cookie 池 0/1 可用，no SNlM0e in page (cookie expired or not signed in)`。
-zexadev 日志显示它只能轮换 `SIDCC/__Secure-1PSIDCC`（CSRF 票），
-**换不动 `__Secure-1PSIDTS`（~30min 登录票）**，连续 3 次鉴权失败后自动停用账号。
-这就是 Device Bound Session Credentials：Chrome/Edge 导出的 cookie 无法被服务续期。
+**付费档判定**：响应 `model` 字段是 `gemini-4-neon`（llmux 透传上游实际模型）；且同一模型在
+“无 cookie / 匿名”下 zexadev 直接回 400 `…unavailable without a Google account cookie … downgraded to 3.5 Flash-Lite`——
+现在返回真实内容，说明命中的确是付费登录态，不是匿名降级。免费/匿名模型不做工具调用，
+这四项（尤其两个工具用例）在无 cookie 时都做不到，进一步佐证是付费档。
 
-**要完成“付费档 + 工具”的最终端到端**：需要一份**新鲜的 Cookie，最好是 Firefox 重新登录后导出**
-（Firefox 不受 DBSC 绑定，服务能续 `1PSIDTS`，可长期保活）。拿到后：重启 zexadev 重新导入 →
-别名 `gemweb` 已经指向 `gemini-4-neon` → 重跑 §6c 的 plain/stream/tool 三连即可。
+**cookie 续期（两次实测对照，重要）**：
+- Chrome/Edge Cookie：11:16 可用 → 12:45 变 `no SNlM0e`（~30min 的 `__Secure-1PSIDTS` DBSC 票过期；
+  服务只能续 `SIDCC/__Secure-1PSIDCC`，续不动 `1PSIDTS`，连续 3 次失败自动停用账号）。
+- **Firefox Cookie：导入即 `has_1psidts=true`、直连 neon 成功**；Firefox 不受 DBSC 绑定，
+  服务能续 `1PSIDTS`，是长期保活的正确来源。结论：**长期用 Firefox 重新登录后导出的 cookie**。
 
 ## 7. 与调研结论的一致性
 
@@ -206,6 +208,7 @@ zexadev 日志显示它只能轮换 `SIDCC/__Secure-1PSIDCC`（CSRF 票），
 
 ## 9. 清理
 
-- 容器 `gw2a-verify` 已删除，`:8083` 已释放。
-- 临时目录 `/tmp/gc-verify`（含一次性 cookie 副本、配置、证据 json）与辅助脚本已删。
-- **保留**用户放置的凭据文件：`~/.config/llmux-verify/gemini-cookie.txt`（chmod 600）。
+- 临时本地 llmux 已停；zexadev 容器 `gce2e` 已删；端口 `:8083` / `:18080` 已释放。
+- 临时目录 `/tmp/gce2e`（含一次性 cookie 副本、临时 DATA_DIR、证据 json）已删；`/tmp` 无密钥残留。
+- **保留**用户凭据文件：`~/.config/llmux-verify/gemini-cookie.txt`（chmod 600，Firefox 版本）。
+- 全程未碰生产 router、未动用户数据、未碰 Antigravity。
