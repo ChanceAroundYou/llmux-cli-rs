@@ -378,11 +378,9 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
                     <div key={w.label} className="flex items-baseline justify-between gap-3 min-w-0">
                       <span className="text-xs font-semibold text-foreground whitespace-nowrap">{phase}</span>
                       <span className={cn('font-mono text-xs font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
-                      {timeStr && (
-                        <span className="text-xs text-muted-foreground font-mono shrink-0">
-                          {exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`}
-                        </span>
-                      )}
+                      <span className="text-xs text-muted-foreground font-mono shrink-0">
+                        {timeStr ? (exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`) : '—'}
+                      </span>
                     </div>
                   );
                 })}
