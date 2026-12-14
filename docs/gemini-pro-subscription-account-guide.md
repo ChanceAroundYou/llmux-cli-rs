@@ -120,6 +120,37 @@ medium=8192、high=16384、xhigh=32768，因此 xhigh 能与 high 区分。`sona
 记的也是实际变体（`ProviderRequest.upstream_model`），不是家族名；`requested_model`
 仍是客户端请求的别名/模型名。客户端响应里的 `model` 字段保持请求时的家族名。
 
+### 统一名 `gemini`：三族合一（llmux 自定别名）
+
+gemini-4 三族（hydrogen / neon / carbon）在模型页进一步折成一个统一名
+`gemini`（`gemini_catalog::UNIFIED_MODEL`）：三族变体齐备时清单只出一行
+`gemini`，缺任一族则退回各自家族名，不用残缺的统一名挡住可用模型。
+llmux 里需要建一条别名 `gemini` 绑该账户、target 用内部锚点 `gemini-4`
+（实际选族在请求时决定，不依赖清单里是否有这个裸名）。
+
+请求档位到族的映射（在选族内变体之前先选族）：
+
+| 客户端 effort | thinkingBudget | 族 | 族内变体 |
+|---|---|---|---|
+| 未带 / none / minimal / low | 无 / 0 / 512 / 1024 | hydrogen | low（无变体时按最近低档→高档回落） |
+| medium | 8192 | neon | medium |
+| high | 16384 | neon | high |
+| xhigh / max | 32768 | carbon | xhigh（无则回落 high） |
+
+注意与单族家族名的差别：单族无预算默认 medium 变体，统一名无预算走
+最弱的 hydrogen 族。OpenAI 入口的 `reasoning_effort` 新增 `none`/`minimal`/
+`max` 映射（0/512/32768），Responses 入口的 `reasoning.effort` 在转 Gemini
+body 时同样认这七档；Anthropic 入口的 `thinking.budget_tokens` 本就按数值
+落档，两头一致。
+
+输出上限：上一任务实测（`docs/gemini-cookie-proxy-verification.md` §6f.4）三族
+长输出都完整返回同一篇 8892 字符文本，本地记录里各族样本最大值同为
+5000 output_tokens——是样本最大值，不是上游硬上限，该文档也未给出按档
+不同的数值界。故三族共用一个钳制值 `UNIFIED_MAX_OUTPUT_TOKENS = 5000`：
+在 `code_assist::build_request` 里对 `generationConfig.maxOutputTokens`
+只压大值、不放大、也不改写更小的请求值。独立 zexadev 账户（72，Cookie
+路径）不再是这个别名的目标，统一名只走本账户的 Antigravity OAuth。
+
 风险（用户已确认接受）：`cloud-platform` scope 较宽；这套通道依赖公开客户端身份
 与私有 `v1internal` 端点，属于 Antigravity CLI 预期外用法，已有社区报告称第三方
 插件触发过账号风控，存在 ToS / 封号可能。实现上只做最小暴露：凭据加密、短会话、

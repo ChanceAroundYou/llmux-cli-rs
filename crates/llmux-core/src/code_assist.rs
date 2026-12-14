@@ -47,11 +47,22 @@ pub async fn build_request(
     // `-low/-medium/-high/-xhigh` 变体。用请求里的 thinking 预算选档；客户端
     // 完全没带就按 medium。选到变体后移除 thinkingBudget，避免模型档位和
     // 预算给出两套互相矛盾的控制。
-    let tier = crate::gemini_catalog::EffortTier::from_thinking_budget(
-        crate::gemini_catalog::thinking_budget(gemini_body),
-    );
+    let budget = crate::gemini_catalog::thinking_budget(gemini_body);
+    // 统一模型无预算时落最弱的 hydrogen（见 unified_family_from_budget）；
+    // 单族家族名保持无预算默认 medium 变体（EffortTier 的既有语义）。
+    let effective_family = if crate::gemini_catalog::is_unified_model(model) {
+        crate::gemini_catalog::unified_family_from_budget(budget)
+    } else {
+        model
+    };
+    // 统一模型无预算 → hydrogen 族内取 low 变体（与单族默认 medium 不同）。
+    let tier = if crate::gemini_catalog::is_unified_model(model) && budget.is_none() {
+        crate::gemini_catalog::EffortTier::Low
+    } else {
+        crate::gemini_catalog::EffortTier::from_thinking_budget(budget)
+    };
     let ids = crate::gemini_catalog::available_ids(pool, account).await;
-    let variant = crate::gemini_catalog::select_variant(model, &ids, tier);
+    let variant = crate::gemini_catalog::select_variant(effective_family, &ids, tier);
     let upstream_model = variant.clone().unwrap_or_else(|| model.to_string());
     let method = if stream {
         "streamGenerateContent?alt=sse"
@@ -81,6 +92,18 @@ pub async fn build_request(
                 tier.as_str(),
                 upstream_model
             );
+        }
+    }
+    // 统一名 `gemini` 的三族共用同一输出钳制（见 gemini_catalog 的常量说明）：
+    // 只压大值，不放大、不改写更小的请求值。原生 Gemini 入口的
+    // generationConfig.maxOutputTokens 与 OpenAI 入口转来的都在这同一位置。
+    if crate::gemini_catalog::is_unified_model(model) {
+        if let Some(slot) = request.pointer_mut("/generationConfig/maxOutputTokens") {
+            if let Some(v) = slot.as_i64() {
+                if v > crate::gemini_catalog::UNIFIED_MAX_OUTPUT_TOKENS {
+                    *slot = json!(crate::gemini_catalog::UNIFIED_MAX_OUTPUT_TOKENS);
+                }
+            }
         }
     }
     if let Some(obj) = request.as_object_mut() {
