@@ -284,6 +284,35 @@ Claude Code 发 Anthropic Messages → llmux `Back::MessagesFromChat` 翻 OpenAI
 
 **重建后验证**：经生产 llmux `/v1/messages` 调 `gemweb` 返回 `model=gemini-4-neon, content=LAN_OK`，付费档仍命中，全链路通。
 
+### 6e. 活体复核（2026-12-14 17:19 CST）
+
+对 §6d 落地做一次独立活体复核，全部重新取证。
+
+**容器状态**（`docker inspect zexadev`）：
+```
+Status=running  StartedAt=2026-12-14T08:42:50Z
+User=1028:100   Restart=unless-stopped
+Binds=[.../cookie.txt:/app/cookie.txt:ro, .../zexadev-data:/data]
+```
+宿主卷属主 `1028:100 (xiaokubao:users)` 与容器 `User=1028:100` **一致**（只读 `g.db` 读写权限问题的根治机制）。
+
+**经 llmux `/v1/messages` 真实调用**（全部经生产 llmux → account 72 → LAN IP → zexadev）：
+
+| 用例 | 结果 | 关键字段 |
+|---|---|---|
+| 非流式 | ✅（首次瞬时失败，重试命中，见下） | `type=message model=gemini-4-neon stop=end_turn content=[text:PAID_NONSTREAM] usage={in:8,out:4}` |
+| 流式 | ✅ | 事件序完整 `message_start → content_block_start → content_block_delta → content_block_stop → message_delta → message_stop`；`model=gemini-4-neon`；拼接文本 `1\n2\n3` |
+| 工具调用（`tool_choice` 强制） | ✅ | `stop_reason=tool_use`；`tool_use name=get_weather input={"city":"Tokyo"}`；`model=gemini-4-neon` |
+
+> ⚠️ **非流式首次返回**：`{"error":"upstream error: cookie 池里 1 个账号都不可用（最后一个：Get https://gemini.google.com/app: EOF）"}`。这是**瞬时** EOF——紧接着的流式请求用同一 cookie 成功，重试非流式也立即返回 `PAID_NONSTREAM`。不是凭据失效，是上游/网络单体抖动，重试即恢复。
+
+**三个遗留项现状复核**（均仍成立）：
+- nginx `/zexadev/v1/models` → **HTTP 200**（`https://` + `Host: home.xiaokubao.space`）。
+- cookie 副本 `-rw-------`（600），属主 `xiaokubao:users`。
+- SQLite readonly：容器启动至今 **0 次**，`[retention] failed` **0 次**。
+
+**结论**：容器 running、属主匹配、链路通、付费档 `gemini-4-neon` 命中（非流式/流式/工具三入口），三个遗留项全部维持修复态。
+
 ## 7. 与调研结论的一致性
 
 | 调研结论（上轮） | 本回合实测 | 是否一致 |
