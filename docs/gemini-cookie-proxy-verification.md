@@ -352,7 +352,64 @@ Binds=[.../cookie.txt:/app/cookie.txt:ro, .../zexadev-data:/data]
 
 - **zexadev 不报 `context_length`**：本轮实测 `GET /v1/models` 22 个模型**无一含该字段**（每项只有 `id`/`object`/`created`/`owned_by`/`description`）。
 - **llmux 内置表也不覆盖 `gemini-4-*`**：`crates/llmux-core/src/context.rs` 只登记 `gemini-3* → 1M`。`gemini-4-neon` 等查不到 → llmux 不填 `context_length` 字段（裸模型）；`gemini-3.6-flash` 命中 `gemini-3` 显示 1M —— **那是 llmux 查表的结果，不是上游承诺**（上游没报）。
-- **网页代理的真实窗口上限未测**：由 `gemini.google.com` 会话决定，链路从未验证到上限。公开资料称 Gemini 3 Pro API 标称 1M 输入，但**这条 cookie 网页代理的可用上限不宜按 1M 依赖**。
+- ~~**网页代理的真实窗口上限未测**~~ → **已在 §6f.4 实测并修正**：内联窗口 ≈128KB，超过转附件。公开资料称 Gemini 3 Pro API 标称 1M 输入，但**这条 cookie 网页代理的内联窗口不是 1M**。
+
+### 6f.4 进一步实测：挡位到底差在哪 + 真实上下文口径（2026-12-14 19:40 CST）
+
+方法：直连本机 zexadev `http://192.168.1.6:8083`（Bearer = zexadev 内部 key），逐挡位打多类任务，读 `usage`/`model`/`reasoning_content`；上下文用「头针 + 中间针 + 尾针」埋进填充文本做召回测试；再拉代理自身 `/admin/api/*` 与解包二进制（`gemini-web2api` 2026-12-04 版）核对机制。以下结论**仅限这条网页代理路径**，不是官方 API。
+
+#### (a) 能力差异：小任务上测不出差别，挡位差的是「权限/配额」不是「质量」
+
+同一组题各打一遍，全挡位**答案全对**：
+
+| 任务（标准答案） | neon | carbon | hydrogen | 3.6-flash | argon-thinking-medium | 3.5-flash-lite | neon-thinking |
+|---|---|---|---|---|---|---|---|
+| 火车行程分钟数（985） | 985 | 985 | 985 | 985 | 985 | 985 | — |
+| CRT 同余（654） | 654 | 654 | 654 | 654 | 654 | 654 | 654 |
+| 1..1,000,000 数字 7 出现次数（600000） | 600000 | 600000 | 600000 | — | — | 600000 | — |
+| 多跳注入/排放求时间（45） | 45 | — | — | — | — | 45 | — |
+| 长输出 1..2000 全列（8892 字符） | 完整 stop | 完整 | 完整 | — | — | 完整 | — |
+
+- **`reasoning_tokens` 全挡位恒在 9–14**（含 `-thinking`、`-thinking-medium`）——这是网页代理回传的**被归一化过的小推理迹**，不随挡位/后缀增大。即：**无法用 `reasoning_tokens` 观察思考深度差异**，和 §6f.2 一致。
+- 长输出各档都 `finish_reason=stop`、完整 8892 字符，**无输出长度截断差异**。
+- 结论：这些难度下（含 CRT、计数、多跳、长输出）**各挡位输出质量无可测差异**。挡位的实质差别是**能不能拿到该模型**（entitlement）与**配额**，见下。
+
+各挡位语义（`/v1/models` 的 `description` 原文，实测拉取）：4 Hydrogen = 免费登录档（付费额度耗尽的落点）/ 4 Neon = "deeper analysis"，PAID/Ultra（别名 3.1 Pro，上游已把 3.1 Pro 换成 4 Neon）/ 4 Carbon = "most complex work"，PAID/Ultra（别名 4 Argon，上游把 4 Argon 改名 4 Carbon；免费号被静默切 Hydrogen）/ 3.5 Flash-Lite = 最快最轻（匿名可用）。`-thinking` 后缀 = 扩展思考；但**当前 neon/argon 的 High 被上游掐掉**（描述原文 *"the request slot that stops … from hanging disables High"*），实际回落普通档；真正在跑思考档的是 `gemini-4-argon-thinking-medium`（服务端思考、不回传 `reasoning_content`）。
+
+#### (b) 上下文口径修正：内联 ≈128KB，超过走「附件上传」，不是真 1M 内联窗口
+
+从二进制解包核对（`gemini-web2api` 内嵌设置定义 + 日志串）：
+
+- 设置项 `max_prompt_bytes`（"Prompt 字节上限"，默认 **128000**，可配 0–10,000,000）。其 hint 原文：*"上游的墙实测在约 13 万 UTF-8 字节，按字节算跟语言无关（同字节数下中英文表现一致，而 token 数差 1.9 倍）。不拦的话上游从尾部静默截断，被吃掉的正是刚问的那句。"*
+- 本实例对**超过 128000 字节的 prompt 不回 400，而是转成 `message.txt` 附件上传**：日志 `[context] prompt N 字节超过 128000，已转成附件 message.txt`，走 `上传 start / 上传附件` 流程，模型按「读文件」处理。
+
+所以存在**两条完全不同的路径**，我前几轮把两者混为一谈了，这里修正：
+
+| 路径 | 触发条件 | 上限证据 |
+|---|---|---|
+| **内联 prompt** | ≤ `max_prompt_bytes`（默认 128000 字节 ≈ 32k 英文 token） | 上游就在 ~128KB 处从**尾部静默截断**（不拦的话） |
+| **附件上传** | > 128000 字节 → `message.txt` | 本轮实测头/尾/中针在 **1,681,748 token（7.4MB）**仍全部召回；中针在 ~453k token 也召回 |
+
+探顶实测（`gemini-4-neon`，每个尺寸把头针 `STARTCODE-ALPHA-7391` / 中间针 `MIDCODE-BRAVO-5510` / 尾针 `ENDCODE-OMEGA-2846` 埋进良性填充，要求按序复述）：
+
+| prompt_tokens（zexadev tiktoken 口径） | 请求体 | 头/中/尾针召回 | 耗时 |
+|---|---|---|---|
+| 28,690 → 274,055（5 档） | ~160KB–1.1MB | 头尾全召回 | 17–38s |
+| 453,497 | ~1.8MB | 头/中/尾**全召回** | 41.6s |
+| 1,046,012 / 1,182,232 | 4.4 / 5.2MB | 头尾全召回 | 66–88s |
+| 1,318,462 / 1,500,092 / 1,681,748 | 5.8–7.4MB | 头尾全召回 | 70–84s |
+
+**关键判读**：这些「召回」走的是**附件路径**，证明的是「网页后端能吞下多 MB 的文本附件、且不会简单地从尾部丢内容」——**不等于内联上下文窗口有 1.6M**。真正的内联窗口仍约 128KB。注意 `prompt_tokens` 是 zexadev 用 tiktoken cl100k 计的数字（启动横幅），非 Gemini 原生分词。
+
+#### (c) 副作用（必须记录）：本轮探顶把账号「5 小时网页用量窗口」打满
+
+连续十几笔 MB 级附件请求后，`gemini-4-neon` 开始对**哪怕极小**的请求都回 `upstream error: upstream returned no content frame (raw ~272 bytes)`，`RotateCookies` 也 429。核对：
+
+- `/admin/api/cookies`：账号 #1 `health":"ok"`、`fail_count:0`、`last_error:""`、`last_ok_at=19:13:38`——**cookie 未失效**。
+- `/admin/api/stats?hours=1`：`gemini-4-neon` 25 次请求、`prompt_tokens=17,367,051`（1 小时）——用量异常放大。
+- `/admin/api/usage`：代理自身限流未触顶（`rph 36/80`、`rpm 0/30`、`inflight 0`）。
+
+结论：**代理限流没到，是上游 Google 按账号的网页用量窗口被打满**（代理 hint 明写「网页端用量按 5 小时窗口算」）；属**自愈**，窗口滚过后恢复，cookie 本身健康。代价：这段时间生产 `gemweb` 别名（经 llmux 打 neon）会临时 502。**测上下文时务必控量**，别拿生产账号连发大附件请求。
 
 ## 7. 与调研结论的一致性
 
