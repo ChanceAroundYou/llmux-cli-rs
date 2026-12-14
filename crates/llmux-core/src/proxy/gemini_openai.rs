@@ -416,21 +416,16 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
         }
     }
     if let Some(effort) = body.get("reasoning_effort").and_then(Value::as_str) {
-        // xhigh 必须与 high 区分开：两者都落到 16384 时，
-        // Antigravity 的 -xhigh 变体永远选不中。
-        let budget = crate::gemini_catalog::thinking_budget_for_effort(effort);
-        if budget > 0 || effort == "none" {
-            generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
-        }
-    }
-    // Responses 入口没有 reasoning_effort，是在 reasoning.effort 里；Chat
-    // 的 forward 链路在 flatten 时会把它带过来，这里兜底直收这个形状。
-    if generation.get("thinkingConfig").is_none() {
-        if let Some(effort) = body
-            .pointer("/reasoning/effort")
-            .and_then(Value::as_str)
-        {
-            let budget = crate::gemini_catalog::thinking_budget_for_effort(effort);
+        let budget = match effort {
+            "low" => 1024,
+            "medium" => 8192,
+            "high" => 16_384,
+            // xhigh 必须与 high 区分开：两者都落到 16384 时，
+            // Antigravity 的 -xhigh 变体永远选不中。
+            "xhigh" => 32_768,
+            _ => 0,
+        };
+        if budget > 0 {
             generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
         }
     }

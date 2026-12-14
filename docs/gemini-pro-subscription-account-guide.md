@@ -120,36 +120,22 @@ medium=8192、high=16384、xhigh=32768，因此 xhigh 能与 high 区分。`sona
 记的也是实际变体（`ProviderRequest.upstream_model`），不是家族名；`requested_model`
 仍是客户端请求的别名/模型名。客户端响应里的 `model` 字段保持请求时的家族名。
 
-### 统一名 `gemini`：三族合一（llmux 自定别名）
+### zex 虚拟模型 `gemini-4`（只聚合 zex 的三档）
 
-gemini-4 三族（hydrogen / neon / carbon）在模型页进一步折成一个统一名
-`gemini`（`gemini_catalog::UNIFIED_MODEL`）：三族变体齐备时清单只出一行
-`gemini`，缺任一族则退回各自家族名，不用残缺的统一名挡住可用模型。
-llmux 里需要建一条别名 `gemini` 绑该账户、target 用内部锚点 `gemini-4`
-（实际选族在请求时决定，不依赖清单里是否有这个裸名）。
-
-请求档位到族的映射（在选族内变体之前先选族）：
-
-| 客户端 effort | thinkingBudget | 族 | 族内变体 |
-|---|---|---|---|
-| 未带 / none / minimal / low | 无 / 0 / 512 / 1024 | hydrogen | low（无变体时按最近低档→高档回落） |
-| medium | 8192 | neon | medium |
-| high | 16384 | neon | high |
-| xhigh / max | 32768 | carbon | xhigh（无则回落 high） |
-
-注意与单族家族名的差别：单族无预算默认 medium 变体，统一名无预算走
-最弱的 hydrogen 族。OpenAI 入口的 `reasoning_effort` 新增 `none`/`minimal`/
-`max` 映射（0/512/32768），Responses 入口的 `reasoning.effort` 在转 Gemini
-body 时同样认这七档；Anthropic 入口的 `thinking.budget_tokens` 本就按数值
-落档，两头一致。
-
-输出上限：上一任务实测（`docs/gemini-cookie-proxy-verification.md` §6f.4）三族
-长输出都完整返回同一篇 8892 字符文本，本地记录里各族样本最大值同为
-5000 output_tokens——是样本最大值，不是上游硬上限，该文档也未给出按档
-不同的数值界。故三族共用一个钳制值 `UNIFIED_MAX_OUTPUT_TOKENS = 5000`：
-在 `code_assist::build_request` 里对 `generationConfig.maxOutputTokens`
-只压大值、不放大、也不改写更小的请求值。独立 zexadev 账户（72，Cookie
-路径）不再是这个别名的目标，统一名只走本账户的 Antigravity OAuth。
+`gemini-4` 是 llmux 内部虚拟模型名，只聚合独立 zexadev（账户 72，custom
+路径）的 carbon/neon/hydrogen 三档，底部仍是这三个真实模型名，与上面
+Antigravity 家族名→变体的聚合同构；argon 与 `-thinking` 变体不收（文档
+`docs/gemini-cookie-proxy-verification.md` §6f：neon/argon 的 High 被上游
+掐掉，thinking 后缀不升档）。生效条件：请求落到非 Antigravity 账户且
+模型名为 `gemini-4`，此时按 effort 改写底部模型——未带/none/minimal/low
+→ `gemini-4-hydrogen`、medium/high → `gemini-4-neon`、xhigh/max →
+`gemini-4-carbon`（Anthropic 入口按 `thinking.budget_tokens` 数值同阈值
+分档）。zex 网页路径上 reasoning 深度由模型槽位决定，`reasoning_effort`
+本身不改变深度，所以分流靠选槽位、不靠 thinkingBudget。Antigravity
+自己的 `gemini-4-neon`/`gemini-4-carbon` 等是真实家族名，正常独立使用，
+不经过这条虚拟路径；zex 容器与账户 72 保持独立运行，本节只描述其三档
+被聚合后的对外形态。carbon 槽在上游额度不足时会被降级为 Hydrogen
+（§6f.1 实测 `model_downgraded`），这条虚拟路径不拦截、按上游结果透传。
 
 风险（用户已确认接受）：`cloud-platform` scope 较宽；这套通道依赖公开客户端身份
 与私有 `v1internal` 端点，属于 Antigravity CLI 预期外用法，已有社区报告称第三方

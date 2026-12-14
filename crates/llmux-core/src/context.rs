@@ -106,7 +106,6 @@ const CONTEXT_TABLE: &[(&str, u64)] = &[
     ("gpt-5", 400_000),
     ("gemini-3.7", ONE_M),
     ("gemini-3", ONE_M),
-    ("gemini-4", ONE_M),
     ("grok-4.6", 500_000),
     ("grok-4.5", 500_000),
     ("kimi-k3", ONE_M),

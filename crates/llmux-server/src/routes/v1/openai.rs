@@ -342,7 +342,24 @@ pub(crate) async fn dispatch_with_conversion(
 
         // Forward body + back-conversion spec for this (ingress, target) pair.
         let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-        let (forward_body, back) = match forward_and_back(ingress, target, &patched, &model_name, add_bp) {
+        // zex 虚拟模型 `gemini-4`：llmux 内部虚拟名，只聚合 zex 容器三档
+        // （见 gemini_catalog::zex_virtual_bottom_model）。仅在非 Antigravity
+        // 账户（zex/custom）上按 effort 改写底部模型；Antigravity 的家族名
+        // （gemini-4-neon 等真实模型）走 code_assist 原生路径，不经此处。
+        let effective_model = if !llmux_core::adapters::is_gemini_pro(account) {
+            match llmux_core::gemini_catalog::zex_virtual_bottom_model(&model_name, &patched) {
+                Some(bottom) => {
+                    tracing::info!("🧩 [{}] 虚拟模型 {} → zex 底部模型 {}", account.alias, model_name, bottom);
+                    bottom
+                }
+                None => model_name.clone(),
+            }
+        } else {
+            model_name.clone()
+        };
+        let mut patched = patched.clone();
+        patched["model"] = Value::String(effective_model.clone());
+        let (forward_body, back) = match forward_and_back(ingress, target, &patched, &effective_model, add_bp) {
             Ok(pair) => pair,
             Err(e) => {
                 last_error = Some(format!("Request conversion failed: {e}"));
@@ -611,7 +628,7 @@ pub(crate) async fn dispatch_with_conversion(
                 continue;
             }
             let latency_ms = start.elapsed().as_millis() as i64;
-            spawn_log_usage(state.pool.clone(), (*account).clone(), provider_request.logged_model(&model_name).to_string(), res.provider_id.clone(), 0, 0, 0, 0, latency_ms, false, last_error.clone(), Some(forward_body.to_string()), None, Some(latency_ms), false, UsageAttribution::current());
+            spawn_log_usage(state.pool.clone(), (*account).clone(), provider_request.logged_model(&effective_model).to_string(), res.provider_id.clone(), 0, 0, 0, 0, latency_ms, false, last_error.clone(), Some(forward_body.to_string()), None, Some(latency_ms), false, UsageAttribution::current());
             send_tui_request(&state.tui_tx, normalized_uri.path(), status.as_u16(), start, &model_name);
             if let Ok(v) = serde_json::from_str::<Value>(&error_body) { return (status, Json(v)).into_response(); }
             return (status, error_body).into_response();
@@ -643,7 +660,7 @@ pub(crate) async fn dispatch_with_conversion(
                     Back::Passthrough => gemini_pro_chat_streaming(
                         response,
                         &model_name,
-                        provider_request.logged_model(&model_name),
+                        provider_request.logged_model(&effective_model),
                         account,
                         state.pool.clone(),
                         start,
@@ -654,7 +671,7 @@ pub(crate) async fn dispatch_with_conversion(
                     Back::MessagesFromChat => super::anthropic::gemini_to_anthropic_streaming(
                         response,
                         &model_name,
-                        provider_request.logged_model(&model_name),
+                        provider_request.logged_model(&effective_model),
                         account,
                         state.pool.clone(),
                         &account.provider_id,
@@ -726,7 +743,7 @@ pub(crate) async fn dispatch_with_conversion(
             spawn_log_usage(
                 state.pool.clone(),
                 account.clone(),
-                provider_request.logged_model(&model_name).to_string(),
+                provider_request.logged_model(&effective_model).to_string(),
                 account.provider_id.clone(),
                 prompt_tokens,
                 completion_tokens,
@@ -1424,8 +1441,21 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         }
         let mut patched = body.clone();
         patched["model"] = Value::String(cand.model.clone());
+        // zex 虚拟模型（聚合路径同款）：仅非 Antigravity 账户按 effort 改写底部模型。
+        let cand_effective_model = if !llmux_core::adapters::is_gemini_pro(&account) {
+            match llmux_core::gemini_catalog::zex_virtual_bottom_model(&cand.model, &patched) {
+                Some(bottom) => {
+                    tracing::info!("🧩 [agg:{}] 虚拟模型 {} → zex 底部模型 {}", alias, cand.model, bottom);
+                    bottom
+                }
+                None => cand.model.clone(),
+            }
+        } else {
+            cand.model.clone()
+        };
+        patched["model"] = Value::String(cand_effective_model.clone());
         let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-        let (forward_body, mut back) = match forward_and_back(ingress, target, &patched, &cand.model, add_bp) {
+        let (forward_body, mut back) = match forward_and_back(ingress, target, &patched, &cand_effective_model, add_bp) {
             Ok(pair) => pair,
             Err(e) => {
                 last_error = Some(format!("Request conversion failed: {e}"));
@@ -1787,7 +1817,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         }
         let (converted, pt, ct, cr, cc) = back_convert_non_streaming(back, &data, &cand.model, &custom_tools);
         let latency_ms = start.elapsed().as_millis() as i64;
-        spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&cand.model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(body.to_string()), Some(converted.to_string()), Some(latency_ms), false, UsageAttribution::current());
+        spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&cand_effective_model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(body.to_string()), Some(converted.to_string()), Some(latency_ms), false, UsageAttribution::current());
         provider_request.effort.record_success();
         state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
         let override_tokens = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id));
