@@ -267,16 +267,22 @@ Claude Code 发 Anthropic Messages → llmux `Back::MessagesFromChat` 翻 OpenAI
 | 账户 id=72 | `DELETE /api/accounts/72`（或界面删除） |
 | 别名 341/342 | `DELETE /api/models/aliases/341`、`/342`（或界面删除） |
 | Claude Code key | `DELETE /api/keys/<id>`（或界面删除） |
-| 常驻容器 | `docker rm -f zexadev`（停掉 `--restart`）；数据卷 `~/.config/zexadev-data/` 可保留或删 |
-| nginx 反代 | 删 `/home/xiaokubao/docker/nginx/conf.d/home/zexadev.conf` + `nginx -s reload`（当前生产不走它，删不删都不影响 llmux） |
+| 常驻容器 | `docker rm -f zexadev`（停掉 `--restart`）；数据卷 `~/.config/zexadev-data/` 可保留或删。当前以 `--user 1028:100` 跑（匹配文件属主） |
+| nginx 反代 | 删 `/home/xiaokubao/docker/nginx/conf.d/home/zexadev.conf` + 从 `servers/home.conf` 移除 `include` 行 + `nginx -s reload`。当前生产账户走 LAN IP，不走 nginx |
 
 **未触碰**：生产 llmux 既有账户/别名/用户/数据、Antigravity 凭据与项目、router 上任何既有配置。所有改动都是新增资源，删掉即回到接入前状态。
 
-### 遗留项（已记，非阻塞）
+### 遗留项处理（2026-12-14 已修）
 
-1. nginx `/zexadev/` 的 **POST 405**——绕过走 LAN IP；未来想走 nginx 路径需深查（可能 nginx 容器内无到 `127.0.0.1:8083` 的路由，或 `location` 匹配问题）。
-2. 凭据副本 `~/.config/zexadev-data/cookie.txt` **chmod 644 world-readable**——应收紧。
-3. zexadev 数据卷 **readonly SQLite 警告**——应修 `/data` 卷属主。
+1. **nginx `/zexadev/` 404 根因已查清并修复**：`zexadev.conf` 文件存在但**未被 `home.conf` include**（`servers/home.conf` 的 server block 逐个 include `home/*.conf`，但列表里没有 `zexadev.conf`）。已在 `home.conf` 第 22 行加 `include /etc/nginx/conf.d/home/zexadev.conf;`，nginx reload 后 HTTPS 路径 `/zexadev/v1/chat/completions` 返回 **200**（用 `Authorization: Bearer sk-llmux-zexadev`）。
+   - **注意**：nginx 只监听 443（ssl），测试时须用 `https://` + `Host: home.xiaokubao.space`，用 `http://127.0.0.1` 打 80 端口会 404（无对应 server block）。
+   - 当前生产账户 base_url 仍走 LAN IP（`http://192.168.1.6:8083/v1`），nginx 路径留作备用。
+
+2. **凭据副本权限已收紧**：`~/.config/zexadev-data/cookie.txt` 从 644 改为 **600**（`-rw-------`）。容器改为以 `--user 1028:100` 跑（匹配宿主机文件属主），不再需要 world-readable。
+
+3. **SQLite readonly 警告已消除**：容器以 uid 1028 跑，与 `/data` 卷属主一致，日志无 `readonly database` 警告（2026-12-14 16:43 起 5 分钟内 0 次）。
+
+**重建后验证**：经生产 llmux `/v1/messages` 调 `gemweb` 返回 `model=gemini-4-neon, content=LAN_OK`，付费档仍命中，全链路通。
 
 ## 7. 与调研结论的一致性
 
@@ -303,13 +309,13 @@ Claude Code 发 Anthropic Messages → llmux `Back::MessagesFromChat` 翻 OpenAI
 - 临时目录 `/tmp/gce2e`（含一次性 cookie 副本、临时 DATA_DIR、证据 json）已删。
 
 **生产落地（§6d，当前仍在跑）**：
-- 常驻 zexadev 容器 `zexadev`（`0.0.0.0:8083`，`--restart unless-stopped`）——**故意保留**，是上游。
+- 常驻 zexadev 容器 `zexadev`（`0.0.0.0:8083`，`--restart unless-stopped`，`--user 1028:100`）——**故意保留**，是上游。
 - 生产 llmux 资源：账户 72、别名 341/342、Claude Code key——**故意保留**，只增项。
-- nginx `/zexadev/` 反代配置已就位（当前生产不走它，走 LAN IP）。
+- nginx `/zexadev/` 反代配置已就位且**已生效**（`home.conf` 已 include `zexadev.conf`），但当前生产账户仍走 LAN IP，nginx 路径留作备用。
 
 **保留的凭据文件**：
 - `~/.config/llmux-verify/gemini-cookie.txt`（chmod 600，Firefox 版本）——用户凭据原件。
-- `~/.config/zexadev-data/cookie.txt`（chmod 644，⚠️ world-readable）——常驻容器读的副本，应收紧权限。
+- `~/.config/zexadev-data/cookie.txt`（chmod 600，已收紧）——常驻容器读的副本，容器以 `--user 1028:100` 跑匹配属主。
 
 **未触碰**：生产 llmux 既有账户/别名/用户/数据、Antigravity 凭据与项目、router 既有配置。
 所有改动都是新增资源，逐项可删回滚（见 §6d 回滚表）。
