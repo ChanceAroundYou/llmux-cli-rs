@@ -27,11 +27,10 @@
   - provider_id: `openai`
   - category: `custom`
   - api_key: dots2api key（加密存储）
-- **别名 `dot` (id=349)**：
-  - account_ids: `[75]`
-  - target_model: `dots-agent`
-  - upstream_api: `chat`
-  - first_byte_timeout_secs: **60**（关键：dots2api 每轮 30-60s，超过默认 30s）
+- **别名（当前）**：2026-12-14 18:30 起 `dot`(349) 已被删，实例只保留 `gpt-6.2-astra`(**id=358**)：
+  - account_ids: `[75]`、target_model: `dots-agent`、upstream_api: `chat`、first_byte_timeout_secs: **120**
+  - ⚠️ `dot` 别名已不存在 —— 仍用 `model:"dot"` 的客户端会路由失败，必须改成 `gpt-6.2-astra`
+  - 这些改动是用户在本机 llmux Web UI 里做的（日志里 `POST/DELETE /api/models/aliases` **不带** `/llmux` 前缀，来自前端），不是外部脚本；id 354→358 的漂移就是「删了重建」的结果
 
 ## 故障排除与修复（2026-12-14）
 
@@ -187,3 +186,33 @@ curl http://192.168.1.2:25977/llmux/v1/chat/completions \
 **推荐用途**：批量任务、自动化脚本、agent-to-agent 委托、实验性项目。**不推荐**：交互式编码、生产依赖、实时聊天。
 
 **生产替代方案**：llmux Codex 原生路径（已在线、工具调用完整、真实流式、官方 API），适合 Claude Code 等编码 agent。
+
+## 真正的根因：单条消息 ~98KB 上限（2026-12-14 第二轮实测）
+
+**症状**：`Provider returned 502 Bad Gateway: {"error":{"message":"Dot rejected the request (HTTP 400).","code":"upstream_unconfirmed"}}`。看似「时好时坏」——短请求成功、长请求 502。
+
+**根因不是配置、不是网络、不是 llmux**：dots2api 把「整段对话 + 工具 schema」序列化成一个 `prompt`，通过
+`POST /backend-api/messaging/rooms/{roomId}/messages`（`src/providers/dots.ts` 的 `run()`）作为**单条消息**发给 Dot。
+Dot 后端对单条消息正文有硬性大小上限，超过即回 **HTTP 400**（不带可用正文明细）。dots2api 在 `dots.ts:103` 把它包成
+`Dot rejected the request (HTTP 400)`，job 落 `status=unknown`，`api.ts:164` 再包成 `upstream_unconfirmed` 502。
+llmux 与 nginx 只是把这条 502 透传下去，**从不自己产生 400**。
+
+**实测阈值（直打 `127.0.0.1:3010/v1/chat/completions`，单一变量：只改 user 消息正文长度）**：
+
+| 请求 body | 结果 |
+|---|---|
+| 40 KB / 80 KB / 90 KB / 95 KB / **97.7 KB** | HTTP 200（正常回 PONG，30–40 s） |
+| **99.7 KB** / 100 KB / 110 KB / 130 KB / 150 KB | HTTP 502 `Dot rejected the request (HTTP 400)`（8–13 s 即失败） |
+
+- 阈值落在 **97.7 KB 通过 / 99.7 KB 失败**之间，即 body（≈ 序列化后的 prompt）上限约 **98 KB ≈ 24k token**（英文文本口径）。
+- 与时间无关：同样的 150 KB 请求在「非高峰」时段也只是立刻 400；「恢复」只是恰好来了条 <98KB 的请求。
+- 生产佐证：`dots2api.sqlite` 的 `jobs` 表里 **24 条成功 prompt 全 ≤41KB（p50 2.3KB）**，**49 条失败 prompt 全 ≈146.7KB**；
+  截图（3）里 18:14–18:15 那一串 `gpt-6.2-astra / dots-agent` 行，正是 Claude Code 对同一条超大请求每 ~4–5 s 重试一次的失败簇。
+  Claude Code 每轮都重发完整历史，所以**会话一旦序列化后越过 ~98KB（约 24k token 上下文），后续每一轮都必然 400**——表现为「聊着聊着就全挂」。
+
+**这是 dots2api「整段历史压进一条消息」的设计撞上 Dot 单消息上限的固有限制，llmux 侧无法修复**。可缓解但都改语义、不建议默认做：
+① 缩短会话/及时压缩，把系统提示与工具数量压小以维持 <98KB；② 改 dots2api 在超限时截断或分块历史（丢失上下文，可能让 Dot 困惑）。
+
+**复现取法**（本机直打 dots2api，零外呼 llmux）：
+`KEY=$(cat /home/xiaokubao/projects/dots2api-data/api-key.txt)`，构造 `{"model":"dots-agent","messages":[{"role":"user","content":"...<pad>..."}],"tools":[...]}`，
+把 body 分别调到 ~97KB 与 ~100KB，POST `http://127.0.0.1:3010/v1/chat/completions`（`Host: 127.0.0.1:3010`、`Authorization: Bearer $KEY`），对比 200 与 502。
