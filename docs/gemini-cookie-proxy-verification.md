@@ -16,6 +16,7 @@
 | 与 llmux 现有账户模型是否同构 | ❌ 出口是**网页 Cookie**（非 OAuth / 非 API key），且**无 Anthropic `/v1/messages`** |
 | 直连 Claude Code（不经 llmux） | ❌ zexadev 只有 OpenAI + 原生 Gemini + `/mcp`，**无 Anthropic `/v1/messages`** |
 | **经 llmux 内建中转喂 Claude Code** | ✅ 端到端跑通（Firefox 新 cookie）：`/v1/messages` 非流式 / 流式 / 工具（含流式工具）经 llmux 翻译，付费档 `gemini-4-neon` 真实命中（§6c） |
+| **生产落地（真实 llmux + 常驻 zexadev）** | ✅ 已接入生产 llmux：账户 72 + 别名 `gemweb`/`gemfree` 绑定，常驻 zexadev 容器（`0.0.0.0:8083`，`--restart`），经 `/v1/messages` 真实调 `gemweb` 返回 `model=gemini-4-neon`（§6d）。只增不删，逐项可回滚 |
 
 **一句话**：zexadev 能把网页订阅额度稳定反代成 **OpenAI 兼容 + 原生 Gemini** 接口，账号确为付费档；
 它本身不是 Anthropic 兼容，但**经 llmux 的 `Back::MessagesFromChat` 内建中转，可以当 Claude Code 后端**
@@ -201,6 +202,82 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:18080   ANTHROPIC_API_KEY=sk-llmux-…   模
 - **Firefox Cookie：导入即 `has_1psidts=true`、三轮 E2E 后 `health=ok`**；Firefox 不受 DBSC 绑定，
   服务能续 `1PSIDTS`，是长期保活的正确来源。结论：**长期用 Firefox 重新登录后导出的 cookie**。
 
+## 6d. 生产接入落地（真实 llmux + 常驻 zexadev，2026-12-14）
+
+目标（用户 Msg 5）：让 Claude Code 经**生产** llmux 的 `/v1/messages` 真正用上 gemini，zexadev 当上游常驻。
+约束：只增不删、不动生产既有配置/用户/数据；Google Cookie 只留 zexadev 凭据文件，绝不进 llmux 配置/日志/提交；密钥不回显、不入仓。
+
+### 落地形态（只增项，全部可在界面/API 删除回滚）
+
+| 资源 | 标识 | 关键值 | 创建方式 |
+|---|---|---|---|
+| zexadev 常驻容器 | `zexadev` | `0.0.0.0:8083`，`--restart unless-stopped` | `docker run`（见下） |
+| llmux 上游账户 | id=**72** alias=`zexadev` | `base_url=http://192.168.1.6:8083/v1`, `provider_id=custom`, `openai_compatible=1`, `default_protocol=chat`, `is_active=1` | `POST /api/accounts` |
+| 模型别名 | id=**341** `gemweb` | `target_model=gemini-4-neon`, `account_ids=[72]`, `upstream_api=chat` | `POST /api/models/aliases`（带 `id`） |
+| 模型别名 | id=**342** `gemfree` | `target_model=gemini-3.6-flash`, `account_ids=[72]`, `upstream_api=chat` | 同上 |
+| Claude Code 用 key | `sk-llmux-d33a…`（值不回显） | `allowed_models=*` | `POST /api/keys` |
+
+**账户必须显式绑 `account_ids=[72]`**：`provider_id=custom` 而无 `account_ids` 会在所有 custom 账户（含 Copilot）间轮转——首次创建踩了这个坑，日志显示 `account=Copilot`。绑定后固定走 72。
+**更新别名必须带 `id`**：不带 `id` 的 `POST /api/models/aliases` 是「编辑别人」语义，返回 `success=None` 且不生效，还会撞「名字已被别名 #341 占用」。带 `id` 才是编辑自己。
+
+### 网络接线（router 容器 → 本机 zexadev）
+
+- zexadev 必须绑 `0.0.0.0:8083`（不是 `127.0.0.1`），否则 router 容器回程不可达。
+- router 的 llmux 容器经 **`docker-to-lan-masq` SNAT**（`/etc/firewall.user`，`-s 172.18.0.0/16 -d 192.168.1.0/24 -o br-lan`）访问 LAN 主机 `192.168.1.6`（= home.xiaokubao.space = 本 Proxmox VM）。实测容器→`http://192.168.1.6:8083/v1/chat/completions` 返回 **HTTP 200**。
+- **账户 base_url 用 LAN IP `http://192.168.1.6:8083/v1`，不用 nginx 反代路径**。原因：nginx `home.xiaokubao.space/zexadev/` 反代对 **POST** 返回 **405 Not Allowed**（GET `/zexadev/v1/models` 却 200）——未深查根因，LAN IP 直通绕过，不影响功能。nginx 配置 `/home/xiaokubao/docker/nginx/conf.d/home/zexadev.conf` 已就位（留作未来用），但当前生产账户不走它。
+
+### 常驻容器启动方式
+
+```bash
+docker run -d --name zexadev --restart unless-stopped \
+  -e API_KEY=sk-llmux-zexadev -e ADMIN_TOKEN= \
+  -p 0.0.0.0:8083:8083 \
+  -v ~/.config/zexadev-data/cookie.txt:/app/cookie.txt:ro \
+  -v ~/.config/zexadev-data:/data \
+  ghcr.io/zexadev/gemini-web2api-go:latest \
+  --db /data/g.db --port 8083 --cookie-file /app/cookie.txt
+```
+- **以 root 跑**（去掉 `--user`）：distroless root 读不了 uid 65532 的 600 文件（`permission denied`），故凭据副本放 `~/.config/zexadev-data/cookie.txt`。
+- ⚠️ 该副本是 **chmod 644（world-readable）**——为让 root 容器读到的妥协；后续应改 600 并让容器以匹配 uid 跑，或挂载时指定更严权限。
+- ⚠️ 数据卷 SQLite 报 `[retention] failed: attempt to write a readonly database (8)`——`/data` 卷权限警告，**非致命**，服务正常出内容；可后续修卷属主。
+
+### 真实生产调用确认（经 `/v1/messages`）
+
+经生产 llmux `/v1/messages` 调 `gemweb`（→ account 72 → router 容器 → LAN IP → 常驻 zexadev → Gemini 网页 cookie）：
+
+```
+type=message  model=gemini-4-neon  stop_reason=end_turn  content=[{type:text, text:"LAN_OK"}]
+```
+
+`model=gemini-4-neon` 是上游透传的真实模型（匿名态会降级），确认命中**付费登录档**，全链路打通。
+
+### Claude Code 接入配置（用户可直接用；key 值不回显）
+
+```bash
+ANTHROPIC_BASE_URL=https://openwrt.xiaokubao.space/llmux
+ANTHROPIC_API_KEY=sk-llmux-…   # POST /api/keys 生成，仅本地保存，不入仓/不回显
+# 模型名：gemweb（付费 gemini-4-neon）或 gemfree（gemini-3.6-flash）
+```
+Claude Code 发 Anthropic Messages → llmux `Back::MessagesFromChat` 翻 OpenAI Chat → zexadev `/v1/chat/completions` → Gemini 网页 cookie。
+
+### 改了什么 / 如何回滚（全部只增，逐项独立可撤）
+
+| 改动 | 回滚 |
+|---|---|
+| 账户 id=72 | `DELETE /api/accounts/72`（或界面删除） |
+| 别名 341/342 | `DELETE /api/models/aliases/341`、`/342`（或界面删除） |
+| Claude Code key | `DELETE /api/keys/<id>`（或界面删除） |
+| 常驻容器 | `docker rm -f zexadev`（停掉 `--restart`）；数据卷 `~/.config/zexadev-data/` 可保留或删 |
+| nginx 反代 | 删 `/home/xiaokubao/docker/nginx/conf.d/home/zexadev.conf` + `nginx -s reload`（当前生产不走它，删不删都不影响 llmux） |
+
+**未触碰**：生产 llmux 既有账户/别名/用户/数据、Antigravity 凭据与项目、router 上任何既有配置。所有改动都是新增资源，删掉即回到接入前状态。
+
+### 遗留项（已记，非阻塞）
+
+1. nginx `/zexadev/` 的 **POST 405**——绕过走 LAN IP；未来想走 nginx 路径需深查（可能 nginx 容器内无到 `127.0.0.1:8083` 的路由，或 `location` 匹配问题）。
+2. 凭据副本 `~/.config/zexadev-data/cookie.txt` **chmod 644 world-readable**——应收紧。
+3. zexadev 数据卷 **readonly SQLite 警告**——应修 `/data` 卷属主。
+
 ## 7. 与调研结论的一致性
 
 | 调研结论（上轮） | 本回合实测 | 是否一致 |
@@ -219,9 +296,20 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:18080   ANTHROPIC_API_KEY=sk-llmux-…   模
   存储 Cookie 并处理续期（Cookie 会过期，`__Secure-1PSIDTS` 会轮转）。
 - 直连 Claude Code（不经 llmux）则需要有 `/v1/messages` 的实现（Mag1cFall 待验证）。
 
-## 9. 清理
+## 9. 清理与当前状态
 
-- 临时本地 llmux 已停；zexadev 容器 `gce2e` 已删；端口 `:8083` / `:18080` 已释放。
-- 临时目录 `/tmp/gce2e`（含一次性 cookie 副本、临时 DATA_DIR、证据 json）已删；`/tmp` 无密钥残留。
-- **保留**用户凭据文件：`~/.config/llmux-verify/gemini-cookie.txt`（chmod 600，Firefox 版本）。
-- 全程未碰生产 router、未动用户数据、未碰 Antigravity。
+**临时验证实例（§6b/§6c）**：
+- 临时本地 llmux 已停；zexadev 容器 `gce2e` 已删；端口 `:18080` 已释放。
+- 临时目录 `/tmp/gce2e`（含一次性 cookie 副本、临时 DATA_DIR、证据 json）已删。
+
+**生产落地（§6d，当前仍在跑）**：
+- 常驻 zexadev 容器 `zexadev`（`0.0.0.0:8083`，`--restart unless-stopped`）——**故意保留**，是上游。
+- 生产 llmux 资源：账户 72、别名 341/342、Claude Code key——**故意保留**，只增项。
+- nginx `/zexadev/` 反代配置已就位（当前生产不走它，走 LAN IP）。
+
+**保留的凭据文件**：
+- `~/.config/llmux-verify/gemini-cookie.txt`（chmod 600，Firefox 版本）——用户凭据原件。
+- `~/.config/zexadev-data/cookie.txt`（chmod 644，⚠️ world-readable）——常驻容器读的副本，应收紧权限。
+
+**未触碰**：生产 llmux 既有账户/别名/用户/数据、Antigravity 凭据与项目、router 既有配置。
+所有改动都是新增资源，逐项可删回滚（见 §6d 回滚表）。
