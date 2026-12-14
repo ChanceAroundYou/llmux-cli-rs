@@ -373,18 +373,10 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
                   const { phase } = splitLabel(w.label);
                   const pct = Math.round(w.percent);
                   const exhausted = !!w.exceeded;
-                  const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
-                  // 第二组及以后：行首加组名简写，如「Claude 5小时」
-                  const prefix = gi > 0 && g.group ? shortGroup(g.group) + ' ' : '';
                   return (
                     <div key={w.label} className="flex items-baseline justify-between gap-3 min-w-0">
-                      <span className="text-sm font-semibold text-foreground whitespace-nowrap">{prefix}{phase}</span>
+                      <span className="text-sm font-semibold text-foreground whitespace-nowrap">{phase}</span>
                       <span className={cn('font-mono text-sm font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
-                      {timeStr && (
-                        <span className="text-[11px] text-muted-foreground font-mono shrink-0">
-                          {exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`}
-                        </span>
-                      )}
                     </div>
                   );
                 })}
