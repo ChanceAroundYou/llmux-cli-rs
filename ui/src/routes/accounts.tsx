@@ -250,17 +250,36 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
   const [open, setOpen] = useState(false);
   const hasData = !!balance;
   const showBtn = !unsupported;
-  // D: 前端二次排序兜底 — 5小时 → 周 → 月（兼容滚动/每周等别名）
+  // 拆出「模型组 · 窗口」两段（Antigravity 按模型组返回多窗口，如 Gemini Models × 每周/5小时）
+  const splitLabel = (label: string) => {
+    const i = label.indexOf(' · ');
+    return i >= 0 ? { group: label.slice(0, i), phase: label.slice(i + 3) } : { group: '', phase: label };
+  };
+  const shortGroup = (g: string) => {
+    const l = g.toLowerCase();
+    if (l.includes('gemini')) return 'Gemini';
+    if (l.includes('claude') || l.includes('gpt')) return 'Claude/GPT';
+    return g;
+  };
+  // 排序：Google 系（Gemini）模型组的窗口在前、同组相邻，组内再按 5小时 → 周 → 月
   const sortedWindows = useMemo(() => {
     const ws = balance?.windows ?? [];
     if (ws.length === 0) return ws;
-    const order = (label: string) => {
-      if (label.includes('每日') || label.includes('日') || label.includes('5') || label.includes('小时') || label.includes('滚动')) return 0;
-      if (label.includes('周')) return 1;
-      if (label.includes('月')) return 2;
+    const phaseOrder = (phase: string) => {
+      if (phase.includes('每日') || phase.includes('日') || phase.includes('5') || phase.includes('小时') || phase.includes('滚动')) return 0;
+      if (phase.includes('周')) return 1;
+      if (phase.includes('月')) return 2;
       return 3;
     };
-    return [...ws].sort((a, b) => order(a.label) - order(b.label));
+    const groupOrder = (group: string) => {
+      const g = group.toLowerCase();
+      return g.includes('gemini') || g.includes('google') ? 0 : 1;
+    };
+    return [...ws].sort((a, b) => {
+      const ga = splitLabel(a.label);
+      const gb = splitLabel(b.label);
+      return groupOrder(ga.group) - groupOrder(gb.group) || phaseOrder(ga.phase) - phaseOrder(gb.phase);
+    });
   }, [balance?.windows]);
   // 仅当存在 windows 时才按订阅样式渲染；zen 钱包等 windows 为空但 rows 有余额时走计费分支
   const hasWindows = sortedWindows.length > 0;
@@ -271,15 +290,17 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
     if (hasData && balance!.ok) {
       if (sortedWindows.length > 0) {
         return (
-          <div className="flex items-center flex-wrap gap-x-1 gap-y-0.5 min-w-0">
-            {sortedWindows.map((w, idx) => (
-              <React.Fragment key={w.label}>
-                {idx > 0 && <span className="text-muted-foreground/30 mx-0.5">·</span>}
-                <span className="font-mono font-medium text-xs text-foreground">
-                  {w.label} <span className={cn(w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
+          <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+            {sortedWindows.map(w => {
+              const { group, phase } = splitLabel(w.label);
+              return (
+                <span key={w.label} className="inline-flex items-center gap-1 rounded-full bg-muted/60 px-2 py-0.5 text-xs">
+                  <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', w.exceeded ? 'bg-muted-foreground/40' : 'bg-success')} />
+                  <span className="text-muted-foreground">{group ? shortGroup(group) + ' ' : ''}{phase}</span>
+                  <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
                 </span>
-              </React.Fragment>
-            ))}
+              );
+            })}
           </div>
         );
       }
@@ -329,46 +350,40 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
         </div>
       </div>
       {open && hasData && balance!.ok && (
-        <div className="border-t border-border/50 bg-background/60 px-2.5 py-2 space-y-1.5 animate-in fade-in slide-in-from-top-1 duration-200">
-          {isSubscription ? (
-            sortedWindows.map(w => {
-              const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
-              const exhausted = !!w.exceeded;
-              return (
-                <div key={w.label} className="flex items-center justify-between gap-3 text-xs leading-relaxed min-w-0">
-                  <span className="font-mono shrink-0 text-foreground">{w.label}</span>
-                  {timeStr ? (
-                    <span className={cn('font-mono text-xs truncate', exhausted ? 'text-muted-foreground' : 'text-success')}>
-                      {exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`}
-                    </span>
-                  ) : <span className="font-mono text-xs text-muted-foreground/50 truncate">—</span>}
-                </div>
-              );
-            })
-          ) : (
-            <>
-              {sortedWindows.map(w => {
-                const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
-                const exhausted = !!w.exceeded;
-                return (
-                  <div key={w.label} className="flex items-center justify-between gap-3 text-xs leading-relaxed min-w-0">
-                    <span className="font-mono text-foreground">{w.label}</span>
-                    {timeStr ? (
-                      <span className={cn('font-mono text-xs truncate', exhausted ? 'text-muted-foreground' : 'text-success')}>
-                        {exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`}
-                      </span>
-                    ) : <span className="font-mono text-xs text-muted-foreground/50 truncate">—</span>}
+        <div className="border-t border-border/50 bg-background/60 px-2.5 py-2.5 space-y-2 animate-in fade-in slide-in-from-top-1 duration-200">
+          {sortedWindows.map(w => {
+            const { group, phase } = splitLabel(w.label);
+            const pct = Math.round(w.percent);
+            const exhausted = !!w.exceeded;
+            const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
+            return (
+              <div key={w.label} className="rounded-xl border border-border/40 bg-card/60 px-3 py-2.5 space-y-2">
+                <div className="flex items-baseline justify-between gap-3 min-w-0">
+                  <div className="flex items-baseline gap-1.5 min-w-0">
+                    <span className="text-sm font-semibold text-foreground whitespace-nowrap">{phase}</span>
+                    {group && <span className="text-[11px] text-muted-foreground truncate">{shortGroup(group)}</span>}
                   </div>
-                );
-              })}
-              {(balance!.rows ?? []).length > 0 && (
-                <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1 border-t border-border/30 text-xs text-muted-foreground">
-                  {(balance!.rows ?? []).map(r => (
-                    <span key={r.label} className="font-mono">{r.label} {r.value}</span>
-                  ))}
+                  <span className={cn('font-mono text-sm font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
                 </div>
-              )}
-            </>
+                <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                  <div
+                    className={cn('h-full rounded-full', exhausted ? 'bg-muted-foreground/40' : 'bg-success')}
+                    style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3 text-[11px] text-muted-foreground min-w-0">
+                  <span className="truncate">{group || '剩余'}</span>
+                  <span className="font-mono shrink-0">{timeStr ? (exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`) : '—'}</span>
+                </div>
+              </div>
+            );
+          })}
+          {!isSubscription && (balance!.rows ?? []).length > 0 && (
+            <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1 border-t border-border/30 text-xs text-muted-foreground">
+              {(balance!.rows ?? []).map(r => (
+                <span key={r.label} className="font-mono">{r.label} {r.value}</span>
+              ))}
+            </div>
           )}
         </div>
       )}
