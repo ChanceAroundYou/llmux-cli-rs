@@ -300,19 +300,22 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
   const collapsedContent = (() => {
     if (hasData && balance!.ok) {
       if (windowGroups.length > 0) {
-        // 收起：只显示第一组的窗口百分比，不显示组名前缀
-        const first = windowGroups[0];
+        // 收起：显示所有组的百分比，无组名前缀
         return (
-          <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs min-w-0">
-            {first.windows.map(w => {
-              const { phase } = splitLabel(w.label);
-              return (
-                <span key={w.label} className="inline-flex items-center gap-1">
-                  <span className="text-muted-foreground">{phase}</span>
-                  <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
-                </span>
-              );
-            })}
+          <div className="space-y-0.5 min-w-0">
+            {windowGroups.map((g, gi) => (
+              <div key={g.group || `__g${gi}`} className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs min-w-0">
+                {g.windows.map(w => {
+                  const { phase } = splitLabel(w.label);
+                  return (
+                    <span key={w.label} className="inline-flex items-center gap-1">
+                      <span className="text-muted-foreground">{phase}</span>
+                      <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
+                    </span>
+                  );
+                })}
+              </div>
+            ))}
           </div>
         );
       }
@@ -373,23 +376,22 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
                   const { phase } = splitLabel(w.label);
                   const pct = Math.round(w.percent);
                   const exhausted = !!w.exceeded;
+                  const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
                   return (
                     <div key={w.label} className="flex items-baseline justify-between gap-3 min-w-0">
                       <span className="text-sm font-semibold text-foreground whitespace-nowrap">{phase}</span>
                       <span className={cn('font-mono text-sm font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
+                      {timeStr && (
+                        <span className="text-xs text-muted-foreground font-mono shrink-0">
+                          {exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`}
+                        </span>
+                      )}
                     </div>
                   );
                 })}
               </div>
             </div>
           ))}
-          {!isSubscription && (balance!.rows ?? []).length > 0 && (
-            <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1 border-t border-border/30 text-xs text-muted-foreground">
-              {(balance!.rows ?? []).map(r => (
-                <span key={r.label} className="font-mono">{r.label} {r.value}</span>
-              ))}
-            </div>
-          )}
         </div>
       )}
     </div>
