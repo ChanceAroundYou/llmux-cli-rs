@@ -56,10 +56,10 @@ llmux/                  ← git 仓库根（origin = fork）
 | 迁移条数与**新库终态 schema**（表、索引） | 下方 §schema replay | 必须像 `init_db` 那样逐条执行并吞掉 `already exists` / `duplicate column`：直接 `executescript` 会在 0002 停住（0001 已含那列）—— 停住的那份不是终态 |
 | 某个索引是否真被用上 | replay 出 schema 后 `EXPLAIN QUERY PLAN` | 不出现在任何计划里的索引 = 纯负担（写放大 + 库变大，收益 0）；改动前后各测一次，**且先 `ANALYZE`** |
 | 库大小 / 回收是否生效 | `rg -N '回收 [0-9.]+ MiB 空闲页' ~/HD/openwrt/log-archive/llmux/llmux.log.$(date +%Y-%m-%d)* \| grep -v 'full request body'` | 判据是 `freelist_count`，不是 `ls -la`；**没有这行 = 本轮没到阈值，正常**（闲时零开销）。⚠️ `full request body` 行会把 AGENTS.md 自身内容回显进日志，不排掉就会「匹配到自己」（本文就是这么被骗过一次） |
-| 日志归档还在不在、覆盖到哪天 | `ls -1t ~/HD/openwrt/log-archive/llmux/ \| head -3`；跨度 `ls -1 ~/HD/openwrt/log-archive/llmux/llmux.log.* \| sed -n '1p;$p'` | ⚠️ 文件名是 `llmux.log.<日期>-<两位后缀>`（**不是按天**），且后缀**不等于内容所在小时**（2026-11-07 13:10 读到最新是 `-05`、mtime 13:00）。旧小时会被 gzip → `rg` 搜不到，用 `zgrep` / `zcat … \| rg`。窗口是快照：2026-11-07 读到 78 个文件、跨 `11-04-01 → 11-07-05`（约 3.5 天）—— **别按 `LOG_RETAIN_DAYS=30` 以为能翻 30 天** |
+| 日志归档还在不在、覆盖到哪天 | `ls -1t ~/HD/openwrt/log-archive/llmux/ \| head -3`；跨度 `ls -1 ~/HD/openwrt/log-archive/llmux/llmux.log.* \| sed -n '1p;$p'` | ⚠️ 文件名是 `llmux.log.<日期>-<两位后缀>`（**不是按天**），且后缀**不等于内容所在小时**（2026-11-07 13:10 读到最新是 `-05`、mtime 13:00）。旧小时会被 gzip → `rg` 搜不到，用 `zgrep` / `zcat … \| rg`。窗口是快照：2026-12-16 读到 52 个文件、跨 `12-14-01.gz → 12-16-06`（约 2 天）—— **别按 `LOG_RETAIN_DAYS=3` 以为能翻更多** |
 | `target` 体积、「清一次能拿回多少」 | `du -sh target` + `./scripts/clean.sh`（默认 dry-run） | 「稳态」= 陈旧产物与增量缓存被清掉之后的读数；dry-run 报的「可释放」就是本轮上限 |
 | 当前账户 / 别名 / 聚合别名 id 与绑定 | 登录 Web 界面看；或带**会话 cookie**（不是 `/v1` 的 API key）打 `GET /api/models/aliases`、`GET /api/aggregate-aliases`、`GET /api/accounts` | **不要把 id 写进本文、脚本常量或提交** —— 按 id 操作前先查当前值 |
-| 别名 / 聚合实际生效的首字节超时 | `GET /api/aggregate-aliases` 的 `first_byte_timeout_secs`，以及候选上的同名字段 | 候选值优先于聚合值；两个都空 → `FIRST_BYTE_TIMEOUT_SECS`（`grep -n FIRST_BYTE_TIMEOUT_SECS crates/llmux-core/src/adapters/mod.rs`）。⚠️ 这个超时只在**非流式**请求上生效，且**配了也不一定等到**：上游静默时内核的 keepalive 判死预算（`dead_peer_budget_secs()`，当前 750s）必须晚于它，见 §45s 静默墙 |
+| 别名 / 聚合实际生效的首字节超时 | `GET /api/aggregate-aliases` 的 `first_byte_timeout_secs`，以及候选上的同名字段 | 候选值优先于聚合值；两个都空 → `FIRST_BYTE_TIMEOUT_SECS`（`grep -n FIRST_BYTE_TIMEOUT_SECS crates/llmux-core/src/adapters/mod.rs`）。⚠️ 这个超时只在**非流式**请求上生效，且**配了也不一定等到**：上游静默时内核的 keepalive 判死预算（`dead_peer_budget_secs()`，2026-12-16 重测 630s）必须晚于它，见 §45s 静默墙 |
 | 测试是否**真的**全绿 | `cargo test > /tmp/t.log 2>&1`，然后 `grep '^test result' /tmp/t.log` | ⚠️ 别用 `cargo test \| tail`：管道的退出码是 `tail` 的，**编译失败也会被报成 exit 0**（2026-11-07 踩过）。判据是各套件的 passed/failed 计数 + `grep -c '^error'`。⚠️ **退出码 0 不代表跑完了**：同日一次后台 `cargo test` 只留下 5 个 `test result` 行却回 exit 0 —— 数一下套件数（`grep -c '^test result'`）对不对得上已知的量（2026-11-07 是 21 套 / 583 通过），对不上就是没跑完，别据此声称全绿 |
 | 上游某别名今天的形态（端点、模型清单、免费档门） | 直接打上游，如 `GET https://opencode.ai/zen/v1/models` | 上游随时会变；本文关于上游的记述都是「某日实测」，用前先打一次 |
 | 改了保存侧校验后，**现有配置**会不会被拒 | 本地重放：只读快照生产 `accounts/model_aliases/aggregate_aliases` 的**非密钥列** → 灌进本地新建库 → 用同一份 binary 跑保存路由，出站地址指 `127.0.0.1:9` | 零外呼、零密钥副本 —— 日志里 `failed to decrypt API key for account id=…` 是**预期**的（本地没有生产 master.key），保存路由校验阶段用不到明文 key。**别为了重跑去取生产 cookie / master.key** |
@@ -88,7 +88,7 @@ for t in ('usage_logs', 'aggregate_aliases', 'model_aliases', 'accounts'):
 PY
 ```
 
-2026-11-07 读到：36 个迁移、吞掉 2 条语句错误、`usage_logs` 5 个索引。
+2026-12-16 重放读到：44 个迁移、吞掉 2 条语句错误、`usage_logs` 6 个索引。
 （重放只覆盖 `CREATE`/`ALTER`，不含运行时数据 —— 判**形状**够用，判**大小**要用上一行的日志行。）
 
 ## 构建与测试
@@ -216,7 +216,7 @@ BASE_PATH=llmux ./deploy/deploy.sh -y           # 带基路径前缀（build 时
 - 镜像 tag：统一 `llmux:latest`（不做版本管理，build 即覆盖）
 - 端口：容器内 25976 固定，宿主机当前为 25977（曾为 25976，基路径迁移时改；公网经 nginx 443 统一入口，内部 `localhost:25977`）
   ⚠️ 端口与 compose 形状会变，**别照本文抄**：取当前值 `ssh router 'grep -nE "2597[0-9]|ports:|BASE_PATH" /root/docker/llmux/docker-compose.yml'`
-- 日志：滚动文件 `llmux.log.<日期>-<两位后缀>`（**不是按天**；启动时只**删**超期旧日志，压缩在后台循环里，`LOG_RETAIN_DAYS` 可覆盖，**compose 里默认 30**）；`docker logs` 另有 `json-file 50m*2`。
+- 日志：滚动文件 `llmux.log.<日期>-<两位后缀>`（**不是按天**；启动时只**删**超期旧日志，压缩在后台循环里，`LOG_RETAIN_DAYS` 可覆盖，**代码默认 2、compose 当前注入 3**，2026-12-16 实测）；`docker logs` 另有 `json-file 50m*2`。
   ⚠️ **别按文件名猜内容所在小时**：2026-11-07 13:10 读到最新的是 `llmux.log.2026-11-07-05`、mtime 13:00 —— 后缀与小时不同步。
   ⚠️ **旧小时会被 gzip**（`.gz`）→ `rg` 搜不出东西，用 `zgrep` / `zcat … | rg`；只有最近几份是明文。
   ✅ **压缩已移出启动路径**（2026-11-07 改，`llmux-bin/src/main.rs` 的 `cleanup_at_startup` 只删不压；
@@ -269,9 +269,10 @@ BASE_PATH=llmux ./deploy/deploy.sh -y           # 带基路径前缀（build 时
 |----------|---------|------|
 | `PORT` | 25976 | 网关端口（容器内） |
 | `BASE_PATH` / `LLMUX_BASE_PATH` | `""` | 基路径前缀（单段，如 `llmux`），为空则根部署；非空则所有 `/api`、`/v1`、`/` SPA 均支持 `/{base}` 双挂；前端 `VITE_BASE_PATH` 同步注入 `base=/llmux/` + `Router basename`，密钥页 `baseUrl` 显示为 `origin/{base}/v1` |
-| `LOG_RETAIN_DAYS` | `30` | 日志保留天数，`llmux.log.*` 超期自动删除。**compose 里注入的是 30**（不是代码默认）。⚠️ 历史上「单日 466MB」的峰值**不是正常水位**，是 `RUST_LOG=llmux=debug` 开着全量 body dump 造成的：2026-10-05 实测当日 132.6MB 里 **97.6% 是 `data:` SSE 行**，全部出自那 4 处 `full upstream body`。dump 已降到 `TRACE`、compose 改回 `info` |
-| `BODY_RETAIN_DAYS` | `1` | `usage_logs` 的 `request_body`/`response_body` 保留天数。非法值 / `<=0` 回退默认，无"无限保留"语义。入库封顶：成功请求 32KB/16KB（请求/响应），失败 64KB，完整内容看 NAS 日志。**这些上限是量出来的，不是拍的**：64KB→16KB 只省 10.7 MiB/天，因为成功 body 本身就占大头（32.6 vs 14.3 MiB/天）；失败里 92% 是「网络失败」，真正需要看 body 的 400 类只有 9 条且它们有用的内容在**尾部**——所以没继续往下压 |
-| `LOG_ROW_RETAIN_DAYS` | 未设=不删 | `usage_logs` **整行**保留天数，**未设置即永不删行**（只清 body）。compose 注入 30；**不能小于 30**（= `health.rs` 的成功率窗口，否则健康页分母残缺）。删行不可逆，只影响用量面板历史统计，NAS 日志不受影响 |
+| `LOG_RETAIN_DAYS` | `2` | 日志保留天数，`llmux.log.*` 超期自动删除。**代码默认 2**（`llmux-bin/src/main.rs` 的 `retain_hours_from_env`）；**compose 里当前注入的是 3**（2026-12-16 实测路由器 compose 与运行容器均为 3）。⚠️ 历史上「单日 466MB」的峰值**不是正常水位**，是 `RUST_LOG=llmux=debug` 开着全量 body dump 造成的：2026-10-05 实测当日 132.6MB 里 **97.6% 是 `data:` SSE 行**，全部出自那 4 处 `full upstream body`。dump 已降到 `TRACE`、compose 改回 `info` |
+| `LLMUX_BODY_DUMP` | 未设=关 | 完整请求/响应 body 写进 `LOG_DIR` 文件日志（`1` 开）。详情页 body 就是从这里按需读的（`read_body_from_local_logs`）；`RUST_LOG=trace` 也会触发 dump。当前生产 compose 为 `0`（2026-12-16 实测容器 env）。本地 `deploy/docker-compose.yml` 仍写 `1` —— 它是受控子集，不直接上生产 |
+| `BODY_RETAIN_DAYS` | `1` | ⚠️ **自 8098c61（2026-10-18）起库里不再存 body**：写入时 `request_body`/`response_body` 恒为 NULL，详情页按需从本地日志读（`?part=request\|response` → `helpers::read_body_from_local_logs`，完整 body 在 `LLMUX_BODY_DUMP=1` 或 TRACE 时 dump）。这个变量现在**只清 8098c61 之前的历史行残留**，对新行无效。非法值 / `<=0` 回退默认。旧机制（入库封顶 32KB/16KB/64KB、`cut_json_preserving`）已停用但函数与测试还在仓里 |
+| `LOG_ROW_RETAIN_DAYS` | 未设=不删 | `usage_logs` **整行**保留天数，**未设置即永不删行**。compose 注入 30；**不能小于 30**（= `health.rs` 的成功率窗口，否则健康页分母残缺）。删行不可逆，只影响用量面板历史统计，NAS 日志不受影响 |
 | `DATA_DIR` | `~/.config/llmux` | 数据目录（含 `llmux_db.db`、`master.key`） |
 | `MASTER_KEY` | 自动 | 加密主密钥 |
 | `RUST_LOG` | `info` | `llmux=debug` 可看调度日志；**`llmux=trace` 才会打全量上游 body**（4 处 dump，2026-10-05 前挂在 DEBUG，一天能烧掉 130MB+）。日常别开 trace：`openai.rs` 每条流结束那行 `usage=(…)` 已在 **INFO**，它就是记账丢失的告警信号（跑完了却记 0/0 = 记账被吞） |
@@ -282,9 +283,9 @@ BASE_PATH=llmux ./deploy/deploy.sh -y           # 带基路径前缀（build 时
 
 | | `BODY_RETAIN_DAYS`（默认 1） | `LOG_ROW_RETAIN_DAYS`（默认 30） |
 |---|---|---|
-| 动什么 | 只把 `request_body`/`response_body` 置 NULL | **删整行** |
+| 动什么 | 把历史行残留的 `request_body`/`response_body` 置 NULL（新行恒 NULL，8098c61 起） | **删整行** |
 | 触发 | 每个请求起一个 spawn，**300s 原子门**放行一次 | 6h 维护循环，**在 VACUUM 之前** |
-| 影响 | 日志详情页超过保留期看不到原文 | 用量/计费面板的历史统计 |
+| 影响 | 历史行详情页回退到日志读取（受日志窗口限制） | 用量/计费面板的历史统计 |
 
 - body 保留期以天计，分钟级精度没意义。此前 prune 挂在**每个**请求上，而
   `IS NOT NULL` 逼 SQLite 逐行取记录（4.6ms → 32.2ms），14 req/s 下**每秒白烧
@@ -301,30 +302,21 @@ BASE_PATH=llmux ./deploy/deploy.sh -y           # 带基路径前缀（build 时
   才落盘。**判断回收是否成功要看 `PRAGMA freelist_count`，不是 `ls -la`。**
 - 历史实测：2026-09-15 手动 901.9 MB → 159.3 MB；2026-10-02 自动路径 599.8 MB → 103.5 MB
   （freelist 377 MiB → 0），期间无停机、无数据丢失。
-- **稳态库大小的量级约 39 MiB**（**快照：2026-10-02 实测推算**，不是当前值 ——
-  取当前值：先看上一条的 `freelist_count` 日志行，再 `ls -l` 路由器上的
-  `/root/docker/llmux/data/llmux_db.db`。推算过程：删掉 30 天前的 37,118 行后 VACUUM
-  得 157.7 MiB，其中 129 MiB 是 1 天保留期内的 body；清空后 21.2 MiB，
-  加上每天新写入约 10.4 MiB 的 body ≈ 39 MiB）。
-  首次触发那轮 6h 循环会 `DELETE` 37,118 行 —— 实测 DELETE 0.34s + VACUUM 1.10s，
-  **不需要停容器**。若显著超出这个量级，先查保留期是不是被误配小了
-  （`BODY_RETAIN_DAYS` / `LOG_ROW_RETAIN_DAYS`），或当天流量确实暴涨。
+- **稳态库大小**：8098c61（2026-10-18）起新行不再存 body（`request_body`/`response_body` 恒 NULL），库增长只剩行本身 + 30 天行保留删除。取当前值：先看上一条的 `freelist_count` 日志行，再 `ls -l` 路由器上的 `/root/docker/llmux/data/llmux_db.db`，或只读查 `SELECT COUNT(*) FROM usage_logs WHERE request_body IS NOT NULL`（应为 0；历史残留由 `BODY_RETAIN_DAYS` 的 prune 清）。首次触发那轮 6h 循环会 `DELETE` 37,118 行 —— 实测 DELETE 0.34s + VACUUM 1.10s，**不需要停容器**。若显著超出这个量级，先查保留期是不是被误配小了（`LOG_ROW_RETAIN_DAYS`），或当天流量确实暴涨。
 - ⚠️ **别用 `SUM(LENGTH(body))` 判断库里存了多少 body**：它按字符数算，中文占
   3 字节/字，会低估到 1/3。判断要看 `octet_length`，或者干脆看
   「body 非 NULL 的行数 × 该行实际长度」。
 - 日志写入已套 `tracing_appender::non_blocking()`：`LOG_DIR` 在 NAS 的 CIFS 上，
   writer 无缓冲时**每行日志**都是一次同步 SMB 往返（实测约 2.5ms），
   且发生在发日志的那个线程上。
-- 截断后的 body **保证是合法 JSON**：切点只在字符串外，切完补闭合符
-  （`scan_json_cut_points` + 性质测试钉死）。历史上这里是 879/879 全灭 ——
-  按字符切导致切点落在字符串内部。改这块前先读 helpers.rs 里的注释。
+- ~~截断后的 body 保证是合法 JSON~~ —— 8098c61 起库不再存 body，`cut_json_preserving`/`scan_json_cut_points` 只剩测试在钉它（历史教训：按字符切曾 879/879 全灭）。改 helpers.rs 截断/日志读取这块前先读那里的注释。
 - **索引是有限的资源，别照着查询随手加**。2026-10-02 清理过一次：`usage_logs` 曾有
   10 个索引、合计 14.0 MiB，而表本身只有 6.2 MiB，且每写一行都要更新全部 10 棵
   B 树。逐条 `EXPLAIN QUERY PLAN` 核下来 6 个**从未出现在任何计划里**，已删
   （迁移 0024），并把 `idx_usage_logs_is_test` 换成 `(is_test, timestamp DESC)` ——
   首页那条 `WHERE is_test=0 ORDER BY timestamp DESC LIMIT 100` 因此从
   **79.87ms 降到 0.15ms**（每次打开首页都付）。
-  **当前有几个索引：跑 §schema replay，别信这里的数**（2026-11-07 重放读到 5 个，都有真实计划在用）。
+  **当前有几个索引：跑 §schema replay，别信这里的数**（2026-12-16 重放读到 6 个，都有真实计划在用）。
   **加索引前先 `EXPLAIN QUERY PLAN` 看它会不会被选中**，不会被选中的索引是纯负担：
   写放大 + 库文件变大，而收益是 0。留下的每个索引及各自理由写在迁移文件的注释里。
 - ⚠️ **改过索引后做性能对比，必须先 `ANALYZE`**：`sqlite_stat1` 里还是旧的统计，
@@ -476,8 +468,8 @@ effort low 与 medium 无差别，耗时 7–12s）。5h/周配额都没到上�
   ```
   实测复现：同一 421KB 请求，直连 109.4s **成功**；经 llmux **恰好 30.0s 502**
   （`Upstream sent no response headers within 30s`）；直连跑完后 llmux 再打 → **6.1s 秒回**。
-  历史证据：account 58 的 201 条 30s 超时，`request_body` 全是被 32KB 上限截断的
-  `{"note":"truncated 421198 chars; MIDDLE DROPPED"}`，即**同一请求每 ~31s 重试一次**
+  历史证据：account 58 的 201 条 30s 超时，当时库里存的 `request_body` 全是被 32KB 上限截断的
+  `{"note":"truncated 421198 chars; MIDDLE DROPPED"}`（8098c61 后新行不再存 body，此为历史记录），即**同一请求每 ~31s 重试一次**
   —— 就是这条链。
 - ⚠️ **流式不受影响**，因为 ninfer 边 prefill 边出 token：421KB 冷前缀流式
   **ttft 仅 2.1s**（总耗时 136.6s），永远碰不到首字节超时。所以 Claude Code 这类
@@ -521,7 +513,7 @@ effort low 与 medium 无差别，耗时 7–12s）。5h/周配额都没到上�
 4. `grep -rn '45\\|:45' crates/` 找不到任何 45s 常量 —— 它不在代码里。
 
 **修复**：`get_client()` 显式 `.tcp_user_timeout(None)`，并把 keepalive 改成
-idle 30s / interval 120s / retries 6 → 判死预算 **750s**。
+idle 30s / interval 120s / retries 5 → 判死预算 **630s**（2026-12-16 重测：`crates/llmux-core/src/adapters/mod.rs` 的 `TCP_KEEPALIVE_RETRIES` 现为 5，曾取 6=750s 后调回；仍盖过 600s 上限）。
 ⚠️ **只关 `user_timeout` 不够**：实测墙只是从 45.8s 挪到 **76.2s**（30+15×3）。
 ⚠️ **预算必须盖过 `MAX_FIRST_BYTE_TIMEOUT_SECS`（600s）**，否则给别名配 120s 超时时，
 内核仍会先于我们的超时动手，错误退化成没有诊断价值的 `error sending request`。
