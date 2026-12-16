@@ -1,5 +1,5 @@
 //! Dot 原生 adapter 契约：桥、截断、哨兵构建、protocol 门、凭据往返。
-//! 真 Dot 后端不可达，行为等价由 parallel-run 验证（见 docs/dots2api-poc-verification.md）。
+//! 真 Dot 后端不可达，行为等价由 parallel-run 验证（见 docs/archive/2026-12/dots2api-poc-verification.md）。
 
 use llmux_core::adapters::{build_passthrough_with_beta, is_dots_native, Account};
 use llmux_core::dots_compat::{fit_prompt, parse_remote_assistant, prepare_bridge, DEFAULT_MAX_PROMPT_BYTES, TRUNCATION_NOTICE};

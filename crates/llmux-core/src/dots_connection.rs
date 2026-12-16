@@ -5,7 +5,7 @@
 //! 一次 Dot 运行在 `execute_provider_request` 里内联跑完，靠调用方的
 //! first-byte 超时兜底。图片附件不下载（chat 路径用不到，见 dots_compat）。
 //!
-//! 协议要点（实测，见 docs/dots2api-poc-verification.md）：
+//! 协议要点（实测，见 docs/archive/2026-12/dots2api-poc-verification.md）：
 //! - WS 只做两类小 RPC：`initialize`、`thread/read`；正文走 HTTP
 //!   `POST /messaging/rooms/{roomId}/messages` 单条消息，`GET .../messages` 轮询回复。
 //! - 一帧回复的合法体积远小于 1MiB，超过就当协议损坏丢弃（原实现同款护栏）。

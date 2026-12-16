@@ -360,7 +360,7 @@ ChatGPT Plus 的 Codex 额度直连 `chatgpt.com/backend-api/codex`，llmux 原�
   ⚠️ 别退回 `doc["model_providers"]["llmux"]["base_url"] = value(..)` 那种链式写法 ——
   toml_edit 那样建出来的是 **inline table**，语义对但形状不是 Codex 期待的段落。
   解析失败（用户手写的 TOML 有语法错）一律回 `Err` 让调用方报错，**绝不吞错后拿空文档覆盖原文件**。
-- 归档：sidecar 方案见 `docs/codex-absorption-plan.md`；旧 compose 备份在路由器
+- 归档：sidecar 方案见 `docs/archive/2026-10/codex-absorption-plan.md`；旧 compose 备份在路由器
   `docker-compose.yml.bak-before-codex-remove-20261013`。
 
 ### Codex 容量错误是 HTTP 200 + 失败 body（2026-11-27 修）

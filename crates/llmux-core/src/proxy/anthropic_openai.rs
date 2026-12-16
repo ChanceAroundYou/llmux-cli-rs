@@ -73,7 +73,7 @@ fn strip_billing_header(system: &Value) -> Value {
 /// `messages[0]` 恰恰就是它。
 ///
 /// 为什么删白名单外的一切（`zzz` 也会被同一条规则拒）不在这里实现：那种白名单
-/// 有静默丢掉未知字段的风险，见 docs/strict-chat-content-fields-fix.md §7。
+/// 有静默丢掉未知字段的风险，见 docs/archive/2026-10/strict-chat-content-fields-fix.md §7。
 fn strip_anthropic_only_fields(messages: &mut [Value]) {
     for msg in messages {
         if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {

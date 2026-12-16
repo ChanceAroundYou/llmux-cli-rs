@@ -70,7 +70,7 @@ pub fn thinking_budget(body: &Value) -> Option<i64> {
 /// Antigravity 的 `gemini-4-neon` 等家族名是真实模型、正常独立使用，
 /// 不经过这里。档位选底部模型靠 effort（zex 网页路径上 reasoning 深度
 /// 由模型槽位决定，`reasoning_effort` 本身不改变深度，见
-/// `docs/gemini-cookie-proxy-verification.md` §6f）。
+/// `docs/archive/2026-12/gemini-cookie-proxy-verification.md` §6f）。
 pub const ZEX_VIRTUAL_MODEL: &str = "gemini-4";
 
 /// zex 三档底部模型（文档 §6f 实测：carbon=最重档但额不足时上游降级

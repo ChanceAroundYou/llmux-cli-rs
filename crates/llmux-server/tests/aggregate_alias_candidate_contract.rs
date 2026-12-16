@@ -10,7 +10,7 @@
 //!      且**不记** `note_candidate_failure`（否则删一条别名就能把聚合的主候选挤下线）。
 //!   5. 候选继承来源别名自己的首字节超时，聚合的值只兜底。
 //!   6. 协议不一致是**警告 + 运行时跳过**，不是保存时 400 —— 与 2026-08 那条
-//!      「强制协议不拒不支持的绑定」的决定一致（见 docs/superpowers/plans/
+//!      「强制协议不拒不支持的绑定」的决定一致（见 docs/archive/2026-08/
 //!      2026-08-23-upstream-downstream-split.md）。
 //!
 //! Mock 上游只有两条路径，形状可区分：`/fast/chat/completions` 立刻回 `A-fast`，
