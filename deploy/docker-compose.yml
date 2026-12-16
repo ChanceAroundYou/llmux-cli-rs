@@ -23,7 +23,7 @@ services:
       - BASE_PATH=${BASE_PATH:-llmux}
       - TZ=Asia/Shanghai
       - RUST_LOG=llmux=info
-      - LLMUX_BODY_DUMP=1
+      - LLMUX_BODY_DUMP=0
       - LOG_RETAIN_DAYS=${LOG_RETAIN_DAYS:-3}
       - BODY_RETAIN_DAYS=${BODY_RETAIN_DAYS:-1}
       - LOG_ROW_RETAIN_DAYS=${LOG_ROW_RETAIN_DAYS:-30}
