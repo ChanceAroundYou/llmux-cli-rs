@@ -270,7 +270,7 @@ BASE_PATH=llmux ./deploy/deploy.sh -y           # 带基路径前缀（build 时
 | `PORT` | 25976 | 网关端口（容器内） |
 | `BASE_PATH` / `LLMUX_BASE_PATH` | `""` | 基路径前缀（单段，如 `llmux`），为空则根部署；非空则所有 `/api`、`/v1`、`/` SPA 均支持 `/{base}` 双挂；前端 `VITE_BASE_PATH` 同步注入 `base=/llmux/` + `Router basename`，密钥页 `baseUrl` 显示为 `origin/{base}/v1` |
 | `LOG_RETAIN_DAYS` | `2` | 日志保留天数，`llmux.log.*` 超期自动删除。**代码默认 2**（`llmux-bin/src/main.rs` 的 `retain_hours_from_env`）；**compose 里当前注入的是 3**（2026-12-16 实测路由器 compose 与运行容器均为 3）。⚠️ 历史上「单日 466MB」的峰值**不是正常水位**，是 `RUST_LOG=llmux=debug` 开着全量 body dump 造成的：2026-10-05 实测当日 132.6MB 里 **97.6% 是 `data:` SSE 行**，全部出自那 4 处 `full upstream body`。dump 已降到 `TRACE`、compose 改回 `info` |
-| `LLMUX_BODY_DUMP` | 未设=关 | 完整请求/响应 body 写进 `LOG_DIR` 文件日志（`1` 开）。详情页 body 就是从这里按需读的（`read_body_from_local_logs`）；`RUST_LOG=trace` 也会触发 dump。当前生产 compose 为 `0`（2026-12-16 实测容器 env）。本地 `deploy/docker-compose.yml` 仍写 `1` —— 它是受控子集，不直接上生产 |
+| `LLMUX_BODY_DUMP` | 未设=关 | 完整请求/响应 body 写进 `LOG_DIR` 文件日志（`1` 开）。详情页 body 就是从这里按需读的（`read_body_from_local_logs`）；`RUST_LOG=trace` 也会触发 dump。当前生产 compose 为 `0`（2026-12-16 实测容器 env）。本地 `deploy/docker-compose.yml` 也是 `0`（2026-12-16 随生产对齐）—— 它是受控子集，不直接上生产 |
 | `BODY_RETAIN_DAYS` | `1` | ⚠️ **自 8098c61（2026-10-18）起库里不再存 body**：写入时 `request_body`/`response_body` 恒为 NULL，详情页按需从本地日志读（`?part=request\|response` → `helpers::read_body_from_local_logs`，完整 body 在 `LLMUX_BODY_DUMP=1` 或 TRACE 时 dump）。这个变量现在**只清 8098c61 之前的历史行残留**，对新行无效。非法值 / `<=0` 回退默认。旧机制（入库封顶 32KB/16KB/64KB、`cut_json_preserving`）已停用但函数与测试还在仓里 |
 | `LOG_ROW_RETAIN_DAYS` | 未设=不删 | `usage_logs` **整行**保留天数，**未设置即永不删行**。compose 注入 30；**不能小于 30**（= `health.rs` 的成功率窗口，否则健康页分母残缺）。删行不可逆，只影响用量面板历史统计，NAS 日志不受影响 |
 | `DATA_DIR` | `~/.config/llmux` | 数据目录（含 `llmux_db.db`、`master.key`） |
