@@ -2150,7 +2150,7 @@ fn oc_parse_subscription_inner(text: &str, goat: bool) -> Option<Value> {
         let mut rolling = None;
         let mut weekly = None;
         let mut monthly = None;
-        oc_find_windows(&v, &mut rolling, &mut weekly, &mut monthly, 0);
+        oc_find_windows(&v, &mut rolling, &mut weekly, &mut monthly, 0, !goat);
         let renewal_ms = oc_find_renewal_ms(&v);
         if let (Some(r), Some(w)) = (rolling, weekly) {
             return Some(oc_build_windows_value(goat, r, w, monthly, renewal_ms));
@@ -2272,12 +2272,16 @@ fn oc_build_windows_value(
     }
 }
 
+/// `scale_fractions` — 把 ≤1 的 percent 当小数放大 100 倍。只有非 goat（opencode）
+/// 载荷会出现小数形态；Go usage API 是 0-100 百分数刻度，`usagePercent: 1` 表示
+/// 1% 已用 —— 放大成 100 会把轻用量账号显示成「剩余 0%、已耗尽」。
 fn oc_find_windows(
     v: &Value,
     rolling: &mut Option<Value>,
     weekly: &mut Option<Value>,
     monthly: &mut Option<Value>,
     depth: usize,
+    scale_fractions: bool,
 ) {
     if depth > 6 {
         return;
@@ -2299,13 +2303,13 @@ fn oc_find_windows(
                 }
             }
             if let (Some(r), Some(w)) = (r_here, w_here) {
-                if let (Some(rp), Some(wp)) = (oc_parse_window(r), oc_parse_window(w)) {
+                if let (Some(rp), Some(wp)) = (oc_parse_window(r, scale_fractions), oc_parse_window(w, scale_fractions)) {
                     if rolling.is_none() {
                         *rolling = Some(rp);
                         *weekly = Some(wp);
                         if monthly.is_none() {
                             if let Some(m) = m_here {
-                                if let Some(mp) = oc_parse_window(m) {
+                                if let Some(mp) = oc_parse_window(m, scale_fractions) {
                                     *monthly = Some(mp);
                                 }
                             }
@@ -2315,7 +2319,7 @@ fn oc_find_windows(
             }
             // 即使本层已找到 rolling/weekly，仍需深入子树找缺失的 monthly（可能不在同一对象）
             for val in map.values() {
-                oc_find_windows(val, rolling, weekly, monthly, depth + 1);
+                oc_find_windows(val, rolling, weekly, monthly, depth + 1, scale_fractions);
                 if rolling.is_some() && weekly.is_some() && monthly.is_some() {
                     break;
                 }
@@ -2323,7 +2327,7 @@ fn oc_find_windows(
         }
         Value::Array(items) => {
             for item in items {
-                oc_find_windows(item, rolling, weekly, monthly, depth + 1);
+                oc_find_windows(item, rolling, weekly, monthly, depth + 1, scale_fractions);
             }
         }
         _ => {}
@@ -2331,7 +2335,7 @@ fn oc_find_windows(
 }
 
 /// Percent/reset keys accepted inside a window object (CodexBar's flexible lists).
-fn oc_parse_window(obj: &Value) -> Option<Value> {
+fn oc_parse_window(obj: &Value, scale_fractions: bool) -> Option<Value> {
     const PERCENT_KEYS: &[&str] = &[
         "usagePercent", "usedPercent", "percentUsed", "percent",
         "usage_percent", "used_percent", "utilization", "utilizationPercent",
@@ -2364,8 +2368,9 @@ fn oc_parse_window(obj: &Value) -> Option<Value> {
         }
     }
     let mut p = percent?;
-    // Direct percents may arrive as fractions.
-    if p <= 1.0 && p >= 0.0 {
+    // Direct percents may arrive as fractions (opencode payloads only — see
+    // oc_find_windows; goat/Go payloads are percent-scale and must not be scaled).
+    if scale_fractions && p <= 1.0 && p >= 0.0 {
         p *= 100.0;
     }
     // Prefer absolute wall-clock time if present; fall back to relative seconds.

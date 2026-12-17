@@ -524,6 +524,27 @@ fn oc_goat_three_windows_with_reset_time() {
 }
 
 #[test]
+fn oc_goat_one_percent_usage_is_not_scaled_as_fraction() {
+    // 回归（2026-12-17 生产 bug）：Go usage API 是 0-100 百分数刻度，usagePercent:1
+    // 表示 1% 已用。旧代码把 ≤1 的值当小数放大 100 倍 → 100% 已用 → 剩余 0% 且
+    // exceeded，轻用量账号被显示成「5小时 0% · 本月 0%」。Go 路径不得做小数放大。
+    let text = r#"{"usage":{"rolling":{"usagePercent":1,"resetInSec":18000},
+        "weekly":{"usagePercent":2,"resetInSec":300000},
+        "monthly":{"usagePercent":1,"resetInSec":2678400},
+        "renewAt":"2027-01-17T04:23:00Z"}}"#;
+    let v = oc_parse_subscription_goat(text).expect("parses");
+    let windows = v["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 3);
+    assert_eq!(windows[0]["percent"], 99.0); // 1% 已用 → 99% 剩余，不再是 0%
+    assert!(windows[0].get("exceeded").is_none());
+    assert_eq!(windows[1]["percent"], 98.0);
+    assert_eq!(windows[2]["percent"], 99.0);
+    assert!(windows[2].get("exceeded").is_none());
+    assert_eq!(v["summary"], "5小时 99% · 本周 98% · 本月 99%");
+    assert!(v["detail"].as_str().unwrap().starts_with("过期于 "));
+}
+
+#[test]
 fn oc_goat_no_exhaustion_shows_expiry() {
     let text = r#"{"usage":{"rollingUsage":{"usagePercent":20,"resetInSec":3600},
         "weeklyUsage":{"usagePercent":30,"resetInSec":604800},
