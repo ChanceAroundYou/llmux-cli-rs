@@ -1,0 +1,32 @@
+# llmux 资源监控采样器（独立于主服务）
+#
+# 为什么用 python:3.12-alpine：路由器上已有这个镜像（2026-12-18 实测），零拉取；
+# 脚本零第三方依赖（纯标准库 + /proc 读取），alpine 的 python3 足够。
+# 采样逻辑见 monitor.py 顶部注释。
+#
+# 挂载说明：
+#   - /host-proc: 宿主机 /proc 只读 —— 用来按 cmdline 定位 llmux 进程并读 stat/status/fd。
+#   - LOG_DIR 与 llmux 主服务共用 /mnt/openwrt/log-archive/llmux，metrics.log.* 与
+#     llmux.log.* 同目录，方便一起 rg；保留 7 天由脚本自清理。
+#
+# 阈值（env 可覆盖）：内存 600MB / CPU 50% / load1 2.0 / fd 500。
+# 输出：metrics.log.<日期> 每行 CSV；超阈值额外打 WARN 行并输出到 docker logs。
+services:
+  monitor:
+    image: python:3.12-alpine
+    container_name: llmux-monitor
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - TZ=Asia/Shanghai
+      - MONITOR_INTERVAL_SECS=${MONITOR_INTERVAL_SECS:-2}
+      - MONITOR_RETAIN_DAYS=${MONITOR_RETAIN_DAYS:-7}
+      - MONITOR_MEM_WARN_MB=${MONITOR_MEM_WARN_MB:-600}
+      - MONITOR_CPU_WARN_PCT=${MONITOR_CPU_WARN_PCT:-50}
+      - MONITOR_LOAD_WARN=${MONITOR_LOAD_WARN:-2.0}
+      - MONITOR_FD_WARN=${MONITOR_FD_WARN:-500}
+    volumes:
+      - /proc:/host-proc:ro
+      - /mnt/openwrt/log-archive/llmux:/data/llmux-metrics
+      - ./monitor.py:/monitor.py:ro
+    command: ["python3", "-u", "/monitor.py"]
