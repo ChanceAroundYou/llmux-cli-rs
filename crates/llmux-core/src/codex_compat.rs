@@ -107,17 +107,93 @@ fn normalize_input_item(value: &Value) -> Option<Value> {
 // --- normalizeResponseInput：Responses input 字段规范化 ---
 
 /// 接受 nil / string / array / 单对象，把 input 变成规范数组。
+///
+/// ⚠️ 数组路径在 normalize_input_item 之后对 `function_call_output` 做孤儿修复：
+/// call_id 不在前面 `function_call` 白名单里的 output（包括缺 call_id 被填成
+/// "unknown" 的）会被**保留**，并在它前面补一条合成 `function_call` 把配对补齐。
+/// codex 后端对孤儿 output 回 `validation_error: No tool call found for function
+/// call output with call_id unknown.`（2026-12-18 生产实测，Codex CLI goal 回合
+/// 整片失败）—— 补配对让请求能跑通，且工具结果不被静默丢弃（模型仍能看到它）。
+/// 单对象路径保持单遍：没有配对上下文，修复无从谈起。
 pub fn normalize_response_input(value: &Value) -> Vec<Value> {
     match value {
         Value::Null => Vec::new(),
         Value::String(s) => vec![json!({"role": "user", "content": s})],
-        Value::Array(items) => items
-            .iter()
-            .filter_map(normalize_input_item)
-            .collect(),
+        Value::Array(items) => {
+            let normalized: Vec<Value> = items.iter().filter_map(normalize_input_item).collect();
+            repair_orphan_tool_outputs(normalized)
+        }
         Value::Object(_) => normalize_input_item(value).into_iter().collect(),
         other => vec![json!({"role": "user", "content": other.to_string()})],
     }
+}
+
+/// 从 `function_call_output` 的 output 字段提取工具名。
+/// 只认两种确定性形状，其余回退 "unknown"：
+/// - output 是对象且带非空 `tool`/`name`/`function` 字段；
+/// - output 是字符串且形如 `<name>: <rest>`（首段 ≤64 字符、无空白、
+///   含至少一个字母/数字/下划线），例如 "exec_command: ..."。
+fn tool_name_from_output(item: &Value) -> String {
+    let output = item.get("output");
+    if let Some(obj) = output.and_then(Value::as_object) {
+        for key in ["tool", "name", "function"] {
+            let v = obj.get(key).and_then(Value::as_str).unwrap_or("");
+            if !v.is_empty() && v.len() <= 64 {
+                return v.to_string();
+            }
+        }
+    }
+    if let Some(s) = output.and_then(Value::as_str) {
+        let t = s.trim();
+        if let Some((head, _)) = t.split_once(':') {
+            let head = head.trim();
+            if !head.is_empty()
+                && head.len() <= 64
+                && !head.contains(char::is_whitespace)
+                && head.chars().any(|c| c.is_alphanumeric() || c == '_')
+            {
+                return head.to_string();
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+/// 给 call_id 不在前面 `function_call` 白名单里的 `function_call_output` 补一条
+/// 合成 `function_call`（同 call_id、占位 name、空 arguments），插在 output 前面。
+/// 顺序保留；其它条目原样通过。修复数量记 INFO 日志 —— 坏形状不再静默。
+fn repair_orphan_tool_outputs(items: Vec<Value>) -> Vec<Value> {
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in &items {
+        if item.get("type").and_then(Value::as_str) == Some("function_call") {
+            let id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty() {
+                known.insert(id.to_string());
+            }
+        }
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    let mut repaired = 0usize;
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+            let id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty() && !known.contains(id) {
+                let name = tool_name_from_output(&item);
+                out.push(json!({
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": name,
+                    "arguments": "{}",
+                }));
+                repaired += 1;
+            }
+        }
+        out.push(item);
+    }
+    if repaired > 0 {
+        tracing::info!("[codex] orphan tool output repaired: {} (synthetic function_call prepended)", repaired);
+    }
+    out
 }
 
 // --- prepareResponse：Responses 请求补默认值 ---
@@ -810,6 +886,56 @@ mod tests {
         assert!(out.get("status").is_none());
         assert_eq!(out["call_id"], json!("x"));
         assert_eq!(out["arguments"], json!("{}"));
+    }
+
+    /// 2026-12-18 生产：Codex CLI goal 回合的 input 里 function_call_output 的
+    /// call_id 不在任何 function_call 里，codex 后端回 validation_error，
+    /// 整片请求失败。llmux 侧必须给孤儿 output 补合成 function_call 配对。
+    #[test]
+    fn orphan_function_call_outputs_get_synthetic_pairs() {
+        let input = json!([
+            {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            {"type": "function_call_output", "call_id": "unknown", "output": "orphan"},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        ]);
+        let out = normalize_response_input(&input);
+        // 孤儿 output 保留，且前面补了合成 function_call
+        let outputs: Vec<&Value> = out
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output"))
+            .collect();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[1]["call_id"], json!("unknown"));
+        // 合成 call 与孤儿 output 紧邻，配对成立
+        let orphan_idx = out
+            .iter()
+            .position(|i| {
+                i.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    && i.get("call_id").and_then(Value::as_str) == Some("unknown")
+            })
+            .unwrap();
+        assert_eq!(out[orphan_idx - 1]["type"], json!("function_call"));
+        // 其它条目不受影响，顺序保留
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[0]["type"], json!("function_call"));
+        assert_eq!(out[4]["type"], json!("message"));
+    }
+
+    #[test]
+    fn tool_name_is_extracted_from_orphan_output() {
+        // 字符串形如 "name: rest"
+        let item = json!({"type": "function_call_output", "call_id": "c1", "output": "exec_command: done"});
+        assert_eq!(tool_name_from_output(&item), "exec_command");
+        // 对象带 tool/name/function 字段
+        let item = json!({"type": "function_call_output", "call_id": "c2", "output": {"name": "read_file"}});
+        assert_eq!(tool_name_from_output(&item), "read_file");
+        // 无形状可认 → unknown
+        let item = json!({"type": "function_call_output", "call_id": "c3", "output": "plain text"});
+        assert_eq!(tool_name_from_output(&item), "unknown");
+        // 首段含空白（像正文不像工具名）→ unknown
+        let item = json!({"type": "function_call_output", "call_id": "c4", "output": "here is: the result"});
+        assert_eq!(tool_name_from_output(&item), "unknown");
     }
 
     #[test]
