@@ -236,6 +236,7 @@ BASE_PATH=llmux ./deploy/deploy.sh -y           # 带基路径前缀（build 时
 - **容器 → LAN 主机必须 SNAT**（2026-11-19 加）：Docker daemon 是 `"iptables": false`，不会自动给容器出流量做 MASQUERADE。容器访问 LAN 网段（如 `home.xiaokubao.space` = `192.168.1.6`）时源地址仍是 `172.18.0.x`，而**对端 ubuntu 主机自己也有一张 `172.18.0.0/16` 的 docker bridge（portainer_default）**，它会把「回 `172.18.0.2`」的包路由进本地网桥而不是 `eth0` → SYN-ACK 回不来 → 连接超时。
   症状是账户模型拉不出来（Copilot 账户报 `Network error: error sending request for url (https://home.xiaokubao.space/copilot-api/v1/models)`），但**只有 LAN 目标受影响**，走 OpenClash TUN 的出口不受影响。
   规则在路由器 `/etc/firewall.user` 末尾（`docker-to-lan-masq`，`-s 172.18.0.0/16 -d 192.168.1.0/24 -o br-lan -j MASQUERADE`），备份 `/root/firewall.user.bak-20261119`。
+  ⚠️ **这条耦合只在「llmux 迁走」时才需要动**：规则写在路由器防火墙里，不在 compose/容器里，迁移到新主机后必须在新主机上重建等价 MASQUERADE（对端 `192.168.1.6` 的 `172.18.0.0/16` 网桥冲突绕不开），验收判据不变（规则在 + 容器内 curl Copilot 模型端点 200）。llmux 留在路由器时无需任何处理。
   判据（两条，缺一不可）：
   `ssh router 'iptables -t nat -S POSTROUTING | grep docker-to-lan-masq'`（规则在）
   + `ssh router 'docker run --rm --network llmux_default curlimages/curl:latest -sS -m 12 -o /dev/null -w "%{http_code}\n" https://home.xiaokubao.space/copilot-api/v1/models'`（应出 `200`，无规则时是 12s 超时 + `000`）。
