@@ -60,3 +60,61 @@ test('aggregate create and edit explicitly identify their intent, including over
   assert.equal(posts[1].first_byte_timeout_secs, 75);
   assert.equal(posts[1].adaptive_max_spill_pct, 20);
 });
+
+test('summary refresh keeps only the newest routing decision and supports legacy responses', async () => {
+  let release;
+  globalThis.fetch = () => new Promise(resolve => { release = resolve; });
+  const pending = store.getState().fetchSummary();
+  const decisions = [{alias: 'latest', mode: 'shadow'}];
+  globalThis.fetch = async () => Response.json({route_decisions: decisions, aliases:[{alias:'latest'}]});
+  await store.getState().fetchSummary();
+  release(Response.json({route_decisions: [{alias:'obsolete'}]}));
+  await pending;
+  assert.deepEqual(store.getState().routeDecisions, decisions);
+  assert.equal(store.getState().aliases[0].alias, 'latest');
+  globalThis.fetch = async () => Response.json({aliases:[]});
+  await store.getState().fetchSummary();
+  assert.deepEqual(store.getState().routeDecisions, []);
+});
+
+test('legacy fan-out cannot replace a newer successful summary', async () => {
+  const releases = [];
+  globalThis.fetch = async path => path.endsWith('/summary') ? new Response('', {status:404}) :
+    new Promise(resolve => releases.push(() => resolve(Response.json([{alias:'old'}]))));
+  const old = store.getState().fetchSummary();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(releases.length, 3);
+  globalThis.fetch = async () => Response.json({aliases:[{alias:'new'}]});
+  await store.getState().fetchSummary();
+  releases.forEach(finish => finish());
+  await old;
+  assert.equal(store.getState().aliases[0].alias, 'new');
+});
+
+test('same-name cards toggle only the selected account without a forced refresh', async () => {
+  const calls = [];
+  store.setState({accounts:[{id:1,alias:'a'},{id:2,alias:'b'}], availableModels:[{id:'m',owned_by:'a'},{id:'m',owned_by:'b'}]});
+  globalThis.fetch = async (path, init) => { calls.push(path); return Response.json({...JSON.parse(init?.body || '{}'),success:true}); };
+  for (const flag of [true,false]) {
+    await store.getState().setModelDisabled(2,'m',flag);
+    assert.equal(store.getState().availableModels[1]?.disabled,flag);
+    assert.ok(!store.getState().availableModels[0].disabled);
+  }
+  assert.equal(calls.length,2);
+});
+
+test('a late SSE account update cannot undo a successful card toggle', async () => {
+  store.setState({accounts:[{id:2,alias:'b'}]});
+  let release;
+  globalThis.fetch = async path => path.endsWith('/disabled') ? Response.json({success:true}) :
+    new Promise(resolve => { release = resolve; });
+  const pending = store.getState().streamModels(false);
+  await store.getState().setModelDisabled(2,'m',true);
+  const update = 'event: account\ndata: {"alias":"b","models":[{"id":"m","owned_by":"b","disabled":false}]}\n\n';
+  release(new Response(snapshot + update + done));
+  await pending;
+  assert.equal(store.getState().availableModels.find(m=>m.id==='m').disabled,true);
+  globalThis.fetch = async () => new Response(snapshot + update + done);
+  await store.getState().streamModels(false);
+  assert.equal(store.getState().availableModels.find(m=>m.id==='m').disabled,false);
+});
