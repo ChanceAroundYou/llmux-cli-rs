@@ -42,6 +42,7 @@ pub async fn get_models_summary(Extension(state): Extension<AppState>) -> Respon
         "accounts": accounts,
         "health": health,
         "queue": queue,
+        "route_decisions": llmux_core::smart_route::snapshot_decisions(),
     }))
     .into_response()
 }

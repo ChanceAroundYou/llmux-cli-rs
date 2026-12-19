@@ -97,6 +97,10 @@ pub(crate) struct AggregateStreamTracker {
     router: std::sync::Arc<std::sync::Mutex<llmux_core::aggregate::AggregateRouter>>,
     pool: sqlx::SqlitePool,
     settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// In-flight concurrency guard for the winning upstream call. Kept in the
+    /// tracker so a streaming response holds it until the async stream task
+    /// drops its last tracker clone.
+    smart_in_flight: Option<std::sync::Arc<llmux_core::smart_route::InFlightGuard>>,
 }
 
 impl AggregateStreamTracker {
@@ -116,7 +120,12 @@ impl AggregateStreamTracker {
             router,
             pool,
             settled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            smart_in_flight: None,
         }
+    }
+
+    pub(crate) fn set_in_flight(&mut self, guard: llmux_core::smart_route::InFlightGuard) {
+        self.smart_in_flight = Some(std::sync::Arc::new(guard));
     }
 
     pub(crate) async fn finish(&self, outcome: StreamOutcome) {
@@ -1474,6 +1483,12 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     // 其余候选顺序不变，失败转移 / 冷却 / stale / anchor 语义全部沿用；绝不改 active。
     // 见 `AggregateRouter::split_roll` 与 `llmux_core::perf`。
     let mut order: Vec<usize> = (active..last).collect();
+    let was_degraded = state
+        .aggregate_router
+        .lock()
+        .unwrap()
+        .is_degraded(&alias);
+    let mut split_target: Option<usize> = None;
     if agg.adaptive_split && !agg.locked && active + 1 < last {
         let severity = {
             let cand = &agg.candidates[active];
@@ -1491,6 +1506,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             &agg.candidates,
         );
         if let Some(t) = target {
+            split_target = Some(t);
             order.retain(|&x| x != t);
             order.insert(0, t);
             tracing::debug!(
@@ -1502,7 +1518,60 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             );
         }
     }
+    let recovered = was_degraded
+        && !state
+            .aggregate_router
+            .lock()
+            .unwrap()
+            .is_degraded(&alias);
+    let strategy = if agg.adaptive_split {
+        llmux_core::smart_route::RouteStrategy::Adaptive
+    } else {
+        llmux_core::smart_route::RouteStrategy::Fallback
+    };
+    let smart_plan = super::smart_route::evaluate_aggregate(
+        &state,
+        &alias,
+        &agg.candidates,
+        strategy,
+        active,
+        agg.locked,
+        split_target.is_some(),
+        split_target,
+        recovered,
+        ingress,
+        mode,
+        &headers,
+        &body,
+        super::smart_route::now_ms(),
+    )
+    .await;
+    // Live smart routing may only replace the backup target when the existing
+    // adaptive split actually triggered. Shadow mode never changes dispatch.
+    if let Some(t) = smart_plan.live_target {
+        order.retain(|&x| x != t);
+        order.insert(0, t);
+        tracing::debug!(
+            "🧠 [agg:{}] live smart target={} planned={:?} reason={}",
+            alias,
+            t,
+            smart_plan.planned_target,
+            smart_plan.decision.reason.as_str()
+        );
+    } else if let Some(t) = smart_plan.shadow_target {
+        tracing::debug!(
+            "🧠 [agg:{}] shadow suggestion={} planned={:?} reason={}",
+            alias,
+            t,
+            smart_plan.planned_target,
+            smart_plan.decision.reason.as_str()
+        );
+    }
+    let mut in_flight_guard: Option<llmux_core::smart_route::InFlightGuard> = None;
     for i in order {
+        // A guard from a failed previous candidate ends before any skip checks or
+        // waits for the next candidate; the stream handoff moves it into tracker.
+        drop(in_flight_guard.take());
         // 归属跟着“本次真正尝试的候选”走：usage 行的 aggregate_alias/candidate_idx
         // 由此填写；失败的候选不落 usage 行，下一次尝试会覆盖这里。
         UsageAttribution::note_aggregate_candidate(&alias, i);
@@ -1651,6 +1720,12 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         };
         // 走到这里说明前面那些「没试过」的分支都没触发 —— 锚点被真的尝试了。
         if i == active { anchor_attempted = true; }
+        // Track bounded in-flight concurrency through this upstream call and,
+        // for streaming hits, until the streaming task finishes (outer guard).
+        in_flight_guard = Some(llmux_core::smart_route::begin_in_flight(
+            cand.account_id,
+            &cand.model,
+        ));
         // `Option` because a failed response must be read (`.text()` moves it)
         // before the Messages-fallback retry can install a replacement.
         let mut response = Some(match execute_provider_request(&provider_request).await {
@@ -1950,14 +2025,18 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &cand_model);
         // Success/migration is decided by the streaming task after the upstream
         // reaches an actual successful terminal state, never by HTTP 200 alone.
-        let tracker = Some(AggregateStreamTracker::new(
+        let mut tracker_entry = AggregateStreamTracker::new(
             alias.clone(),
             hit,
             len,
             anchor_attempted,
             state.aggregate_router.clone(),
             state.pool.clone(),
-        ));
+        );
+        if let Some(guard) = in_flight_guard.take() {
+            tracker_entry.set_in_flight(guard);
+        }
+        let tracker = Some(tracker_entry);
         return match back {
             Back::Passthrough if hit_gemini => {
                 let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);

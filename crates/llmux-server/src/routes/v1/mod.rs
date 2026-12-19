@@ -5,6 +5,7 @@ pub mod helpers;
 pub mod models;
 pub mod openai;
 pub mod request_capture;
+pub mod smart_route;
 
 pub use anthropic::{count_tokens, messages};
 pub use gemini::gemini;

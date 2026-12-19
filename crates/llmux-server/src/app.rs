@@ -659,11 +659,13 @@ impl AppState {
         let key = llmux_core::dispatcher::sanitize_model_name(alias);
         self.aggregate_cache.lock().unwrap().remove(&key);
         self.model_cache.lock().unwrap().remove(&key);
+        llmux_core::smart_route::invalidate_alias(alias);
     }
     pub fn invalidate_model_cache(&self, alias: &str) {
         let key = llmux_core::dispatcher::sanitize_model_name(alias);
         self.model_cache.lock().unwrap().remove(&key);
         self.aggregate_cache.lock().unwrap().remove(&key);
+        llmux_core::smart_route::invalidate_alias(alias);
     }
     pub fn clear_auth_cache(&self) {
         self.auth_cache.lock().unwrap().clear();

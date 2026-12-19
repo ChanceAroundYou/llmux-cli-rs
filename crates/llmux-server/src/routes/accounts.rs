@@ -1066,6 +1066,9 @@ pub async fn update_account(
             // default/chat/responses/messages semantics apply immediately.
             for a in &affected_ordinary { state.invalidate_model_cache(a); }
             for a in &affected_aggregate { state.invalidate_aggregate_cache(a); }
+            // Account edits can change protocol availability and routing input
+            // for every bound route; drop all cached smart decisions.
+            llmux_core::smart_route::invalidate_all();
             if !affected_ordinary.is_empty() || !affected_aggregate.is_empty() {
                 Json(json!({ "success": true, "message": "Account updated successfully", "affectedAliases": { "ordinary": affected_ordinary, "aggregate": affected_aggregate }, "newDefaultProtocol": default_protocol })).into_response()
             } else {
@@ -1128,6 +1131,7 @@ pub async fn delete_account(
                     StatusCode::INTERNAL_SERVER_ERROR,
                 );
             }
+            llmux_core::smart_route::invalidate_all();
             Json(json!({
                 "success": true,
                 "message": "Account and all associated history deleted successfully"
