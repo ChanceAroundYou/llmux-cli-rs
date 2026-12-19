@@ -1,0 +1,677 @@
+import React, { useId } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Activity, AlertTriangle, ArrowRight, Check, ChevronRight, Eye, Inbox } from 'lucide-react';
+import { cn } from '@/lib/utils';
+import { SERIES_COLORS } from '@/utils/thresholds';
+
+export type RouteDecisionStrategy = 'direct' | 'fallback' | 'adaptive';
+export type RouteDecisionMode = 'shadow' | 'live';
+export type RouteDecisionReason =
+  | 'primary'
+  | 'spill'
+  | 'failover'
+  | 'recovery'
+  | 'unavailable'
+  | 'no_sample';
+
+export interface RouteDecisionMetrics {
+  ttft_ms?: number | null;
+  tokens_per_sec?: number | null;
+  /** Fraction in 0..1. */
+  success_rate?: number | null;
+  samples?: number | null;
+}
+
+export interface RouteDecisionCandidate {
+  index: number;
+  account_id?: number | null;
+  account_alias?: string;
+  model: string;
+  /** Considered only in shadow evaluation. */
+  shadow?: boolean;
+  selected?: boolean;
+  metrics?: RouteDecisionMetrics | null;
+  /** Metric keys with no fresh samples; empty means complete. */
+  missing_samples?: string[];
+}
+
+export interface RouteDecision {
+  alias: string;
+  strategy: RouteDecisionStrategy;
+  mode: RouteDecisionMode;
+  reason: RouteDecisionReason;
+  reason_text?: string;
+  active_index?: number | null;
+  selected_index?: number | null;
+  candidates: RouteDecisionCandidate[];
+  samples?: number | null;
+  missing_samples?: string[];
+  /** Epoch milliseconds. */
+  observed_at?: number | null;
+}
+
+type Copy = {
+  title: string;
+  subtitle: string;
+  count: (n: number) => string;
+  emptyTitle: string;
+  emptyBody: string;
+  shadow: string;
+  live: string;
+  shadowOnly: string;
+  strategy: Record<RouteDecisionStrategy, string>;
+  reasons: Record<RouteDecisionReason, { label: string; description: string }>;
+  unknownReason: string;
+  candidates: string;
+  metricHint: string;
+  active: string;
+  selectedLive: string;
+  selectedShadow: string;
+  shadowCandidate: string;
+  metric: Record<string, string>;
+  noSample: string;
+  missingSamples: string;
+  noFreshSamples: string;
+  decisionSamples: string;
+  observedAt: string;
+  serverDetail: string;
+  candidateN: (n: number) => string;
+  account: (id: number) => string;
+  lowerIsBetter: string;
+  higherIsBetter: string;
+};
+
+const COPY: Record<'zh' | 'en', Copy> = {
+  zh: {
+    title: '路由决策',
+    subtitle: '区分影子评估与实际路由，展开查看候选指标与缺样本。',
+    count: n => `${n} 条`,
+    emptyTitle: '暂无路由决策',
+    emptyBody: '收到流量或评估样本后，这里会显示最新决策。',
+    shadow: '影子',
+    live: '实际',
+    shadowOnly: '仅影子评估，不改变实际路由。',
+    strategy: {
+      direct: '直连',
+      fallback: '故障转移',
+      adaptive: '自适应分流',
+    },
+    reasons: {
+      primary: { label: '主候选', description: '主候选健康，按正常顺序处理。' },
+      spill: { label: '性能分流', description: '主候选较基线变慢，部分请求分流给下游。' },
+      failover: { label: '故障切换', description: '当前候选不可用，已切换到下一候选。' },
+      recovery: { label: '已恢复', description: '主候选恢复，停止分流。' },
+      unavailable: { label: '不可用', description: '没有可用候选，或配置来源已失效。' },
+      no_sample: { label: '缺样本', description: '缺少足够的新鲜样本，暂不判断。' },
+    },
+    unknownReason: '其他原因',
+    candidates: '候选指标',
+    metricHint: 'TTFT 越低越好；tok/s 与成功率越高越好。',
+    active: '当前主候选',
+    selectedLive: '实际选中',
+    selectedShadow: '影子建议',
+    shadowCandidate: '影子候选',
+    metric: {
+      ttft_ms: 'TTFT',
+      tokens_per_sec: 'tok/s',
+      success_rate: '成功率',
+      samples: '样本',
+    },
+    noSample: '无样本',
+    missingSamples: '缺样本',
+    noFreshSamples: '无新鲜样本',
+    decisionSamples: '本轮样本',
+    observedAt: '观察时间',
+    serverDetail: '服务端说明',
+    candidateN: n => `候选 ${n}`,
+    account: id => `账户 #${id}`,
+    lowerIsBetter: '越低越好',
+    higherIsBetter: '越高越好',
+  },
+  en: {
+    title: 'Route decisions',
+    subtitle: 'Shadow evaluation vs live routing, with per-candidate metrics and missing samples.',
+    count: n => (n === 1 ? '1 decision' : `${n} decisions`),
+    emptyTitle: 'No route decisions yet',
+    emptyBody: 'The latest decisions appear here after traffic or evaluation samples arrive.',
+    shadow: 'Shadow',
+    live: 'Live',
+    shadowOnly: 'Observation only — live routing is unchanged.',
+    strategy: {
+      direct: 'Direct',
+      fallback: 'Failover',
+      adaptive: 'Adaptive spill',
+    },
+    reasons: {
+      primary: { label: 'Primary', description: 'Primary candidate is healthy and handles traffic.' },
+      spill: { label: 'Spill', description: 'Primary is slower than baseline; some traffic spills downstream.' },
+      failover: { label: 'Failover', description: 'Active candidate was unavailable; switched to the next one.' },
+      recovery: { label: 'Recovery', description: 'Primary recovered; spill stopped.' },
+      unavailable: { label: 'Unavailable', description: 'No eligible candidate, or its configured source is stale.' },
+      no_sample: { label: 'No sample', description: 'Not enough fresh samples to decide yet.' },
+    },
+    unknownReason: 'Other reason',
+    candidates: 'Candidate metrics',
+    metricHint: 'TTFT lower is better; tok/s and success rate higher is better.',
+    active: 'Active',
+    selectedLive: 'Selected',
+    selectedShadow: 'Shadow pick',
+    shadowCandidate: 'Shadow candidate',
+    metric: {
+      ttft_ms: 'TTFT',
+      tokens_per_sec: 'tok/s',
+      success_rate: 'Success rate',
+      samples: 'Samples',
+    },
+    noSample: 'No sample',
+    missingSamples: 'Missing samples',
+    noFreshSamples: 'No fresh samples',
+    decisionSamples: 'Samples this round',
+    observedAt: 'Observed',
+    serverDetail: 'Server detail',
+    candidateN: n => `Candidate ${n}`,
+    account: id => `Account #${id}`,
+    lowerIsBetter: 'lower is better',
+    higherIsBetter: 'higher is better',
+  },
+};
+
+const METRIC_KEYS = ['ttft_ms', 'tokens_per_sec', 'success_rate'] as const;
+type MetricKey = typeof METRIC_KEYS[number];
+type CandidateMetricKey = MetricKey | 'samples';
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value);
+
+const formatTtft = (ms: number): string =>
+  ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+
+const formatTps = (value: number): string => `${value.toFixed(1)} tok/s`;
+
+const formatSuccessRate = (rate: number): string =>
+  `${Math.round(rate * 1000) / 10}%`;
+
+const formatCount = (value: number): string => String(Math.round(value));
+
+const metricKeyLabel = (key: string, copy: Copy): string => copy.metric[key] ?? key;
+
+const strategyLabel = (strategy: string, copy: Copy): string =>
+  copy.strategy[strategy as RouteDecisionStrategy] ?? strategy;
+
+const reasonCopy = (reason: string, copy: Copy) =>
+  copy.reasons[reason as RouteDecisionReason] ?? {
+    label: reason || copy.unknownReason,
+    description: '',
+  };
+
+function formatObservedAt(value: number, lang: string): string {
+  try {
+    return new Date(value).toLocaleString(lang.startsWith('zh') ? 'zh-CN' : 'en-US', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return new Date(value).toISOString();
+  }
+}
+
+function metricMissing(
+  key: MetricKey,
+  metrics: RouteDecisionMetrics,
+  declaredMissing: Set<string>,
+): boolean {
+  return declaredMissing.has(key) || !isFiniteNumber(metrics[key]);
+}
+
+function declaredMissingSet(keys: string[] | undefined): Set<string> {
+  return new Set(Array.isArray(keys) ? keys.filter(key => typeof key === 'string') : []);
+}
+
+function maxMetric(
+  candidates: RouteDecisionCandidate[],
+  key: MetricKey,
+): number {
+  let max = 0;
+  for (const candidate of candidates) {
+    const value = candidate.metrics?.[key];
+    if (isFiniteNumber(value) && value > max) max = value;
+  }
+  return max;
+}
+
+function ModeBadge({ mode, copy }: { mode: string; copy: Copy }) {
+  const shadow = mode === 'shadow';
+  const live = mode === 'live';
+  const label = shadow ? copy.shadow : live ? copy.live : mode;
+  return (
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium',
+        shadow
+          ? 'border-dashed border-muted-foreground/60 bg-muted/40 text-foreground'
+          : live
+            ? 'border-primary/40 bg-primary/10 text-foreground'
+            : 'border-border bg-muted/30 text-foreground',
+      )}
+    >
+      {shadow ? (
+        <Eye size={12} aria-hidden="true" />
+      ) : live ? (
+        <Activity size={12} aria-hidden="true" />
+      ) : (
+        <AlertTriangle size={12} aria-hidden="true" />
+      )}
+      {label}
+    </span>
+  );
+}
+
+function SignalBadge({
+  children,
+  tone = 'neutral',
+  dashed = false,
+}: {
+  children: React.ReactNode;
+  tone?: 'neutral' | 'accent';
+  dashed?: boolean;
+}) {
+  return (
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium text-foreground',
+        tone === 'accent'
+          ? 'border-primary/50 bg-primary/10'
+          : 'border-border bg-muted/30',
+        dashed && 'border-dashed',
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
+function MetricCell({
+  label,
+  hint,
+  direction,
+  valueText,
+  missing,
+  noSampleText,
+  fillPct,
+}: {
+  label: string;
+  hint: string;
+  direction: 'down' | 'up' | null;
+  valueText: string;
+  missing: boolean;
+  noSampleText: string;
+  fillPct: number | null;
+}) {
+  return (
+    <div className="min-w-0 rounded-md border border-border/70 bg-card px-2 py-1.5">
+      <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
+        <span className="truncate">{label}</span>
+        {direction && (
+          <span className="shrink-0" title={hint} aria-label={hint}>
+            {direction === 'down' ? '↓' : '↑'}
+          </span>
+        )}
+      </div>
+      <div className="mt-0.5 flex min-w-0 items-baseline justify-between gap-1">
+        <span
+          className={cn(
+            'truncate text-sm font-medium tabular-nums',
+            missing && 'text-muted-foreground',
+          )}
+        >
+          {valueText}
+        </span>
+        {missing && (
+          <span className="shrink-0 text-[10px] text-muted-foreground">{noSampleText}</span>
+        )}
+      </div>
+      <span
+        aria-hidden="true"
+        className="mt-1 block h-1.5 w-full overflow-hidden rounded-full bg-muted"
+      >
+        {fillPct !== null && (
+          <span
+            className="block h-full rounded-full"
+            style={{
+              width: `${Math.max(0, Math.min(100, fillPct))}%`,
+              backgroundColor: SERIES_COLORS[0],
+            }}
+          />
+        )}
+      </span>
+    </div>
+  );
+}
+
+export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
+  const { i18n } = useTranslation();
+  const lang = (i18n.resolvedLanguage || i18n.language || '').toLowerCase();
+  const copy = lang.startsWith('zh') ? COPY.zh : COPY.en;
+  const headingId = useId();
+  const list = Array.isArray(decisions) ? decisions : [];
+
+  return (
+    <section
+      aria-labelledby={headingId}
+      data-testid="route-decisions"
+      className="min-w-0 space-y-3"
+    >
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div className="min-w-0">
+          <h3 id={headingId} className="text-sm font-semibold">
+            {copy.title}
+          </h3>
+          <p className="mt-0.5 text-xs text-muted-foreground">{copy.subtitle}</p>
+        </div>
+        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+          {copy.count(list.length)}
+        </span>
+      </div>
+
+      {list.length === 0 ? (
+        <div
+          role="status"
+          className="flex flex-col items-center gap-1 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-6 text-center"
+        >
+          <Inbox size={20} aria-hidden="true" className="text-muted-foreground" />
+          <p className="text-sm font-medium">{copy.emptyTitle}</p>
+          <p className="text-xs text-muted-foreground">{copy.emptyBody}</p>
+        </div>
+      ) : (
+        <ul className="space-y-2">
+          {list.map((decision, decisionIndex) => {
+            const candidates = Array.isArray(decision.candidates) ? decision.candidates : [];
+            const activeIndex = isFiniteNumber(decision.active_index) ? decision.active_index : null;
+            const selectedIndex = isFiniteNumber(decision.selected_index) ? decision.selected_index : null;
+            const shadow = decision.mode === 'shadow';
+            const reason = reasonCopy(decision.reason, copy);
+            const decisionMissing = declaredMissingSet(decision.missing_samples);
+            const decisionSamples = isFiniteNumber(decision.samples) ? decision.samples : null;
+            const noMetrics = candidates.length > 0 && candidates.every(candidate => {
+              const metrics = candidate.metrics ?? {};
+              return (
+                METRIC_KEYS.every(key => !isFiniteNumber(metrics[key])) &&
+                (!isFiniteNumber(metrics.samples) || metrics.samples <= 0)
+              );
+            });
+            const noFreshSamples =
+              decision.reason === 'no_sample' ||
+              decisionSamples === 0 ||
+              (decisionSamples === null && noMetrics);
+
+            const selectedCandidate = candidates.find(candidate =>
+              candidate.selected === true ||
+              (selectedIndex !== null && candidate.index === selectedIndex),
+            );
+
+            const scales: Record<MetricKey, number> = {
+              ttft_ms: maxMetric(candidates, 'ttft_ms'),
+              tokens_per_sec: maxMetric(candidates, 'tokens_per_sec'),
+              success_rate: 1,
+            };
+
+            return (
+              <li key={`${decision.alias}-${decisionIndex}`} className="min-w-0">
+                <details
+                  className="group min-w-0 rounded-lg border border-border bg-card text-card-foreground"
+                  data-mode={decision.mode}
+                >
+                  <summary className="flex min-h-11 cursor-pointer list-none items-start gap-2 rounded-lg px-3 py-2.5 outline-none transition-colors hover:bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 [&::-webkit-details-marker]:hidden">
+                    <ChevronRight
+                      size={16}
+                      aria-hidden="true"
+                      className="mt-0.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
+                    />
+                    <span className="min-w-0 flex-1 space-y-1">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="max-w-full break-words text-sm font-semibold">
+                          {decision.alias || '—'}
+                        </span>
+                        <ModeBadge mode={decision.mode} copy={copy} />
+                        <SignalBadge>{reason.label}</SignalBadge>
+                        <span className="inline-flex shrink-0 items-center rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground">
+                          {strategyLabel(decision.strategy, copy)}
+                        </span>
+                      </span>
+                      <span className="block break-words text-xs text-muted-foreground">
+                        {reason.description}
+                        {selectedCandidate?.model ? (
+                          <>
+                            {' '}
+                            <ArrowRight size={11} aria-hidden="true" className="inline align-middle" />{' '}
+                            <span className="font-medium text-foreground">
+                              {selectedCandidate.model}
+                            </span>
+                          </>
+                        ) : null}
+                        {shadow ? <> · {copy.shadowOnly}</> : null}
+                      </span>
+                    </span>
+                  </summary>
+
+                  <div className="min-w-0 space-y-3 border-t border-border px-3 py-3">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                      {decisionSamples !== null && (
+                        <span>
+                          {copy.decisionSamples}:{' '}
+                          <span className="tabular-nums text-foreground">{decisionSamples}</span>
+                        </span>
+                      )}
+                      {isFiniteNumber(decision.observed_at) && (
+                        <span>
+                          {copy.observedAt}:{' '}
+                          <time
+                            dateTime={new Date(decision.observed_at).toISOString()}
+                            className="tabular-nums text-foreground"
+                          >
+                            {formatObservedAt(decision.observed_at, lang)}
+                          </time>
+                        </span>
+                      )}
+                      {noFreshSamples && (
+                        <span className="inline-flex items-center gap-1">
+                          <AlertTriangle size={12} aria-hidden="true" />
+                          {copy.noFreshSamples}
+                        </span>
+                      )}
+                      {decisionMissing.size > 0 && (
+                        <span className="inline-flex flex-wrap items-center gap-1">
+                          <span>{copy.missingSamples}:</span>
+                          {[...decisionMissing].map(key => (
+                            <span
+                              key={key}
+                              className="rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] text-foreground"
+                            >
+                              {metricKeyLabel(key, copy)}
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </div>
+
+                    {decision.reason_text && (
+                      <div className="rounded-md border border-border bg-muted/20 px-2.5 py-2 text-xs">
+                        <span className="font-medium">{copy.serverDetail}: </span>
+                        <span className="break-words text-muted-foreground">{decision.reason_text}</span>
+                      </div>
+                    )}
+
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                        <h4 className="text-xs font-semibold">{copy.candidates}</h4>
+                        <span className="text-[11px] text-muted-foreground">{copy.metricHint}</span>
+                      </div>
+                      {candidates.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">{copy.noSample}</p>
+                      ) : (
+                        <ul className="space-y-2">
+                          {candidates.map((candidate, candidateIndex) => {
+                            const metrics = candidate.metrics ?? {};
+                            const declaredMissing = declaredMissingSet(candidate.missing_samples);
+                            const candidateSelected =
+                              candidate.selected === true ||
+                              (selectedIndex !== null && candidate.index === selectedIndex);
+                            const candidateActive =
+                              activeIndex !== null && candidate.index === activeIndex;
+                            const candidateShadow = candidate.shadow === true;
+
+                            const missingKeys = new Set<string>(declaredMissing);
+                            for (const key of METRIC_KEYS) {
+                              if (metricMissing(key, metrics, declaredMissing)) missingKeys.add(key);
+                            }
+                            if (!isFiniteNumber(metrics.samples) || metrics.samples <= 0) {
+                              missingKeys.add('samples');
+                            }
+
+                            const cells: Array<{
+                              key: CandidateMetricKey;
+                              value: number | null;
+                              valueText: string;
+                              fillPct: number | null;
+                              hint: string;
+                              direction: 'down' | 'up' | null;
+                            }> = [
+                              ...METRIC_KEYS.map(key => {
+                                const raw = metrics[key];
+                                const value = isFiniteNumber(raw) ? raw : null;
+                                const valueText = value === null
+                                  ? '—'
+                                  : key === 'ttft_ms'
+                                    ? formatTtft(value)
+                                    : key === 'tokens_per_sec'
+                                      ? formatTps(value)
+                                      : formatSuccessRate(value);
+                                const fillPct = value === null || scales[key] <= 0
+                                  ? null
+                                  : (value / scales[key]) * 100;
+                                return {
+                                  key,
+                                  value,
+                                  valueText,
+                                  fillPct,
+                                  hint: key === 'ttft_ms' ? copy.lowerIsBetter : copy.higherIsBetter,
+                                  direction: key === 'ttft_ms' ? 'down' as const : 'up' as const,
+                                };
+                              }),
+                              {
+                                key: 'samples' as const,
+                                value: isFiniteNumber(metrics.samples) && metrics.samples > 0
+                                  ? metrics.samples
+                                  : null,
+                                valueText: isFiniteNumber(metrics.samples) && metrics.samples > 0
+                                  ? formatCount(metrics.samples)
+                                  : '—',
+                                fillPct: null,
+                                hint: '',
+                                direction: null,
+                              },
+                            ];
+
+                            return (
+                              <li
+                                key={`${candidate.index}-${candidate.model}-${candidateIndex}`}
+                                className={cn(
+                                  'min-w-0 rounded-md border p-2.5',
+                                  candidateShadow
+                                    ? 'border-dashed border-muted-foreground/50 bg-muted/15'
+                                    : 'border-border bg-background/40',
+                                  candidateSelected && 'ring-1 ring-primary/30',
+                                )}
+                              >
+                                <div className="flex min-w-0 flex-wrap items-start justify-between gap-1.5">
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                      <span className="text-[11px] text-muted-foreground">
+                                        {copy.candidateN(candidate.index + 1)}
+                                      </span>
+                                      <span className="break-words text-sm font-medium">
+                                        {candidate.model || '—'}
+                                      </span>
+                                    </div>
+                                    {(candidate.account_alias || isFiniteNumber(candidate.account_id)) && (
+                                      <div className="break-words text-[11px] text-muted-foreground">
+                                        {candidate.account_alias}
+                                        {candidate.account_alias && isFiniteNumber(candidate.account_id) ? ' · ' : ''}
+                                        {isFiniteNumber(candidate.account_id) ? copy.account(candidate.account_id) : ''}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    {candidateActive && (
+                                      <SignalBadge>
+                                        <Activity size={11} aria-hidden="true" />
+                                        {copy.active}
+                                      </SignalBadge>
+                                    )}
+                                    {candidateSelected && (
+                                      <SignalBadge tone="accent">
+                                        <Check size={11} aria-hidden="true" />
+                                        {shadow ? copy.selectedShadow : copy.selectedLive}
+                                      </SignalBadge>
+                                    )}
+                                    {candidateShadow && (
+                                      <SignalBadge dashed>
+                                        <Eye size={11} aria-hidden="true" />
+                                        {copy.shadowCandidate}
+                                      </SignalBadge>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                                  {cells.map(cell => {
+                                    const missing = missingKeys.has(cell.key) || cell.value === null;
+                                    const label = metricKeyLabel(cell.key, copy);
+                                    return (
+                                      <MetricCell
+                                        key={cell.key}
+                                        label={label}
+                                        hint={cell.hint}
+                                        direction={cell.direction}
+                                        valueText={cell.valueText}
+                                        missing={missing}
+                                        noSampleText={copy.noSample}
+                                        fillPct={cell.value === null ? null : cell.fillPct}
+                                      />
+                                    );
+                                  })}
+                                </div>
+
+                                {missingKeys.size > 0 && (
+                                  <div className="mt-2 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                                    <AlertTriangle size={12} aria-hidden="true" className="shrink-0" />
+                                    <span>{copy.missingSamples}:</span>
+                                    {[...missingKeys].map(key => (
+                                      <span
+                                        key={key}
+                                        className="rounded border border-border bg-muted/40 px-1.5 py-0.5 text-foreground"
+                                      >
+                                        {metricKeyLabel(key, copy)}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                </details>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
