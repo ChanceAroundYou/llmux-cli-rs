@@ -73,7 +73,8 @@ fn anthropic_block_tokens(block: &Value) -> u64 {
         // 图片与文档的正文不是文本，按上限记；漏掉它们会显著低估
         // （Claude Code 贴一张截图就少算一千多 token）。
         // 刻意**不**按 base64 长度折算 —— 那是字节数，与 token 不成比例。
-        Some("image") | Some("document") => IMAGE_TOKENS,
+        Some("image") => crate::media::image_tokens(&block["source"]).unwrap_or(IMAGE_TOKENS),
+        Some("document") => IMAGE_TOKENS,
         _ => {
             let text = block["text"].as_str().map(estimate_text_tokens).unwrap_or(0);
             // 历史里的 thinking 块会被重新发回上游，别当成 0。

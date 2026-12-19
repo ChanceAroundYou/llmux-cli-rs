@@ -32,3 +32,4 @@ pub mod protocol;
 pub mod upstream_api;
 pub mod usage;
 pub mod usage_estimate;
+pub mod media;

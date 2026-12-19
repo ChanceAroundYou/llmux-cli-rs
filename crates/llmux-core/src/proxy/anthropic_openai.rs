@@ -131,9 +131,15 @@ pub fn anthropic_to_openai_request_with(
     }
 
     if let Some(arr) = body_obj.get("messages").and_then(Value::as_array) {
+        // Images extracted from `tool_result` blocks wait here (see
+        // `flush_result_images`): they must not separate the tool messages
+        // answering an assistant turn from each other, so they surface only
+        // when a non-tool message is about to be emitted — or at the end.
+        let mut pending_result_images: Vec<Value> = Vec::new();
         for msg in arr {
-            transform_anthropic_message(msg, &mut messages, add_cache_breakpoint);
+            transform_anthropic_message(msg, &mut messages, add_cache_breakpoint, &mut pending_result_images);
         }
+        flush_result_images(&mut messages, &mut pending_result_images);
     }
 
     let mut out = Map::new();
@@ -217,7 +223,18 @@ pub fn anthropic_to_openai_request_with(
 /// become standalone `role: "tool"` messages; the rest (text/image/tool_use/
 /// thinking) collapse into a single message carrying content parts, tool_calls,
 /// and message-level reasoning fields.
-fn transform_anthropic_message(msg: &Value, messages: &mut Vec<Value>, add_cache_breakpoint: bool) {
+///
+/// `pending_result_images` accumulates image parts extracted from `tool_result`
+/// content blocks (Claude Code packs screenshots there). They are surfaced by
+/// [`flush_result_images`] just before a non-tool message is emitted, so tool
+/// messages answering one assistant turn stay contiguous even when parallel
+/// results arrive in separate Anthropic messages.
+fn transform_anthropic_message(
+    msg: &Value,
+    messages: &mut Vec<Value>,
+    add_cache_breakpoint: bool,
+    pending_result_images: &mut Vec<Value>,
+) {
     let role = msg
         .get("role")
         .and_then(Value::as_str)
@@ -227,6 +244,10 @@ fn transform_anthropic_message(msg: &Value, messages: &mut Vec<Value>, add_cache
 
     match content {
         Some(Value::String(s)) => {
+            // Buffered tool-result images surface before this message too —
+            // a plain-string turn must not skip the flush (the array path
+            // flushes right before its combined message).
+            flush_result_images(messages, pending_result_images);
             messages.push(json!({ "role": role, "content": s }));
         }
         Some(Value::Array(blocks)) => {
@@ -288,11 +309,7 @@ fn transform_anthropic_message(msg: &Value, messages: &mut Vec<Value>, add_cache
                             .get("tool_use_id")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        let content_str = match block.get("content") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(v) => v.to_string(),
-                            None => String::new(),
-                        };
+                        let (content_str, images) = tool_result_content(block);
                         let tool_msg =
                             json!({ "role": "tool", "tool_call_id": tool_use_id, "content": content_str });
                         // `is_error` is Anthropic-only: OpenAI has no such flag and
@@ -302,6 +319,7 @@ fn transform_anthropic_message(msg: &Value, messages: &mut Vec<Value>, add_cache
                         // is already inside `content`, so dropping the flag loses
                         // nothing the model can use.
                         tool_results.push(tool_msg);
+                        pending_result_images.extend(images);
                     }
                     _ => {
                         // redacted_thinking and any future block types: ignore.
@@ -319,6 +337,11 @@ fn transform_anthropic_message(msg: &Value, messages: &mut Vec<Value>, add_cache
             let has_tools = !tool_calls.is_empty();
             let has_reasoning = reasoning_content.is_some();
             if has_parts || has_tools || has_reasoning {
+                // Buffered tool-result images surface right before the first
+                // non-tool message — never between two tool messages, so a
+                // later message's results answering the same assistant turn
+                // stay contiguous even when an earlier result carried an image.
+                flush_result_images(messages, pending_result_images);
                 let mut out_msg = Map::new();
                 out_msg.insert("role".to_string(), json!(role));
                 if has_parts {
@@ -379,6 +402,80 @@ fn image_block_to_url(block: &Value) -> Option<String> {
             .map(str::to_string),
         _ => None,
     }
+}
+
+/// Split a `tool_result` block's `content` into the string payload for the
+/// OpenAI tool message plus any image blocks found inside.
+///
+/// Claude Code packs screenshots and document reads into `tool_result` content
+/// arrays (text / image / document blocks). The old fallback stringified the
+/// whole array, embedding base64 payloads as literal JSON text in the tool
+/// message: tens of KB of noise per image, and the model reads base64
+/// gibberish instead of pixels. Text blocks are joined into the payload;
+/// images are returned separately for [`flush_result_images`] to surface as a
+/// follow-up user message (OpenAI tool content is a plain string — strict
+/// upstreams reject array content, same class of rejection as `is_error` /
+/// `cache_control`); documents get a named placeholder because Chat
+/// Completions has no document input channel.
+fn tool_result_content(block: &Value) -> (String, Vec<Value>) {
+    let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<Value> = Vec::new();
+    match block.get("content") {
+        Some(Value::String(s)) => return (s.clone(), images),
+        Some(Value::Array(blocks)) => {
+            for b in blocks {
+                match b.get("type").and_then(Value::as_str).unwrap_or_default() {
+                    "text" => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            texts.push(t.to_string());
+                        }
+                    }
+                    "image" => {
+                        if let Some(url) = image_block_to_url(b) {
+                            images.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                        }
+                    }
+                    "document" => {
+                        // Name what was withheld so the model knows a document
+                        // arrived, without the base64 payload.
+                        let media = b
+                            .get("source")
+                            .and_then(|s| s.get("media_type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream");
+                        match b.get("title").and_then(Value::as_str) {
+                            Some(title) => texts.push(format!(
+                                "[document \"{title}\" ({media}) omitted: not transcribable on this route]"
+                            )),
+                            None => texts.push(format!(
+                                "[document ({media}) omitted: not transcribable on this route]"
+                            )),
+                        }
+                    }
+                    _ => {
+                        // Unknown block types are skipped, never stringified.
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (texts.join("\n"), images)
+}
+
+/// Surface buffered tool-result images as one standalone `user` message.
+///
+/// Buffering (rather than emitting inline at the `tool_result`) keeps parallel
+/// tool results contiguous: a later message's tool messages are never
+/// separated from the assistant `tool_calls` they answer by an image turn.
+fn flush_result_images(messages: &mut Vec<Value>, pending: &mut Vec<Value>) {
+    if pending.is_empty() {
+        return;
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": Value::Array(std::mem::take(pending)),
+    }));
 }
 
 /// Anthropic tools → OpenAI `type: "function"` array.
@@ -1660,7 +1757,7 @@ mod tests {
             ]
         });
         let mut out = Vec::new();
-        transform_anthropic_message(&msg, &mut out, true);
+        transform_anthropic_message(&msg, &mut out, true, &mut Vec::new());
         let parts = out[0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
         for p in parts {
@@ -1677,7 +1774,7 @@ mod tests {
             "content": [{"type": "text", "text": "hi"}]
         });
         let mut out = Vec::new();
-        transform_anthropic_message(&msg, &mut out, true);
+        transform_anthropic_message(&msg, &mut out, true, &mut Vec::new());
         assert!(out[0]["content"].is_array(), "带 marker 的 text 不得扁平化成字符串");
         assert_eq!(
             out[0]["content"][0]["prompt_cache_breakpoint"],
@@ -1746,5 +1843,230 @@ mod tests {
         let text = content.to_string();
         assert!(!text.contains("billing-header"), "billing header survived: {text}");
         assert!(text.contains("keep me"));
+    }
+
+    // --- tool_result content blocks (Claude Code images / documents) --------
+
+    /// A `tool_result` whose content is an array with text + image: the text
+    /// becomes the tool message payload, the image surfaces as an `image_url`
+    /// part in a follow-up user message. The base64 payload must never appear
+    /// as literal text (the old fallback stringified whole block arrays).
+    #[test]
+    fn tool_result_image_becomes_image_part_not_base64_text() {
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_img", "name": "Read", "input": {}}
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_img",
+                    "content": [
+                        {"type": "text", "text": "screenshot of the terminal"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+                    ]
+                }]}
+            ]
+        });
+        let req = anthropic_to_openai_request(&body, "t").unwrap();
+        let msgs = req["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "assistant + tool + image user message: {msgs:?}");
+
+        assert_eq!(msgs[0]["role"], json!("assistant"));
+        assert_eq!(msgs[1]["role"], json!("tool"));
+        assert_eq!(msgs[1]["tool_call_id"], json!("toolu_img"));
+        assert_eq!(msgs[1]["content"], json!("screenshot of the terminal"));
+        let payload = msgs[1]["content"].as_str().unwrap().to_string();
+        assert!(!payload.contains("QUJD"), "base64 leaked into tool text: {payload}");
+        assert!(!payload.contains("image"), "block JSON leaked into tool text: {payload}");
+
+        assert_eq!(msgs[2]["role"], json!("user"));
+        let parts = msgs[2]["content"].as_array().expect("image message carries parts");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["type"], json!("image_url"));
+        assert_eq!(parts[0]["image_url"]["url"], json!("data:image/png;base64,QUJD"));
+    }
+
+    /// Parallel tool calls whose results arrive in SEPARATE Anthropic user
+    /// messages keep their order and ids, and an image in the first result
+    /// must not separate the two tool messages from each other.
+    #[test]
+    fn parallel_tool_results_across_messages_stay_contiguous_and_ordered() {
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "call_1", "name": "A", "input": {}},
+                    {"type": "tool_use", "id": "call_2", "name": "B", "input": {}}
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "first"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "REFG"}}
+                    ]
+                }]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_2",
+                    "content": "second"
+                }]}
+            ]
+        });
+        let req = anthropic_to_openai_request(&body, "t").unwrap();
+        let msgs = req["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "assistant + 2 tools + image: {msgs:?}");
+
+        assert_eq!(msgs[0]["role"], json!("assistant"));
+        assert_eq!(msgs[1]["role"], json!("tool"));
+        assert_eq!(msgs[1]["tool_call_id"], json!("call_1"));
+        assert_eq!(msgs[1]["content"], json!("first"));
+        assert_eq!(msgs[2]["role"], json!("tool"));
+        assert_eq!(msgs[2]["tool_call_id"], json!("call_2"));
+        assert_eq!(msgs[2]["content"], json!("second"));
+        assert_eq!(msgs[3]["role"], json!("user"));
+        assert_eq!(msgs[3]["content"][0]["image_url"]["url"], json!("data:image/jpeg;base64,REFG"));
+    }
+
+    /// Parallel results in ONE message keep block order and ids.
+    #[test]
+    fn parallel_tool_results_in_one_message_keep_block_order() {
+        let msg = json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call_2", "content": "b contents"},
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "a contents"}
+            ]
+        });
+        let mut out = Vec::new();
+        transform_anthropic_message(&msg, &mut out, false, &mut Vec::new());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], json!({"role": "tool", "tool_call_id": "call_2", "content": "b contents"}));
+        assert_eq!(out[1], json!({"role": "tool", "tool_call_id": "call_1", "content": "a contents"}));
+    }
+
+    /// A document block gets a named placeholder — no base64 payload, since
+    /// Chat Completions has no document input channel.
+    #[test]
+    fn tool_result_document_becomes_placeholder_without_payload() {
+        let msg = json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_doc",
+                "content": [
+                    {"type": "text", "text": "before"},
+                    {"type": "document", "title": "Report Q3",
+                     "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0"}}
+                ]
+            }]
+        });
+        let mut out = Vec::new();
+        transform_anthropic_message(&msg, &mut out, false, &mut Vec::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["role"], json!("tool"));
+        assert_eq!(out[0]["tool_call_id"], json!("toolu_doc"));
+        let content = out[0]["content"].as_str().unwrap().to_string();
+        assert!(content.contains("before"), "text block lost: {content}");
+        assert!(content.contains("Report Q3"), "document title lost: {content}");
+        assert!(content.contains("application/pdf"), "media type lost: {content}");
+        assert!(content.contains("omitted"), "no omission marker: {content}");
+        assert!(!content.contains("JVBERi0"), "base64 payload leaked: {content}");
+    }
+
+    /// A string `content` passes through unchanged — the regression guard for
+    /// the pre-existing shape.
+    #[test]
+    fn string_tool_result_content_passes_through() {
+        let msg = json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_x", "content": "done\n"}
+            ]
+        });
+        let mut out = Vec::new();
+        transform_anthropic_message(&msg, &mut out, false, &mut Vec::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], json!({"role": "tool", "tool_call_id": "toolu_x", "content": "done\n"}));
+    }
+
+    /// Unknown block types and malformed sources are skipped, never
+    /// stringified into the tool payload.
+    #[test]
+    fn unknown_tool_result_blocks_are_skipped_not_stringified() {
+        let msg = json!({
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_u", "content": [
+                    {"type": "mystery", "blob": "xyz"},
+                    {"type": "image", "source": {"type": "ftp", "url": "ftp://x/y.png"}}
+                ]}
+            ]
+        });
+        let mut out = Vec::new();
+        transform_anthropic_message(&msg, &mut out, false, &mut Vec::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["role"], json!("tool"));
+        assert_eq!(out[0]["content"], json!(""), "unknown blocks must not leak into text");
+    }
+
+    /// A plain string user message after a buffered image triggers the flush
+    /// (image surfaces before the string message): the flush must not depend
+    /// on the triggering message carrying content parts.
+    #[test]
+    fn string_message_after_buffered_image_triggers_flush() {
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "call_1", "name": "A", "input": {}}
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+                    ]
+                }]},
+                {"role": "user", "content": "continue"}
+            ]
+        });
+        let req = anthropic_to_openai_request(&body, "t").unwrap();
+        let msgs = req["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "assistant + tool + image + string: {msgs:?}");
+        assert_eq!(msgs[1]["role"], json!("tool"));
+        assert_eq!(msgs[1]["tool_call_id"], json!("call_1"));
+        assert_eq!(msgs[1]["content"], json!(""));
+        assert_eq!(msgs[2]["role"], json!("user"));
+        assert_eq!(msgs[2]["content"][0]["image_url"]["url"], json!("data:image/png;base64,QUJD"));
+        assert_eq!(msgs[3]["role"], json!("user"));
+        assert_eq!(msgs[3]["content"], json!("continue"));
+    }
+
+    /// A url-source image in a tool_result surfaces as a plain image_url.
+    #[test]
+    fn tool_result_url_image_surfaces_as_plain_url() {
+        let msg = json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_url",
+                "content": [
+                    {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}}
+                ]
+            }]
+        });
+        let mut out = Vec::new();
+        let mut pending = Vec::new();
+        transform_anthropic_message(&msg, &mut out, false, &mut pending);
+        // No combined message follows, so the image stays buffered until flush.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["content"], json!(""));
+        flush_result_images(&mut out, &mut pending);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1]["role"], json!("user"));
+        assert_eq!(out[1]["content"][0]["image_url"]["url"], json!("https://x/y.png"));
     }
 }
