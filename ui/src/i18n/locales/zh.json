@@ -404,9 +404,15 @@
       "health": "健康"
     },
     "addMenu": {
-      "label": "新增",
-      "aliasHint": "绑定账户，或重定向到模型或其他路由。",
-      "aggregateHint": "配置候选优先级、故障转移和分流。"
+      "label": "新增路由",
+      "strategy": "路由策略",
+      "direct": "指定目标",
+      "directHint": "绑定账户和模型，或转发到已有路由。",
+      "fallback": "故障转移",
+      "fallbackHint": "按优先级尝试候选，当前候选失败时切换。",
+      "adaptive": "自适应分流",
+      "adaptiveHint": "主候选变慢时，将部分请求分给备用候选。可设置分流上限。",
+      "next": "配置目标"
     },
     "pagination": {
       "prev": "上一页",

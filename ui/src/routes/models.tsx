@@ -657,7 +657,7 @@ export default function Models() {
     setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
   };
 
-  const openAggregateModal = (agg?: any) => {
+  const openAggregateModal = (agg?: any, alias = '', adaptiveSplit = false) => {
     setAggregateFormNotice(null);
     if (agg) {
       setEditingAggregateId(agg.id);
@@ -675,7 +675,7 @@ export default function Models() {
       setAggregateForm({ alias: agg.alias, downstreamMode: normalizeMode((agg as any).upstream_api), candidates: candidates.length ? candidates : [{ account_id: '', model: '' }], firstByteTimeoutSecs: (agg as any).first_byte_timeout_secs ?? '', adaptiveSplit: !!(agg as any).adaptive_split, adaptiveMaxSpillPct: (agg as any).adaptive_max_spill_pct ?? 50 });
     } else {
       setEditingAggregateId(null);
-      setAggregateForm({ alias: '', downstreamMode: 'default', candidates: [{ account_id: '', model: '' }], firstByteTimeoutSecs: '', adaptiveSplit: false, adaptiveMaxSpillPct: 50 });
+      setAggregateForm({ alias, downstreamMode: 'default', candidates: [{ account_id: '', model: '' }], firstByteTimeoutSecs: '', adaptiveSplit, adaptiveMaxSpillPct: 50 });
     }
     setIsAggregateModalOpen(true);
   };
@@ -791,13 +791,13 @@ export default function Models() {
         </div>
         <div className="flex items-center gap-2">
           <AddMenu
-            onCreateAlias={() => {
+            onCreateAlias={(alias) => {
               setEditingAliasId(null);
               setAliasModeNotice(null);
-              setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
+              setAliasForm({ alias, target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
               setIsModalOpen(true);
             }}
-            onCreateAggregate={() => openAggregateModal()}
+            onCreateAggregate={(alias, adaptive) => openAggregateModal(undefined, alias, adaptive)}
           />
           <Button
             variant="outline"
