@@ -61,11 +61,14 @@ fn to_responses_tools(tools: &Value) -> Value {
 }
 
 fn to_responses_tool_choice(tool_choice: &Value) -> Value {
-    // Console Go's Responses endpoint currently accepts only "auto". Keep
-    // tools available rather than sending an unsupported forced-choice form.
-    match tool_choice {
-        Value::String(choice) if choice == "auto" => tool_choice.clone(),
-        _ => json!("auto"),
+    // Never silently relax a caller constraint for an auto-only upstream.
+    match tool_choice.get("type").and_then(Value::as_str) {
+        Some("any") => json!("required"),
+        Some("none" | "auto") => tool_choice["type"].clone(),
+        Some("tool") => json!({"type":"function", "name":tool_choice["name"]}),
+        Some("function") if tool_choice["function"]["name"].is_string() =>
+            json!({"type":"function", "name":tool_choice["function"]["name"]}),
+        _ => tool_choice.clone(),
     }
 }
 
@@ -80,6 +83,7 @@ fn function_call_item(call_id: &str, name: &str, arguments: Value) -> Value {
 
 fn function_call_output_item(call_id: &str, output: Value) -> Value {
     let output = match output {
+        Value::Array(ref parts) if parts.iter().any(|p| p["type"] == "image") => to_responses_content(&output),
         Value::String(_) => output,
         other => Value::String(other.to_string()),
     };
@@ -136,6 +140,15 @@ fn to_responses_content(content: &Value) -> Value {
                         Some("text") | Some("input_text") => part
                             .get("text")
                             .map(|text| json!({"type": "input_text", "text": text})),
+                        Some("image") => {
+                            let src = part.get("source")?;
+                            let url = match src.get("type")?.as_str()? {
+                                "base64" => format!("data:{};base64,{}", src.get("media_type")?.as_str()?, src.get("data")?.as_str()?),
+                                "url" => src.get("url")?.as_str()?.to_owned(),
+                                _ => return None,
+                            };
+                            Some(json!({"type":"input_image", "image_url":url}))
+                        }
                         Some("image_url") => {
                             let image = part.get("image_url")?;
                             let url = image.get("url")?;
@@ -330,6 +343,9 @@ pub fn anthropic_to_responses(anth_body: &Value, resolved_model: &str) -> Value 
         out.insert("tools".to_string(), to_responses_tools(tools));
     }
     if let Some(tool_choice) = anth_body.get("tool_choice") {
+        if tool_choice["disable_parallel_tool_use"] == true {
+            out.insert("parallel_tool_calls".into(), json!(false));
+        }
         out.insert("tool_choice".to_string(), to_responses_tool_choice(tool_choice));
     }
     if let Some(thinking) = anth_body.get("thinking") {
@@ -452,6 +468,10 @@ pub fn responses_failure(resp: &Value) -> Option<String> {
     })
 }
 
+fn token_limit_reached(resp: &Value) -> bool {
+    resp["status"] == "incomplete" && resp["incomplete_details"]["reason"] == "max_output_tokens"
+}
+
 pub fn responses_to_anthropic(resp: &Value, model: &str) -> Value {
     let text = extract_responses_text(resp);
     let calls = extract_responses_function_calls(resp);
@@ -479,7 +499,7 @@ pub fn responses_to_anthropic(resp: &Value, model: &str) -> Value {
         "role": "assistant",
         "model": model,
         "content": content,
-        "stop_reason": if calls.is_empty() { "end_turn" } else { "tool_use" },
+        "stop_reason": if token_limit_reached(resp) { "max_tokens" } else if calls.is_empty() { "end_turn" } else { "tool_use" },
         "stop_sequence": null,
         "usage": {"input_tokens": input, "output_tokens": output, "cache_read_input_tokens": cache_read, "cache_creation_input_tokens": cache_create},
     })
@@ -501,7 +521,7 @@ pub fn responses_to_chat(resp: &Value, model: &str) -> Value {
         "object": "chat.completion",
         "created": resp.get("created").cloned().unwrap_or(json!(0)),
         "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": if message.get("tool_calls").is_some() { "tool_calls" } else { "stop" }}],
+        "choices": [{"index": 0, "message": message, "finish_reason": if token_limit_reached(resp) { "length" } else if message.get("tool_calls").is_some() { "tool_calls" } else { "stop" }}],
         "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
     })
 }
@@ -841,8 +861,12 @@ pub fn chat_resp_to_responses_resp(chat: &Value, model: &str, custom_tools: &Has
             ));
         }
     }
+    let incomplete = chat["choices"][0]["finish_reason"] == "length";
+    if incomplete {
+        for item in &mut output { item["status"] = json!("incomplete"); }
+    }
     let usage = &chat["usage"];
-    json!({
+    let mut response = json!({
         "id": chat.get("id").cloned().unwrap_or_else(|| json!(format!("resp_{}", uuid_simple()))),
         "object": "response",
         "model": model,
@@ -852,7 +876,12 @@ pub fn chat_resp_to_responses_resp(chat: &Value, model: &str, custom_tools: &Has
             "input_tokens": usage["prompt_tokens"].as_i64().unwrap_or(0),
             "output_tokens": usage["completion_tokens"].as_i64().unwrap_or(0),
         },
-    })
+    });
+    if incomplete {
+        response["status"] = json!("incomplete");
+        response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+    }
+    response
 }
 
 /// responses request body → anthropic messages request body. Anthropic
@@ -3073,7 +3102,7 @@ mod tests {
         assert_eq!(translated["tools"][0]["name"], "calculator");
         assert_eq!(translated["tools"][0]["strict"], false);
         assert!(translated["tools"][0].get("function").is_none());
-        assert_eq!(translated["tool_choice"], "auto");
+        assert_eq!(translated["tool_choice"], json!({"type":"function","name":"calculator"}));
     }
 
     #[test]
@@ -3089,7 +3118,7 @@ mod tests {
         assert_eq!(translated["tools"][0]["name"], "calculator");
         assert_eq!(translated["tools"][0]["parameters"], json!({"type": "object"}));
         assert_eq!(translated["tools"][0]["strict"], false);
-        assert_eq!(translated["tool_choice"], "auto");
+        assert_eq!(translated["tool_choice"], json!({"type":"function","name":"calculator"}));
     }
 
     #[test]
