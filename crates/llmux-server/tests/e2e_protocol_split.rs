@@ -2216,3 +2216,77 @@ async fn e2e_ordinary_alias_pointing_at_an_aggregate_alias_all_ingresses() {
         assert_ingress_stream(ingress, &raw);
     }
 }
+
+#[tokio::test]
+async fn codex_custom_exec_via_default_qwen_aggregate() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_a = format!("http://{}", listener.local_addr().unwrap());
+    let mock = axum::Router::new()
+        .route("/responses", axum::routing::post(|| async { axum::Json(responses_body("native")) }))
+        .route("/chat/completions", axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            if body.get("tools").is_none() { return axum::Json(chat_completion_body("probe")).into_response(); }
+            let f = &body["tools"][0]["function"];
+            assert_eq!(f["name"], "exec");
+            assert_eq!(f["parameters"]["required"], json!(["input"]));
+            let args = if body["messages"][0]["content"] == "bad" {
+                json!({"cmd":"not-js"})
+            } else { json!({"input":"const n = 1;"}) };
+            let call = json!({"index":0,"id":"call_test","type":"function","function":{"name":"exec","arguments":args.to_string()}});
+            let msg = json!({"role":"assistant","tool_calls":[call]});
+            if body["stream"] == true {
+                let chunk = json!({"choices":[{"delta":msg,"finish_reason":"tool_calls"}]});
+                return sse_response(format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+            }
+            axum::Json(json!({"choices":[{"message":msg,"finish_reason":"tool_calls"}]})).into_response()
+        }));
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
+        .bind("e2e-redir-agg").bind("sk-redir-agg").bind("*")
+        .execute(&state.pool).await.unwrap();
+    let cookie = login(app.clone()).await;
+
+    let account = create_test_account(app.clone(), &cookie, json!({
+        "alias": "redir-agg-acct",
+        "provider_id": "openai",
+        "api_key": "sk-mock",
+        "base_url": upstream_a,
+        "chat_endpoint": upstream_a,
+        "responses_endpoint": null,
+        "messages_endpoint": upstream_a,
+        "anthropic_base_url": upstream_a,
+        "default_protocol": "chat",
+        "skip_validation": true,
+    })).await;
+    let (status, _) = api_post(app.clone(), &cookie, "/api/aggregate-aliases", json!({
+        "alias":"redir-agg-target", "candidates":[{"account_id":account,"model":"Qwen4-35B-A3B"}],
+        "upstream_api":"default"
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 重定向写法：不绑账户、不指 provider，target_model 就是那条聚合别名
+    let (status, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
+        "alias": "to-agg",
+        "target_model": "redir-agg-target",
+        "upstream_api": "chat",
+    })).await;
+    assert_eq!(status, StatusCode::OK, "redirect alias: {body:?}");
+
+    for (stream, text) in [(false,"ok"),(true,"ok"),(true,"bad"),(false,"bad")] {
+        let request = json!({"model":"to-agg","stream":stream,"input":[
+            {"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]},
+            {"role":"user","content":text}
+        ]});
+        let (status, _, raw) = v1_post(app.clone(), "sk-redir-agg", "/v1/responses", request).await;
+        if text == "ok" {
+            assert_eq!(status, StatusCode::OK, "{raw}");
+            assert!(raw.contains("custom_tool_call") && raw.contains("call_test") && raw.contains("const n = 1;"), "{raw}");
+            if stream { assert!(raw.contains("response.completed")); }
+        } else {
+            assert!(!raw.contains("not-js") && !raw.contains("response.completed"), "{raw}");
+            if stream { assert!(raw.contains("response.failed"), "{raw}"); }
+            else { assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}"); }
+        }
+    }
+}

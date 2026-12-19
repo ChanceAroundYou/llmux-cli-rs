@@ -456,7 +456,7 @@ pub(crate) async fn dispatch_with_conversion(
             continue;
         }
         // Per-account target computation (Task 6): routing decision table.
-        let target = target_protocol(ingress, mode, &account);
+        let target = tool_aware_target(ingress, mode, account, &model_name, &custom_tools);
         // Guard: a forced mode (or unsupported-ingress fallback) may target a
         // protocol this account doesn't serve — skip it instead of falling
         // through to build_passthrough's api.openai.com fallback URL.
@@ -862,6 +862,13 @@ pub(crate) async fn dispatch_with_conversion(
                     continue;
                 }
             };
+            if matches!(back, Back::ResponsesFromChat) {
+                if let Some(reason) = llmux_core::proxy::responses::responses_failure(&payload) {
+                    last_error = Some(reason);
+                    failed_candidates += 1;
+                    continue;
+                }
+            }
             let (prompt_tokens, completion_tokens, cache_read, cache_create) = usage_tuple;
             let latency_ms = start.elapsed().as_millis() as i64;
             let mut payload = payload;
@@ -987,6 +994,13 @@ pub(crate) async fn dispatch_with_conversion(
                     }
                 };
                 let resp_body = chat_resp_to_responses_resp(&data, &model_name, &custom_tools);
+                if matches!(back, Back::ResponsesFromChat) {
+                    if let Some(reason) = llmux_core::proxy::responses::responses_failure(&resp_body) {
+                        last_error = Some(reason);
+                        failed_candidates += 1;
+                        continue;
+                    }
+                }
                 let (raw_prompt, completion_tokens) = adapters::usage_from_openai_response_body(&data);
                 let (cache_read, _) = cache_usage_from_openai(&data["usage"]);
                 let prompt_tokens = (raw_prompt - cache_read).max(0);
@@ -1403,6 +1417,23 @@ fn responses_body_shape(body: &Value) -> String {
     )
 }
 
+// A base URL alone counts as Responses support for ordinary requests. Qwen4's
+// compatibility endpoint accepts Codex payloads but returns function_call for
+// raw custom tools. Use the typed Chat bridge only on implicit Chat accounts.
+fn tool_aware_target(ingress: Protocol, mode: DownstreamMode, account: &adapters::Account,
+                     model: &str, custom: &HashSet<String>) -> Protocol {
+    let target = target_protocol(ingress, mode, account);
+    if ingress == Protocol::Responses && target == Protocol::Responses
+        && mode == DownstreamMode::Default && !custom.is_empty()
+        && model.rsplit('/').next().is_some_and(|m| m.eq_ignore_ascii_case("Qwen4-35B-A3B"))
+        && account.category != "codex" && account.responses_endpoint.as_deref().unwrap_or("").is_empty()
+        && default_protocol_for(account) == Protocol::Chat
+        && llmux_core::protocol::supports(account, Protocol::Chat) {
+        return Protocol::Chat;
+    }
+    target
+}
+
 /// Unified aggregate dispatch with per-candidate target computation (Task 6).
 /// Handles ingress Chat or Messages routed to the Responses upstream (computing
 /// the target protocol per candidate), back-translating responses→chat or
@@ -1621,7 +1652,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             }
         }
         // Per-candidate target computation (Task 6).
-        let mut target = target_protocol(ingress, mode, &account);
+        let mut target = tool_aware_target(ingress, mode, &account, &cand.model, &custom_tools);
         if !llmux_core::protocol::supports(&account, target) {
             crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Candidate {} account {} does not support {:?} target", i, cand.account_id, target));
             failed_candidates += 1;
@@ -2010,6 +2041,14 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             continue;
         }
         let (converted, pt, ct, cr, cc) = back_convert_non_streaming(back, &data, &cand.model, &custom_tools);
+        if matches!(back, Back::ResponsesFromChat) {
+            if let Some(reason) = llmux_core::proxy::responses::responses_failure(&converted) {
+                last_error = Some(reason);
+                failed_candidates += 1;
+                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                continue;
+            }
+        }
         let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&cand_effective_model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(body.to_string()), Some(converted.to_string()), Some(latency_ms), false, UsageAttribution::current());
         provider_request.effort.record_success();
@@ -4609,6 +4648,26 @@ mod tests {
     /// Regression: `default` mode used to bypass `target_protocol`, so codex
     /// candidates got `/backend-api/codex/chat/completions` (404). Every ingress
     /// must force Responses and hit the codex Responses URL.
+    #[test]
+    fn implicit_qwen_bridge_respects_explicit_protocol_and_tool_kind() {
+        let mut a = test_account("custom");
+        a.base_url = Some("http://localhost".into());
+        a.default_protocol = Some("chat".into());
+        a.responses_endpoint = None;
+        let custom = std::collections::HashSet::from(["exec".to_owned()]);
+        let qwen = "Qwen4-35B-A3B";
+        let route = |a: &Account, mode, model: &str, tools: &std::collections::HashSet<String>| {
+            super::tool_aware_target(Protocol::Responses, mode, a, model, tools)
+        };
+        let auto = DownstreamMode::Default;
+        assert_eq!(route(&a, auto, qwen, &custom), Protocol::Chat);
+        assert_eq!(route(&a, auto, qwen, &Default::default()), Protocol::Responses);
+        assert_eq!(route(&a, auto, "another-model", &custom), Protocol::Responses);
+        assert_eq!(route(&a, DownstreamMode::Responses, qwen, &custom), Protocol::Responses);
+        a.responses_endpoint = Some("http://localhost/v1".into());
+        assert_eq!(route(&a, auto, qwen, &custom), Protocol::Responses);
+    }
+
     #[test]
     fn default_codex_account_targets_codex_responses_for_every_ingress() {
         let account = test_account("codex");

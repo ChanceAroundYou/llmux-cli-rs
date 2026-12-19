@@ -562,8 +562,9 @@ fn push_chat_tool(tool: &Value, out: &mut FlattenedTools, seen: &mut HashSet<Str
     let parameters = if is_custom {
         json!({
             "type": "object",
-            "properties": {"input": {"type": "string", "description": "Raw tool input"}},
+            "properties": {"input": {"type": "string", "description": "Raw tool input as described by the tool. Use only this input field, never cmd or commands."}},
             "required": ["input"],
+            "additionalProperties": false,
         })
     } else {
         tool.get("parameters").cloned().unwrap_or(json!({}))
@@ -777,6 +778,14 @@ fn stringify_output(v: Value) -> String {
     }
 }
 
+const INVALID_CUSTOM_ARGS: &str = "Invalid custom tool call: expected a call id and exactly one string field `input`";
+
+fn valid_custom_call(id: &str, arguments: &str) -> bool {
+    !id.is_empty() && serde_json::from_str::<Value>(arguments).is_ok_and(|args| {
+        args.as_object().is_some_and(|o| o.len() == 1 && args["input"].is_string())
+    })
+}
+
 /// Extract the raw input of a custom tool call from the chat-side arguments
 /// object (`{"input": "<raw text>"}`). Falls back to the raw arguments string
 /// when the upstream did not wrap it — Codex's handlers need the original text,
@@ -812,6 +821,10 @@ pub fn chat_resp_to_responses_resp(chat: &Value, model: &str, custom_tools: &Has
         let name = c["function"]["name"].as_str().unwrap_or_default();
         let arguments = c["function"]["arguments"].as_str().unwrap_or("{}");
         if custom_tools.contains(name) {
+            if !valid_custom_call(call_id, arguments) {
+                return json!({"object":"response","status":"failed","model":model,"output":[],
+                    "error":{"code":"invalid_tool_arguments","message":INVALID_CUSTOM_ARGS}});
+            }
             output.push(json!({
                 "type": "custom_tool_call",
                 "id": format!("ctc_{}", uuid_simple()),
@@ -1943,6 +1956,13 @@ impl ChatToResponsesConverter {
         self.finished = true;
         let mut out = Vec::new();
         self.start(&mut out);
+        // Validate the entire batch before any custom input delta or done item.
+        if self.items.iter().any(|item| item.kind == OutputItemKind::CustomToolCall
+                && !valid_custom_call(&item.call_id, &item.arguments))
+            || self.pending_calls.values().any(|(_, name, _)| self.custom_tools.contains(name)) {
+            self.fail(INVALID_CUSTOM_ARGS, &mut out);
+            return out;
+        }
         // Drop incomplete tool identities: a function_call without id/name is
         // not addressable downstream (same rule as the other converters).
         let dropped: Vec<usize> = self
@@ -3431,6 +3451,22 @@ mod tests {
         assert_eq!(output[0]["input"], json!("console.log(1)"));
         assert_eq!(output[1]["type"], json!("function_call"));
         assert_eq!(output[1]["arguments"], json!("{\"ms\":5}"));
+    }
+
+    #[test]
+    fn custom_envelope_is_scoped_to_the_declared_kind() {
+        let custom = responses_custom_tool_names(&codex_responses_body());
+        let ordinary = responses_custom_tool_names(&json!({"tools":[{"type":"function","name":"exec"}]}));
+        for args in [r#"{"cmd":"x"}"#, r#"{"input":12}"#, r#"{"input":"x","cmd":"y"}"#, "raw"] {
+            let chat = json!({"choices":[{"message":{"tool_calls":[{"id":"c","function":{
+                "name":"exec","arguments":args
+            }}]}}]});
+            let failed = chat_resp_to_responses_resp(&chat, "m", &custom);
+            assert!(responses_failure(&failed).is_some());
+            assert_eq!(failed["output"], json!([]));
+            let plain = chat_resp_to_responses_resp(&chat, "m", &ordinary);
+            assert_eq!(plain["output"][0]["type"], "function_call");
+        }
     }
 
     #[test]
