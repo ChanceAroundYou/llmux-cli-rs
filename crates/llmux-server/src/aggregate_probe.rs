@@ -312,7 +312,7 @@ async fn probe_round(
 
     let mut futs = Vec::new();
     for idx in evaluation_range(candidates.len()) {
-        if retired.contains(candidates[idx].account_id, &candidates[idx].model) {
+        if candidates[idx].stale_source || !retired.routable(candidates[idx].account_id, &candidates[idx].model) {
             deferred += 1;
             continue;
         }
@@ -615,13 +615,15 @@ mod tests {
         let pool = llmux_core::db::connect_sqlite("sqlite::memory:").await.unwrap();
         llmux_core::db::init_db(&pool).await.unwrap();
         let mut candidates = Vec::new();
-        for (category, model) in [("dots", "m"), ("zen", "old-free"), ("zen", "paid")] {
+        for (category, model) in [("dots", "m"), ("zen", "old-free"), ("zen", "paid"), ("custom", "disabled"), ("custom", "missing")] {
             let account_id = sqlx::query("INSERT INTO accounts (alias, provider_id, api_key, category) VALUES (?, 'p', '', ?)")
                 .bind(model).bind(category).execute(&pool).await.unwrap().last_insert_rowid();
             sqlx::query("INSERT INTO usage_logs (timestamp, account_id, provider_id, model, latency_ms, success, is_test) VALUES (?, ?, 'p', ?, 100, 1, 0)")
                 .bind(now_ms()).bind(account_id).bind(model).execute(&pool).await.unwrap();
             candidates.push(AggregateCandidate { account_id, model: model.into(), ..Default::default() });
         }
+        sqlx::query("UPDATE accounts SET is_active=0 WHERE alias='disabled'").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE accounts SET id=id+100 WHERE alias='missing'").execute(&pool).await.unwrap();
         let retired = crate::routes::models::RetiredTargets::load(&pool).await.unwrap();
         let outcome = probe_round("legacy", &candidates, 0, chat_mode(), &pool, "key", trust_ms(), &retired).await;
         assert_eq!(outcome.alive, [2]);
@@ -872,7 +874,14 @@ mod tests {
             .await
             .unwrap();
 
-        // 账户 99 不存在 → 每个候选都探不出去（真发过请求 = 有证据）→ 记为失败。
+        // Use a real local 503: an absent account is not evidence of a failed probe.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        sqlx::query("INSERT INTO accounts(id,alias,provider_id,api_key,base_url) VALUES (99,'mock','custom',?,?)")
+            .bind(llmux_core::crypto::encrypt_api_key("mock", "key").unwrap()).bind(url)
+            .execute(&pool).await.unwrap();
         let router = Arc::new(Mutex::new(AggregateRouter::default()));
         for round in 0..3 {
             // 每轮之间把别名退避复位到「已到期」，模拟后台按周期反复跑到这一轮。

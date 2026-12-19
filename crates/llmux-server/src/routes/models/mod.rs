@@ -12,7 +12,7 @@ pub mod verify;
 /// candidates can be skipped before scheduling work without changing indices.
 #[derive(Default)]
 pub(crate) struct RetiredTargets {
-    policies: std::collections::HashMap<i64, llmux_core::adapters::Retirement>,
+    policies: std::collections::HashMap<i64, (bool, llmux_core::adapters::Retirement)>,
     providers: std::collections::HashMap<String, Vec<i64>>,
     pub(crate) aliases: std::collections::HashMap<String, i64>,
 }
@@ -32,9 +32,10 @@ impl RetiredTargets {
         let mut targets = Self::default();
         for row in rows {
             let id = row.try_get("id")?;
-            targets.policies.insert(id, retirement(&row));
+            let active = row.try_get::<i64, _>("is_active")? == 1;
+            targets.policies.insert(id, (active, retirement(&row)));
             targets.aliases.insert(row.try_get("alias")?, id);
-            if row.try_get::<i64, _>("is_active")? != 0 {
+            if active {
                 targets.providers.entry(row.try_get("provider_id")?).or_default().push(id);
             }
         }
@@ -42,7 +43,11 @@ impl RetiredTargets {
     }
 
     pub(crate) fn contains(&self, id: i64, model: &str) -> bool {
-        self.policies.get(&id).is_some_and(|policy| policy.rejects(model))
+        self.policies.get(&id).is_some_and(|(_, policy)| policy.rejects(model))
+    }
+
+    pub(crate) fn routable(&self, id: i64, model: &str) -> bool {
+        self.policies.get(&id).is_some_and(|(active, policy)| *active && !policy.rejects(model))
     }
 
     pub(crate) fn provider_retired(&self, provider: &str, model: &str) -> bool {
