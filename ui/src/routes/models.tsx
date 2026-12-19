@@ -25,7 +25,8 @@ import { isRedirect, routeReferences } from '@/components/Models/routeReferences
 import { RouteEditor, seedFromDraft, seedFromModelAssignment, type RouteEditorSeed } from '@/components/Models/RouteEditor';
 import { AddMenu } from '@/components/Models/AddMenu';
 import { Pagination, paginate, paginationMeta } from '@/components/Models/Pagination';
-import { ModelGridCard } from '@/components/Models/ModelGridCard';
+import { GroupedCatalog, filterCatalogModels } from '@/components/Models/GroupedCatalog';
+import { RouteDecisions } from '@/components/Models/RouteDecisions';
 import { ModelsHealthTab } from '@/components/Models/ModelsHealthTab';
 import type { ModelHealthResult } from '@/components/Models/types';
 
@@ -82,7 +83,7 @@ function ScopeTestButton({
 
 export default function Models() {
   const { t } = useTranslation();
-  const { availableModels, aliases, aggregateAliases, accounts, isLoading, streaming, error: modelsError, healthCache, streamModels, fetchAliases, fetchAggregateAliases, fetchAccounts, fetchSummary, addAlias, deleteAlias, saveAggregateAlias, deleteAggregateAlias, setAggregateActive, setAggregateLock, setModelDisabled, testModel } = useModelsStore();
+  const { availableModels, aliases, aggregateAliases, accounts, isLoading, streaming, error: modelsError, routeDecisions, healthCache, streamModels, fetchAliases, fetchAggregateAliases, fetchAccounts, fetchSummary, addAlias, deleteAlias, saveAggregateAlias, deleteAggregateAlias, setAggregateActive, setAggregateLock, setModelDisabled, testModel } = useModelsStore();
   const safeModels = availableModels || [];
   const safeAccounts = accounts || [];
   const [activeTab, setActiveTab] = useState<'routing' | 'catalog' | 'health'>('routing');
@@ -275,7 +276,8 @@ export default function Models() {
       modelsRequestedRef.current = true;
       void streamModels(true);
     } else if (activeTab !== 'health') {
-      void fetchSummary();
+      void fetchSummary().then(summary => { if (!summary) void fetchHealth(); });
+      return;
     }
     void fetchHealth();
   };
@@ -363,21 +365,13 @@ export default function Models() {
     return p;
   }, [safeModels]);
 
-  // 当模型列表加载完成后，如果还没选厂商，默认选第一个
+  // An empty provider is the cross-account view. Keep bulk probes account-scoped.
   useEffect(() => {
-    if (providers.length > 0 && !activeProvider) {
-      setActiveProvider(providers[0]);
-    }
+    if (activeProvider && !providers.includes(activeProvider)) setActiveProvider('');
   }, [providers, activeProvider]);
-
-  const filteredModels = useMemo(() => {
-    return (safeModels).filter(m => {
-      const matchSearch = (m.id ?? '').toLowerCase().includes(search.toLowerCase()) ||
-                          (m.owned_by ?? '').toLowerCase().includes(search.toLowerCase());
-      const matchProvider = m.owned_by === activeProvider;
-      return matchSearch && matchProvider;
-    }).sort((a, b) => (a.disabled ? 1 : 0) - (b.disabled ? 1 : 0));
-  }, [safeModels, search, activeProvider]);
+  const filteredModels = useMemo(() => filterCatalogModels(
+    activeProvider ? modelsByOwner.get(activeProvider) ?? [] : safeModels, search,
+  ), [safeModels, search, modelsByOwner, activeProvider]);
 
   const aliasMeta = paginationMeta(aliases.length, aliasPage, ALIAS_PAGE_SIZE);
   const pagedAliases = useMemo(
@@ -389,12 +383,6 @@ export default function Models() {
     () => paginate(aggregateAliases, aggregatePage, AGGREGATE_PAGE_SIZE),
     [aggregateAliases, aggregatePage],
   );
-  const modelMeta = paginationMeta(filteredModels.length, modelPage, MODEL_PAGE_SIZE);
-  const pagedModels = useMemo(
-    () => paginate(filteredModels, modelPage, MODEL_PAGE_SIZE),
-    [filteredModels, modelPage],
-  );
-
   const handleAssignModel = (model: typeof safeModels[number]) => {
     setEditor(seedFromModelAssignment(model, activeAccounts, safeModels));
   };
@@ -472,6 +460,7 @@ export default function Models() {
   // 禁用模型不参与批量拨测（但仍在卡片上灰显，可解除禁用）。
   const hasFilter = search.trim() !== '';
   const executeTestModels = async () => {
+    if (!activeProvider) return;
     const source = hasFilter
       ? filteredModels
       : (modelsByOwner.get(activeProvider) ?? []);
@@ -571,6 +560,7 @@ export default function Models() {
 
         {activeTab === 'routing' && (
         <div className="space-y-8">
+          <RouteDecisions decisions={routeDecisions} />
       {/* Aliases Section (Condensed) */}
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2 px-1">
@@ -803,6 +793,7 @@ export default function Models() {
         <div className="flex items-center justify-between gap-4 flex-wrap">
            <Tabs value={activeProvider} onValueChange={(provider) => { setActiveProvider(provider); setModelPage(1); }} className="overflow-x-auto">
               <TabsList className="bg-muted/50 border border-border/50">
+                <TabsTrigger value="" className="text-xs font-bold">{t('models.allAccounts')}</TabsTrigger>
                 {providers.map(p => (
                   <TabsTrigger key={p} value={p} className="text-xs font-bold capitalize">
                     {p}
@@ -820,9 +811,9 @@ export default function Models() {
            <div className="flex items-center gap-2">
              <ScopeTestButton
                label={t('models.testModels', '拨测模型')}
-               hint={t('models.testModelsDesc', '有筛选时测筛选结果，无筛选时测当前账户全部模型')}
+               hint={t(activeProvider ? 'models.testModelsDesc' : 'models.selectProbeAccount')}
                queue={queueFor('models')}
-               disabled={queueBusy}
+               disabled={queueBusy || !activeProvider}
                done={queueNotice?.scope === 'models' ? queueNotice : null}
                onClick={() => handleTestAll('models')}
              />
@@ -843,44 +834,24 @@ export default function Models() {
         </div>
       </div>
 
-      {/* Models Grid — key by owned_by:modelId so 同名模型在不同账户各有一张卡 */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-        {pagedModels.map((model) => {
-          const isPlaceholder = model.id?.endsWith('-models-unavailable');
-          const cardAccountId = modelAccountId(model.owned_by, model.id);
-          const cardKey = healthKey(cardAccountId, model.id);
-          const cardResult = !isPlaceholder ? (testResults[cardKey] ?? testResults[model.id]) : undefined;
-          return (
-            <ModelGridCard
-              key={`${model.owned_by}:${model.id}`}
-              model={model}
-              cardAccountId={cardAccountId}
-              cardResult={cardResult}
-              queueBusy={queueBusy}
-              onTest={handleTest}
-              onSetDisabled={(disabled) => {
-                if (cardAccountId != null) setModelDisabled(cardAccountId, model.id, disabled);
-              }}
-              onAssign={() => handleAssignModel(model)}
-            />
-          );
-        })}
-      </div>
-      <Pagination
-        page={modelMeta.page}
-        pageSize={MODEL_PAGE_SIZE}
-        totalItems={filteredModels.length}
-        onPageChange={setModelPage}
+      <GroupedCatalog
+        models={filteredModels} page={modelPage} pageSize={MODEL_PAGE_SIZE}
+        onPageChange={setModelPage} queueBusy={queueBusy}
+        hasAccounts={safeAccounts.length > 0} isLoading={isLoading}
+        resolveCard={model => {
+          const accountId = modelAccountId(model.owned_by, model.id);
+          const result = model.id?.endsWith('-models-unavailable') ? undefined
+            : testResults[healthKey(accountId, model.id)] ?? testResults[model.id];
+          return { accountId, result };
+        }}
+        onTest={handleTest}
+        onSetDisabled={(model, accountId, disabled) => {
+          if (accountId != null) void setModelDisabled(accountId, model.id, disabled).catch(() => {
+            // The store reports the error via modelsError.
+          });
+        }}
+        onAssign={handleAssignModel}
       />
-
-      {/* Empty State */}
-      {filteredModels.length === 0 && !isLoading && (
-        <div className="py-20 text-center border-2 border-dashed border-border rounded-3xl">
-           <p className="text-sm text-muted-foreground font-medium italic">
-             {providers.length === 0 ? t('models.noAccountsConnected') : t('models.noModelsFound')}
-           </p>
-        </div>
-      )}
         </div>
         )}
 

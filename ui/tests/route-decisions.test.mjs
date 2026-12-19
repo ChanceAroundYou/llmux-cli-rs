@@ -321,3 +321,9 @@ test('layout adapts to narrow screens and long identifiers without overflow', as
   assert.ok(html.includes('100%'));
   assertNoExternalResources(html);
 });
+
+test('shadow pick is distinguished from the planned dispatch', async () => {
+  await i18n.changeLanguage('en');
+  const html = render([baseDecision({mode:'shadow', planned_index:1, selected_index:2})]);
+  assert.ok(html.includes('Planned #2 · Shadow pick #3'));
+});

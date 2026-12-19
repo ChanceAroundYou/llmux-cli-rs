@@ -42,6 +42,7 @@ export interface RouteDecision {
   reason: RouteDecisionReason;
   reason_text?: string;
   active_index?: number | null;
+  planned_index?: number | null;
   selected_index?: number | null;
   candidates: RouteDecisionCandidate[];
   samples?: number | null;
@@ -65,6 +66,7 @@ type Copy = {
   candidates: string;
   metricHint: string;
   active: string;
+  planned: string;
   selectedLive: string;
   selectedShadow: string;
   shadowCandidate: string;
@@ -84,7 +86,7 @@ type Copy = {
 const COPY: Record<'zh' | 'en', Copy> = {
   zh: {
     title: '路由决策',
-    subtitle: '区分影子评估与实际路由，展开查看候选指标与缺样本。',
+    subtitle: '影子模式仅给出建议；实际模式显示计划派发目标，不代表上游已成功响应。',
     count: n => `${n} 条`,
     emptyTitle: '暂无路由决策',
     emptyBody: '收到流量或评估样本后，这里会显示最新决策。',
@@ -108,6 +110,7 @@ const COPY: Record<'zh' | 'en', Copy> = {
     candidates: '候选指标',
     metricHint: 'TTFT 越低越好；tok/s 与成功率越高越好。',
     active: '当前主候选',
+    planned: '计划派发',
     selectedLive: '实际选中',
     selectedShadow: '影子建议',
     shadowCandidate: '影子候选',
@@ -130,7 +133,7 @@ const COPY: Record<'zh' | 'en', Copy> = {
   },
   en: {
     title: 'Route decisions',
-    subtitle: 'Shadow evaluation vs live routing, with per-candidate metrics and missing samples.',
+    subtitle: 'Shadow mode recommends a target. Live mode shows a planned dispatch, not a successful response.',
     count: n => (n === 1 ? '1 decision' : `${n} decisions`),
     emptyTitle: 'No route decisions yet',
     emptyBody: 'The latest decisions appear here after traffic or evaluation samples arrive.',
@@ -154,6 +157,7 @@ const COPY: Record<'zh' | 'en', Copy> = {
     candidates: 'Candidate metrics',
     metricHint: 'TTFT lower is better; tok/s and success rate higher is better.',
     active: 'Active',
+    planned: 'Planned',
     selectedLive: 'Selected',
     selectedShadow: 'Shadow pick',
     shadowCandidate: 'Shadow candidate',
@@ -452,6 +456,11 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
                             </span>
                           </>
                         ) : null}
+                        {shadow && isFiniteNumber(decision.planned_index) && selectedIndex !== null && (
+                          <span className="block font-medium text-foreground">
+                            {`${copy.planned} #${decision.planned_index + 1} · ${copy.selectedShadow} #${selectedIndex + 1}`}
+                          </span>
+                        )}
                         {shadow ? <> · {copy.shadowOnly}</> : null}
                       </span>
                     </span>
