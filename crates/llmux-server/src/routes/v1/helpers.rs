@@ -1187,8 +1187,6 @@ pub fn spawn_log_usage(
     latency_ms: i64,
     success: bool,
     error_message: Option<String>,
-    request_body: Option<String>,
-    response_body: Option<String>,
     ttft_ms: Option<i64>,
     is_stream: bool,
     attribution: UsageAttribution,
@@ -1196,7 +1194,7 @@ pub fn spawn_log_usage(
     spawn_log_usage_ip(
         pool, account, model, provider_id, input_tokens, output_tokens,
         cache_read_input_tokens, cache_creation_input_tokens, latency_ms,
-        success, error_message, request_body, response_body, ttft_ms, is_stream, current_client_ip(),
+        success, error_message, ttft_ms, is_stream, current_client_ip(),
         current_api_key_id(), attribution,
     );
 }
@@ -1216,15 +1214,12 @@ pub fn spawn_log_usage_ip(
     latency_ms: i64,
     success: bool,
     error_message: Option<String>,
-    request_body: Option<String>,
-    response_body: Option<String>,
     ttft_ms: Option<i64>,
     is_stream: bool,
     client_ip: Option<String>,
     api_key_id: Option<i64>,
     attribution: UsageAttribution,
 ) {
-    let account = account.clone();
     // DB 不再存 body：完整 body 仅在文件日志 (LLMUX_BODY_DUMP=1 时 dump)。
     // 详情页按需从本地日志读取。
     let request_body: Option<String> = None;
@@ -2097,4 +2092,10 @@ pub fn extract_latest_user_message_pub(body: &str) -> Option<String> {
 
 pub fn extract_response_text_pub(body: &str) -> Option<String> {
     extract_response_text(body)
+}
+
+/// Only materialize diagnostic JSON when the corresponding sink is enabled.
+pub(super) fn diagnostic_body(body: &serde_json::Value) -> Option<String> {
+    (tracing::enabled!(tracing::Level::TRACE) || std::env::var("LLMUX_BODY_DUMP").as_deref() == Ok("1"))
+        .then(|| body.to_string())
 }

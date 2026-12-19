@@ -455,7 +455,7 @@ async fn messages_inner(
                     state.pool.clone(),
                     &model_resolution.provider_id,
                     start,
-                    Some(body.to_string()),
+                    super::helpers::diagnostic_body(&body),
                     usage_override,
                     None,
                 )
@@ -468,7 +468,7 @@ async fn messages_inner(
                 state.pool.clone(),
                 &model_resolution.provider_id,
                 start,
-                Some(body.to_string()),
+                super::helpers::diagnostic_body(&body),
                 usage_override,
                 None,
             )
@@ -513,9 +513,7 @@ async fn messages_inner(
                 0,
                 latency_ms,
                 true,
-                None,
-                Some(body.to_string()),
-                Some(anthropic_resp.to_string()), Some(latency_ms), false, UsageAttribution::current());
+                None, Some(latency_ms), false, UsageAttribution::current());
             {
                 let mut router = state.dispatch_router.lock().unwrap();
                 router.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
@@ -553,9 +551,7 @@ async fn messages_inner(
             usage.cache_creation_input_tokens,
             latency_ms,
             true,
-            None,
-            Some(body.to_string()),
-            Some(data.to_string()), Some(latency_ms), false, UsageAttribution::current());
+            None, Some(latency_ms), false, UsageAttribution::current());
         {
             let mut router = state.dispatch_router.lock().unwrap();
             router.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
@@ -589,9 +585,7 @@ async fn messages_inner(
             0,
             latency_ms,
             false,
-            Some(error_msg.clone()),
-            Some(body.to_string()),
-            None, Some(latency_ms), false, UsageAttribution::current());
+            Some(error_msg.clone()), Some(latency_ms), false, UsageAttribution::current());
     }
     let exhausted_status = super::helpers::exhausted_status(
         cooled_skips,
@@ -1147,8 +1141,6 @@ pub(crate) async fn anthropic_streaming_passthrough(
             } else {
                 Some("upstream stream ended without message_stop".to_string())
             },
-            request_body,
-            Some(resp_body),
             ttft_ms, true, client_ip, api_key_id, attribution.clone()
         )
     });
@@ -1194,7 +1186,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
         let mut buffer: Vec<u8> = Vec::with_capacity(4096);
         // 有界头尾缓冲：见 helpers::StreamCapture（p99 上游流 615KB，全量缓冲
         // 是 RSS 386MiB 的主因）。头部给详情页，尾部保住结束符与最终 usage。
-        let mut received = crate::routes::v1::helpers::StreamCapture::new(131072);
+        let mut received = request_body.as_ref().map(|_| crate::routes::v1::helpers::StreamCapture::new(131072));
         let mut sse = response.bytes_stream();
         let mut done = false;
         let mut failed = false;
@@ -1223,7 +1215,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
             };
             chunks_received += 1;
             buffer.extend_from_slice(&chunk);
-            received.push(&chunk);
+            if let Some(received) = &mut received { received.push(&chunk); }
 
             for event_text in parse_sse_chunks(&mut buffer, 0) {
                 let Some(payload) = sse_data_payload(&event_text) else {
@@ -1336,7 +1328,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
         // 必须看得到 tool_call 的开场块——它常落在 DB 存不到的中段。
         // 受 RUST_LOG 控制：TRACE 才打（2026-10-05 前挂在 DEBUG，一天能烧掉
         // 130MB+），日常 `llmux=info` 关闭，排查时临时设 `llmux=trace`。
-        if tracing::enabled!(tracing::Level::TRACE) || std::env::var("LLMUX_BODY_DUMP").as_deref() == Ok("1") {
+        if let Some(received) = received {
             if let Some(rb) = &request_body {
                 tracing::info!(
                     "[stream:{model}] full request body ({} bytes, account={}): {}",
@@ -1396,8 +1388,6 @@ pub(crate) async fn anthropic_to_openai_streaming(
             } else {
                 None
             },
-            request_body,
-            received.to_body_string(),
             ttft_ms, true, client_ip, api_key_id, attribution.clone()
         )
     });
@@ -1436,7 +1426,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
         let mut buffer: Vec<u8> = Vec::with_capacity(4096);
         // 有界头尾缓冲：见 helpers::StreamCapture（p99 上游流 615KB，全量缓冲
         // 是 RSS 386MiB 的主因）。头部给详情页，尾部保住结束符与最终 usage。
-        let mut received = crate::routes::v1::helpers::StreamCapture::new(131072);
+        let mut received = request_body.as_ref().map(|_| crate::routes::v1::helpers::StreamCapture::new(131072));
         let mut conv = llmux_core::proxy::responses::ResponsesToAnthropicConverter::new(&model);
         let mut sse = response.bytes_stream();
         let mut ttft_ms: Option<i64> = None;
@@ -1451,7 +1441,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
             let Some(chunk) = chunk else { break; };
             let c = match chunk { Ok(c) => c, Err(_) => break };
             buffer.extend_from_slice(&c);
-            received.push(&c);
+            if let Some(received) = &mut received { received.push(&c); }
             for ev in llmux_core::proxy::anthropic_openai::parse_sse_chunks(&mut buffer, 0) {
                 for out in conv.feed(&ev) {
                     let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
@@ -1496,7 +1486,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
         let (cache_read, cache_create) = conv.usage_cache();
         let latency_ms = start.elapsed().as_millis() as i64;
         // 完整流落文件日志（DB 里是截断视图）—— 同 anthropic_to_openai_streaming。
-        if tracing::enabled!(tracing::Level::TRACE) || std::env::var("LLMUX_BODY_DUMP").as_deref() == Ok("1") {
+        if let Some(received) = received {
             if let Some(rb) = &request_body {
                 tracing::info!(
                     "[stream:{model}] full request body ({} bytes, account={}): {}",
@@ -1522,7 +1512,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
         } else {
             super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Truncated).await;
         }
-        crate::routes::v1::helpers::spawn_log_usage_ip(pool.clone(), account.clone(), model.clone(), provider_id.clone(), input_tokens, output_tokens, cache_read, cache_create, latency_ms, complete, if complete { None } else if conv.is_failed() { Some("Upstream SSE reported a failure event".to_string()) } else { Some("Responses upstream ended without terminal event".to_string()) }, request_body, received.to_body_string(), ttft_ms, true, client_ip, api_key_id, attribution.clone())
+        crate::routes::v1::helpers::spawn_log_usage_ip(pool.clone(), account.clone(), model.clone(), provider_id.clone(), input_tokens, output_tokens, cache_read, cache_create, latency_ms, complete, if complete { None } else if conv.is_failed() { Some("Upstream SSE reported a failure event".to_string()) } else { Some("Responses upstream ended without terminal event".to_string()) }, ttft_ms, true, client_ip, api_key_id, attribution.clone())
     });
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     Response::builder().status(StatusCode::OK).header("content-type", "text/event-stream").header("cache-control", "no-cache").header("connection", "keep-alive").body(body).unwrap().into_response()
@@ -1639,7 +1629,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
     let api_key_id = crate::routes::v1::helpers::current_api_key_id();
     let attribution = UsageAttribution::current();
     tokio::spawn(async move {
-        let mut received = super::helpers::StreamCapture::new(131072);
+        let mut received = request_body.as_ref().map(|_| super::helpers::StreamCapture::new(131072));
         let mut sse = response.bytes_stream();
         let mut converter = OpenAISseConverter::new(&model);
         let mut buffer: Vec<u8> = Vec::new();
@@ -1665,7 +1655,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
                 }
                 None => break,
             };
-            received.push(&chunk);
+            if let Some(received) = &mut received { received.push(&chunk); }
             buffer.extend_from_slice(&chunk);
             for event_text in parse_sse_chunks(&mut buffer, 0) {
                 let Some(payload) = sse_data_payload(&event_text) else {
@@ -1765,9 +1755,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
 
         let (input_tokens, output_tokens, cache_read, cache_create) = converter.usage_tokens();
         let latency_ms = start.elapsed().as_millis() as i64;
-        if tracing::enabled!(tracing::Level::TRACE)
-            || std::env::var("LLMUX_BODY_DUMP").as_deref() == Ok("1")
-        {
+        if let Some(received) = received {
             if let Some(rb) = &request_body {
                 tracing::info!(
                     "[stream:{model}] full request body ({} bytes, account={}): {}",
@@ -1815,8 +1803,6 @@ pub(crate) async fn gemini_to_anthropic_streaming(
             latency_ms,
             complete,
             error_message,
-            request_body,
-            received.to_body_string(),
             ttft_ms,
             true,
             client_ip,

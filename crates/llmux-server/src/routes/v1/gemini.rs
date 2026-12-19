@@ -387,9 +387,7 @@ async fn gemini_inner(
                 0,
                 latency_ms,
                 false,
-                last_error.clone(),
-                Some(body.to_string()),
-                None, Some(latency_ms), false, UsageAttribution::current());
+                last_error.clone(), Some(latency_ms), false, UsageAttribution::current());
             send_tui_request(&state.tui_tx, uri.path(), status.as_u16(), start, &model_resolution.target_model);
             return (status, Json(serde_json::from_str::<Value>(&error_body)
                 .unwrap_or(Value::String(error_body))))
@@ -418,7 +416,6 @@ async fn gemini_inner(
                 state.pool.clone(),
                 &model_resolution.provider_id,
                 start,
-                Some(body.to_string()),
                 gemini_pro,
             )
             .await;
@@ -472,9 +469,7 @@ async fn gemini_inner(
             0,
             latency_ms,
             true,
-            None,
-            Some(body.to_string()),
-            Some(data.to_string()), Some(latency_ms), false, UsageAttribution::current());
+            None, Some(latency_ms), false, UsageAttribution::current());
         {
             let mut router = state.dispatch_router.lock().unwrap();
             router.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
@@ -502,9 +497,7 @@ async fn gemini_inner(
             0,
             latency_ms,
             false,
-            Some(error_msg.clone()),
-            Some(body.to_string()),
-            None, Some(latency_ms), false, UsageAttribution::current());
+            Some(error_msg.clone()), Some(latency_ms), false, UsageAttribution::current());
     }
     // 与其余 5 个 dispatcher 同一套判定：全因配额冷却 → 429 + Retry-After，
     // 掺了别的原因 → 按那个状态。此前 Gemini 无条件回 502，全冷却时客户端
@@ -576,7 +569,6 @@ async fn gemini_streaming_passthrough(
     pool: sqlx::SqlitePool,
     provider_id: &str,
     start: Instant,
-    request_body: Option<String>,
     unwrap_ca: bool,
 ) -> Response {
     let model = model.to_string();
@@ -600,7 +592,7 @@ async fn gemini_streaming_passthrough(
     tokio::spawn(async move {
         // 有界头尾缓冲：见 helpers::StreamCapture（p99 上游流 615KB，全量缓冲
         // 是 RSS 386MiB 的主因）。头部给详情页，尾部保住结束符与最终 usage。
-        let mut received = super::helpers::StreamCapture::new(131072);
+        let mut saw_bytes = false;
         let mut sse = response.bytes_stream();
         let mut ttft_ms: Option<i64> = None;
         // 成功与否必须推导，不能写死 true —— 读错误 break 出去之后照样会走到
@@ -620,7 +612,7 @@ async fn gemini_streaming_passthrough(
             } else {
                 chunk
             };
-            received.push(&chunk);
+            saw_bytes |= !chunk.is_empty();
             let sent = tx.send(Ok(chunk)).await.is_ok();
             if sent && ttft_ms.is_none() {
                 ttft_ms = Some(start.elapsed().as_millis() as i64);
@@ -628,11 +620,10 @@ async fn gemini_streaming_passthrough(
             if !sent { return; }
         }
         // 上游一秒都没吐就 EOF：空 200，不算服务成功。
-        if stream_failed.is_none() && received.is_empty() {
+        if stream_failed.is_none() && !saw_bytes {
             stream_failed = Some("Upstream stream closed without sending any data".to_string());
         }
         let latency_ms = start.elapsed().as_millis() as i64;
-        let resp_body = received.to_body_string().unwrap_or_default();
         super::helpers::spawn_log_usage_ip(
             pool.clone(),
             account.clone(),
@@ -645,8 +636,6 @@ async fn gemini_streaming_passthrough(
             latency_ms,
             stream_failed.is_none(),
             stream_failed,
-            request_body,
-            Some(resp_body),
             ttft_ms, true, client_ip, api_key_id, attribution.clone()
         )
     });
