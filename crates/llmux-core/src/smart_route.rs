@@ -623,6 +623,13 @@ impl SmartRouteRegistry {
                     stats.estimated_saved_ms = stats.estimated_saved_ms
                         .saturating_add(gain.unwrap_or_default().round() as u64);
                 }
+                // Sample cumulative counters only on real spills, never on ordinary requests.
+                if stats.spills.is_power_of_two() || stats.spills % 100 == 0 {
+                    tracing::info!(route = input.alias, spills = stats.spills,
+                        compared = stats.compared, different = stats.different,
+                        qualified = stats.qualified, estimated_saved_ms = stats.estimated_saved_ms,
+                        "smart routing shadow totals");
+                }
             }
         }
         let live_target = smart_target.filter(|_| input.mode == SmartRouteMode::Live
