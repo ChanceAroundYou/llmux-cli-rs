@@ -75,6 +75,188 @@ pub fn skip_alias_verify_for_test(skip: bool) {
     SKIP_VERIFY_FOR_TEST.store(skip, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 普通别名写入内核的完整错误集合（含路由专用的 id 不存在）。
+/// `AliasWriteError` 保持给 `codex_update` 的三分支不变。
+pub(crate) enum AliasUpsertError {
+    OrdinaryConflict { existing_id: i64 },
+    AggregateConflict,
+    NotFound,
+    Internal(String),
+}
+
+impl From<AliasUpsertError> for AliasWriteError {
+    fn from(e: AliasUpsertError) -> Self {
+        match e {
+            AliasUpsertError::OrdinaryConflict { existing_id } => {
+                AliasWriteError::OrdinaryConflict { existing_id }
+            }
+            AliasUpsertError::AggregateConflict => AliasWriteError::AggregateConflict,
+            AliasUpsertError::NotFound => AliasWriteError::Internal("alias id not found".to_string()),
+            AliasUpsertError::Internal(e) => AliasWriteError::Internal(e),
+        }
+    }
+}
+
+/// 某普通别名是不是另一条别名重定向链上的纯跳板：
+/// `provider_id` 为空且没绑具体账户（与 `dispatcher::redirect_target` 同一口径）。
+fn is_pure_redirect_row(
+    target_model: &str,
+    provider_id: Option<&str>,
+    account_ids: Option<&str>,
+) -> bool {
+    if provider_id.is_some() {
+        return false;
+    }
+    let has_accounts = account_ids
+        .and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok())
+        .is_some_and(|ids| !ids.is_empty());
+    if has_accounts {
+        return false;
+    }
+    !target_model.trim().is_empty()
+}
+
+/// 改名时把 API Key 的 `allowed_models` 里的旧别名改写成新别名 —— 授权跟着名字走。
+/// `*` / `["*"]` 与无法解析的旧值原样保留；替换后去重保持顺序。
+pub(crate) async fn rewrite_allowed_models_alias_in_tx(
+    conn: &mut sqlx::SqliteConnection,
+    old_alias: &str,
+    new_alias: &str,
+) -> Result<usize, String> {
+    if old_alias == new_alias {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, allowed_models FROM api_keys")
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| format!("Failed to read api keys for rename: {e}"))?;
+    let mut changed = 0usize;
+    for (id, allowed) in rows {
+        if allowed.trim() == "*" || allowed.trim() == "\"*\"" {
+            continue;
+        }
+        let Ok(models) = serde_json::from_str::<Vec<String>>(&allowed) else {
+            continue;
+        };
+        if !models.iter().any(|m| m == old_alias) {
+            continue;
+        }
+        let mut updated_models: Vec<String> = Vec::with_capacity(models.len());
+        for m in models {
+            let mapped = if m == old_alias {
+                new_alias.to_string()
+            } else {
+                m
+            };
+            if !updated_models.contains(&mapped) {
+                updated_models.push(mapped);
+            }
+        }
+        let serialized = serde_json::to_string(&updated_models)
+            .map_err(|e| format!("Failed to serialize allowed_models: {e}"))?;
+        sqlx::query("UPDATE api_keys SET allowed_models = ? WHERE id = ?")
+            .bind(serialized)
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("Failed to rewrite api key {id} allowed_models: {e}"))?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+/// 改名时同步聚合候选里记录来源的字段（普通别名用 `via_alias`，聚合用 `via_aggregate`）。
+/// 返回被改写的聚合别名列表，供提交后失效缓存 / 重展开。
+pub(crate) async fn rewrite_candidate_source_refs_in_tx(
+    conn: &mut sqlx::SqliteConnection,
+    field: &str,
+    old_alias: &str,
+    new_alias: &str,
+    exclude_aggregate_id: Option<i64>,
+) -> Result<Vec<String>, String> {
+    if old_alias == new_alias {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT id, alias, candidates FROM aggregate_aliases")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| format!("Failed to read aggregate candidates for rename: {e}"))?;
+    let mut touched = Vec::new();
+    for (id, agg_alias, candidates_json) in rows {
+        if Some(id) == exclude_aggregate_id {
+            continue;
+        }
+        let Ok(mut items) = serde_json::from_str::<Vec<Value>>(&candidates_json) else {
+            continue;
+        };
+        let mut changed = false;
+        for item in items.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            if obj.get(field).and_then(Value::as_str) == Some(old_alias) {
+                obj.insert(field.to_string(), Value::String(new_alias.to_string()));
+                changed = true;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        let serialized = serde_json::to_string(&items)
+            .map_err(|e| format!("Failed to serialize aggregate candidates: {e}"))?;
+        sqlx::query(
+            "UPDATE aggregate_aliases SET candidates = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(serialized)
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| format!("Failed to rewrite aggregate {agg_alias} candidate refs: {e}"))?;
+        touched.push(agg_alias);
+    }
+    Ok(touched)
+}
+
+/// 改名时同步纯重定向普通别名的 `target_model`（旧名 → 新名）。
+/// 绑定账户/provider 的别名里同名字符串是普通模型名，不碰。
+pub(crate) async fn rewrite_redirecting_alias_targets_in_tx(
+    conn: &mut sqlx::SqliteConnection,
+    old_alias: &str,
+    new_alias: &str,
+    exclude_row_id: Option<i64>,
+) -> Result<Vec<String>, String> {
+    if old_alias == new_alias {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(i64, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, alias, target_model, provider_id, account_ids FROM model_aliases",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| format!("Failed to read redirect aliases for rename: {e}"))?;
+    let mut touched = Vec::new();
+    for (id, row_alias, target_model, provider_id, account_ids) in rows {
+        if Some(id) == exclude_row_id {
+            continue;
+        }
+        if !is_pure_redirect_row(&target_model, provider_id.as_deref(), account_ids.as_deref()) {
+            continue;
+        }
+        if llmux_core::dispatcher::sanitize_model_name(&target_model) != old_alias {
+            continue;
+        }
+        sqlx::query("UPDATE model_aliases SET target_model = ? WHERE id = ?")
+            .bind(new_alias)
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("Failed to rewrite redirecting alias {row_alias}: {e}"))?;
+        touched.push(row_alias);
+    }
+    Ok(touched)
+}
+
 /// 普通别名写入失败的原因。路由层把它翻译成具体 HTTP 状态；自动建别名
 /// （`codex_update`）只关心「同名冲突 → 跳过」和「内部错误 → 记日志」。
 pub(crate) enum AliasWriteError {
@@ -103,6 +285,65 @@ pub(crate) async fn upsert_model_alias(
     self_id: Option<i64>,
     overwrite_aggregate: bool,
 ) -> Result<(), AliasWriteError> {
+    upsert_model_alias_in_tx(
+        state,
+        alias,
+        target_model,
+        provider_id,
+        account_ids,
+        preferred_account_id,
+        upstream_api,
+        first_byte_timeout_secs,
+        self_id,
+        overwrite_aggregate,
+    )
+    .await
+    .map_err(AliasWriteError::from)
+}
+
+/// 普通别名的唯一写入内核：同名冲突判定 → 聚合冲突处理 → 改名（含引用 / 授权同步）
+/// 或创建更新 → 提交 → 缓存失效 → 引用它的聚合候选重展开 → 后台拨测。
+///
+/// 全部写操作（冲突判定、删除被覆盖聚合、改名、API Key allowed_models 重写、
+/// 聚合候选来源 / 纯重定向 target 改写）在**同一个事务**里完成；任何一步失败都不会
+/// 留下半改状态。缓存失效和内存态更新只在提交成功后执行。
+#[allow(clippy::too_many_arguments)]
+async fn upsert_model_alias_in_tx(
+    state: &AppState,
+    alias: &str,
+    target_model: &str,
+    provider_id: Option<String>,
+    account_ids: Option<String>,
+    preferred_account_id: Option<i64>,
+    upstream_api: String,
+    first_byte_timeout_secs: Option<i64>,
+    self_id: Option<i64>,
+    overwrite_aggregate: bool,
+) -> Result<(), AliasUpsertError> {
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        AliasUpsertError::Internal(format!("Failed to begin alias transaction: {e}"))
+    })?;
+
+    // 携带 id = 编辑既有行；id 找不到时不静默新建。携带 id 且 alias 改变 = 原子改名。
+    let target_row: Option<(i64, String)> = match self_id {
+        Some(id) => {
+            let row = sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, alias FROM model_aliases WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                AliasUpsertError::Internal(format!("Failed to lookup alias by id: {e}"))
+            })?;
+            match row {
+                Some(row) => Some(row),
+                None => return Err(AliasUpsertError::NotFound),
+            }
+        }
+        None => None,
+    };
+
     // 同名冲突：alias 上有 UNIQUE，而 `INSERT … ON CONFLICT(alias) DO UPDATE` 永远不会
     // 报冲突 —— 目标名已被**另一条**别名占用时，它会静默改掉那一条的 target/绑定/协议。
     // 判据只有「同名且不是自己」这一条；同名且是自己 → 正常更新。
@@ -110,77 +351,145 @@ pub(crate) async fn upsert_model_alias(
     // 这里排在聚合别名冲突检查之前：名字被普通别名占用时**没有 confirm 逃生口**
     // （静默删掉别人的别名不是用户想要的），而前端对 409 的分支是看 `conflict` 字段，
     // 先返回才不会把这种冲突渲染成「要覆盖聚合别名吗？」的确认框。
-    match sqlx::query_scalar::<_, i64>("SELECT id FROM model_aliases WHERE alias = ?")
-        .bind(alias)
-        .fetch_optional(&state.pool)
-        .await
-    {
-        Ok(Some(existing_id)) if Some(existing_id) != self_id => {
+    let existing_by_alias: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM model_aliases WHERE alias = ?")
+            .bind(alias)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                AliasUpsertError::Internal(format!("Failed to check alias name collision: {e}"))
+            })?;
+    match (target_row.as_ref(), existing_by_alias) {
+        (Some((row_id, _)), Some(existing_id)) if existing_id != *row_id => {
             tracing::warn!(
                 "🏷️ 拒绝保存别名 {alias}：名字已被别名 #{existing_id} 占用（请求携带 self_id={self_id:?}）"
             );
-            return Err(AliasWriteError::OrdinaryConflict { existing_id });
+            return Err(AliasUpsertError::OrdinaryConflict { existing_id });
         }
-        Ok(_) => {}
-        Err(e) => {
-            return Err(AliasWriteError::Internal(format!(
-                "Failed to check alias name collision: {e}"
-            )));
+        (None, Some(existing_id)) => {
+            tracing::warn!(
+                "🏷️ 拒绝创建别名 {alias}：名字已被别名 #{existing_id} 占用"
+            );
+            return Err(AliasUpsertError::OrdinaryConflict { existing_id });
         }
+        _ => {}
     }
 
     // If an aggregate alias with same name exists, require confirm to overwrite
     let agg_exists: Option<i64> =
         sqlx::query_scalar("SELECT id FROM aggregate_aliases WHERE alias = ?")
             .bind(alias)
-            .fetch_optional(&state.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| {
-                AliasWriteError::Internal(format!("Failed to check aggregate collision: {e}"))
+                AliasUpsertError::Internal(format!("Failed to check aggregate collision: {e}"))
             })?;
+    let mut deleted_aggregate_at_alias = false;
     if agg_exists.is_some() {
         if !overwrite_aggregate {
-            return Err(AliasWriteError::AggregateConflict);
+            return Err(AliasUpsertError::AggregateConflict);
         }
-        let _ = sqlx::query("DELETE FROM aggregate_aliases WHERE alias = ?")
+        sqlx::query("DELETE FROM aggregate_aliases WHERE alias = ?")
             .bind(alias)
-            .execute(&state.pool)
-            .await;
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AliasUpsertError::Internal(format!("Failed to remove overwritten aggregate: {e}"))
+            })?;
+        deleted_aggregate_at_alias = true;
+    }
+
+    // 改名：先把所有已知引用 / 授权在同一个事务里迁移到新名字。
+    // 普通别名候选引用记录在 via_alias；纯重定向别名看 target_model；API Key 看 allowed_models。
+    let mut renamed_old: Option<String> = None;
+    let mut touched_aggregates: Vec<String> = Vec::new();
+    if let Some((row_id, old_alias)) = target_row.as_ref() {
+        if old_alias != alias {
+            let old_alias = old_alias.clone();
+            rewrite_redirecting_alias_targets_in_tx(&mut *tx, &old_alias, alias, Some(*row_id))
+                .await
+                .map_err(AliasUpsertError::Internal)?;
+            touched_aggregates.extend(
+                rewrite_candidate_source_refs_in_tx(&mut *tx, "via_alias", &old_alias, alias, None)
+                    .await
+                    .map_err(AliasUpsertError::Internal)?,
+            );
+            rewrite_allowed_models_alias_in_tx(&mut *tx, &old_alias, alias)
+                .await
+                .map_err(AliasUpsertError::Internal)?;
+            renamed_old = Some(old_alias);
+        }
+    }
+
+    // 原地 UPDATE / INSERT，不是 `INSERT OR REPLACE`。REPLACE 是「删旧行 + 插新行」，
+    // 在 `alias` UNIQUE 上每次保存都会换一个 rowid（AUTOINCREMENT 不会复用）——
+    // 而上面的冲突判据靠「库里同名行的 id == 请求携带的 self_id」，id 每次保存都漂，
+    // 同一条别名连着保存两次就会把自己判成冲突。带 id 改名也用 UPDATE 保留 rowid。
+    if let Some((row_id, _)) = target_row.as_ref() {
+        sqlx::query(
+            "UPDATE model_aliases SET alias = ?, target_model = ?, provider_id = ?, account_ids = ?, preferred_account_id = ?, upstream_api = ?, first_byte_timeout_secs = ? WHERE id = ?",
+        )
+        .bind(alias)
+        .bind(target_model)
+        .bind(provider_id.clone())
+        .bind(&account_ids)
+        .bind(preferred_account_id)
+        .bind(&upstream_api)
+        .bind(first_byte_timeout_secs)
+        .bind(row_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AliasUpsertError::Internal(format!("Failed to set alias: {e}")))?;
+    } else {
+        sqlx::query(
+            "INSERT INTO model_aliases (alias, target_model, provider_id, account_ids, preferred_account_id, upstream_api, first_byte_timeout_secs) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(alias)
+        .bind(target_model)
+        .bind(provider_id.clone())
+        .bind(&account_ids)
+        .bind(preferred_account_id)
+        .bind(&upstream_api)
+        .bind(first_byte_timeout_secs)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AliasUpsertError::Internal(format!("Failed to set alias: {e}")))?;
+    }
+
+    tx.commit().await.map_err(|e| {
+        AliasUpsertError::Internal(format!("Failed to commit alias transaction: {e}"))
+    })?;
+
+    // 提交成功后才动缓存和内存路由。
+    if let Ok(mut cache) = state.models_cache.lock() {
+        *cache = None;
+    }
+    state.invalidate_model_cache(alias);
+    if let Some(old_alias) = renamed_old.as_deref() {
+        state.invalidate_model_cache(old_alias);
+    }
+    if deleted_aggregate_at_alias {
         state.aggregate_router.lock().unwrap().remove(alias);
         state.invalidate_aggregate_cache(alias);
-        if let Ok(mut cache) = state.models_cache.lock() {
-            *cache = None;
+        match llmux_core::aggregate::aggregates_referencing_aggregate(&state.pool, alias).await {
+            Ok(refs) => {
+                for agg in refs {
+                    state.invalidate_aggregate_cache(&agg);
+                }
+            }
+            Err(e) => tracing::warn!("Failed to list aggregates referencing deleted aggregate {alias}: {e}"),
         }
         tracing::info!(
             "🏷️ Overwrote aggregate alias '{}' with ordinary alias (confirmed)",
             alias
         );
     }
-
-    // 原地 UPSERT，不是 `INSERT OR REPLACE`。REPLACE 是「删旧行 + 插新行」，
-    // 在 `alias` UNIQUE 上每次保存都会换一个 rowid（AUTOINCREMENT 不会复用）——
-    // 而上面的冲突判据靠「库里同名行的 id == 请求携带的 self_id」，id 每次保存都漂，
-    // 同一条别名连着保存两次就会把自己判成冲突。ON CONFLICT DO UPDATE 保留原行、id 稳定。
-    sqlx::query(
-        "INSERT INTO model_aliases (alias, target_model, provider_id, account_ids, preferred_account_id, upstream_api, first_byte_timeout_secs) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(alias) DO UPDATE SET target_model=excluded.target_model, provider_id=excluded.provider_id, account_ids=excluded.account_ids, preferred_account_id=excluded.preferred_account_id, upstream_api=excluded.upstream_api, first_byte_timeout_secs=excluded.first_byte_timeout_secs",
-    )
-    .bind(alias)
-    .bind(target_model)
-    .bind(provider_id.clone())
-    .bind(&account_ids)
-    .bind(preferred_account_id)
-    .bind(&upstream_api)
-    .bind(first_byte_timeout_secs)
-    .execute(&state.pool)
-    .await
-    .map_err(|e| AliasWriteError::Internal(format!("Failed to set alias: {e}")))?;
-
-    // Invalidate models cache so custom models appear immediately
-    if let Ok(mut cache) = state.models_cache.lock() {
-        *cache = None;
+    for agg in &touched_aggregates {
+        state.invalidate_aggregate_cache(agg);
     }
-    state.invalidate_model_cache(alias);
-    // 这条普通别名改了绑定 / 协议 / 超时 → 引用它的聚合别名候选跟着重新展开。
+    state.clear_auth_cache();
+
+    // 这条普通别名改了绑定 / 协议 / 超时 / 名字 → 引用它的聚合别名候选跟着重新展开。
     // 「加进聚合就跟着别名走」是这条机制的全部意义：留着旧快照，用户就会在
     // 聚合里用到早就停用的账户。失败只记日志 —— 别名本身已经保存成功了，
     // 不能因为刷新失败回 500 让用户以为别名没存上。
@@ -298,7 +607,7 @@ pub async fn set_model_alias(
     // the UI warns and the runtime skips unsupported accounts (supports guard in
     // dispatch_with_conversion).
 
-    match upsert_model_alias(
+    match upsert_model_alias_in_tx(
         &state,
         &alias,
         &target_model,
@@ -315,7 +624,7 @@ pub async fn set_model_alias(
         Ok(()) => {
             Json(json!({ "success": true, "message": "Alias set successfully" })).into_response()
         }
-        Err(AliasWriteError::OrdinaryConflict { existing_id }) => (
+        Err(AliasUpsertError::OrdinaryConflict { existing_id }) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": format!("Alias name already taken: {alias}"),
@@ -326,7 +635,7 @@ pub async fn set_model_alias(
             })),
         )
             .into_response(),
-        Err(AliasWriteError::AggregateConflict) => (
+        Err(AliasUpsertError::AggregateConflict) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "error": format!("alias '{}' already exists as an aggregate alias", alias),
@@ -336,7 +645,16 @@ pub async fn set_model_alias(
             })),
         )
             .into_response(),
-        Err(AliasWriteError::Internal(e)) => {
+        Err(AliasUpsertError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!("Alias id not found: {self_id:?}"),
+                "code": "alias_not_found",
+                "id": self_id,
+            })),
+        )
+            .into_response(),
+        Err(AliasUpsertError::Internal(e)) => {
             crate::error::simple_error(e, StatusCode::INTERNAL_SERVER_ERROR)
         }
     }

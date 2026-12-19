@@ -426,6 +426,21 @@ pub async fn set_aggregate_alias(
     }
 
     let confirm = body.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+    // 前端编辑携带 id；创建不带 id。`create: true` 是与旧版「无 id = 按同名
+    // 更新」契约区分创建冲突的显式开关（不带 create 且无 id 时保持旧版更新语义）。
+    let self_id = match body.get("id") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(id) if id > 0 => Some(id),
+            _ => {
+                return crate::error::simple_error(
+                    "id must be a positive integer",
+                    StatusCode::BAD_REQUEST,
+                )
+            }
+        },
+    };
+    let create = body.get("create").and_then(Value::as_bool).unwrap_or(false);
     let upstream_api = llmux_core::protocol::DownstreamMode::from_str(body.get("upstream_api").and_then(Value::as_str).unwrap_or("default")).as_str().to_string();
 
     // 候选自带的 `upstream_api` 与本聚合强制的 `upstream_api` 不一致 → **保存时 400**。
@@ -490,11 +505,146 @@ pub async fn set_aggregate_alias(
         }
     }
 
-    // Prevent alias collision with ordinary aliases unless explicitly confirmed
+    // Validate candidates JSON is parseable via shared parser
+    let candidates_json = serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".to_string());
+    if let Err(e) = parse_candidates(&candidates_json) {
+        return crate::error::simple_error(
+            format!("Invalid candidates: {e}"),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
+    // 全部写操作在同一个事务里：解析目标行（id = 编辑 / create = 显式创建 /
+    // 无 id = 兼容旧版按同名更新）→ 同名冲突判定（同类 + 普通别名跨类型确认）→
+    // 改名时同步授权（api_keys）与引用（聚合候选 via_aggregate / 普通重定向别名）→
+    // 保留 active/locked → UPDATE/INSERT。任何一步失败都整体回滚。
+    let mut tx = match state.pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            return crate::error::simple_error(
+                format!("Failed to begin aggregate alias transaction: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        }
+    };
+
+    type AggRow = (i64, String, String, Option<i64>, Option<i64>);
+    let mut target_row: Option<AggRow> = None;
+    if let Some(id) = self_id {
+        match sqlx::query_as::<_, AggRow>(
+            "SELECT id, alias, candidates, active_idx, locked FROM aggregate_aliases WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(Some(row)) => target_row = Some(row),
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": format!("Aggregate alias id not found: {id}"),
+                        "code": "aggregate_alias_not_found",
+                        "id": id,
+                    })),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                return crate::error::simple_error(
+                    format!("Failed to lookup aggregate alias by id: {e}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            }
+        }
+    } else if create {
+        match sqlx::query_as::<_, AggRow>(
+            "SELECT id, alias, candidates, active_idx, locked FROM aggregate_aliases WHERE alias = ?",
+        )
+        .bind(&alias)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(Some((existing_id, ..))) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": format!("Aggregate alias name already taken: {alias}"),
+                        "code": "alias_name_taken",
+                        "conflict": "aggregate",
+                        "alias": alias,
+                        "existing_id": existing_id,
+                    })),
+                )
+                    .into_response()
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return crate::error::simple_error(
+                    format!("Failed to check aggregate alias collision: {e}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            }
+        }
+    } else {
+        // 旧版契约：无 id 的 POST 按同名更新既有聚合别名（保持兼容），不存在则新建。
+        match sqlx::query_as::<_, AggRow>(
+            "SELECT id, alias, candidates, active_idx, locked FROM aggregate_aliases WHERE alias = ?",
+        )
+        .bind(&alias)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(row) => target_row = row,
+            Err(e) => {
+                return crate::error::simple_error(
+                    format!("Failed to lookup aggregate alias: {e}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            }
+        }
+    }
+
+    let target_id = target_row.as_ref().map(|r| r.0);
+    // 同类（聚合别名）同名冲突：目标名字属于**另一条**聚合别名时 409，不静默覆盖。
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM aggregate_aliases WHERE alias = ? AND id != ?",
+    )
+    .bind(&alias)
+    .bind(target_id.unwrap_or(-1))
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(Some(existing_id)) => {
+            tracing::warn!(
+                "🔀 拒绝保存聚合别名 {alias}：名字已被聚合别名 #{existing_id} 占用（请求携带 self_id={self_id:?}）"
+            );
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("Aggregate alias name already taken: {alias}"),
+                    "code": "alias_name_taken",
+                    "conflict": "aggregate",
+                    "alias": alias,
+                    "existing_id": existing_id,
+                })),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return crate::error::simple_error(
+                format!("Failed to check aggregate alias collision: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        }
+    }
+
+    // 普通别名同名冲突：只有 confirm 才能跨类型覆盖。
     let ordinary_exists: Option<i64> =
         match sqlx::query_scalar("SELECT id FROM model_aliases WHERE alias = ?")
             .bind(&alias)
-            .fetch_optional(&state.pool)
+            .fetch_optional(&mut *tx)
             .await
         {
             Ok(v) => v,
@@ -505,6 +655,7 @@ pub async fn set_aggregate_alias(
                 )
             }
         };
+    let mut deleted_ordinary_at_alias = false;
     if ordinary_exists.is_some() {
         if !confirm {
             return (
@@ -519,25 +670,17 @@ pub async fn set_aggregate_alias(
                 .into_response();
         }
         // confirmed — delete the ordinary alias (keep api_keys allowed_models entry, alias name survives as aggregate)
-        let _ = sqlx::query("DELETE FROM model_aliases WHERE alias = ?")
+        if let Err(e) = sqlx::query("DELETE FROM model_aliases WHERE alias = ?")
             .bind(&alias)
-            .execute(&state.pool)
-            .await;
-        state.invalidate_model_cache(&alias);
-        if let Ok(mut cache) = state.models_cache.lock() {
-            *cache = None;
+            .execute(&mut *tx)
+            .await
+        {
+            return crate::error::simple_error(
+                format!("Failed to overwrite ordinary alias: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
         }
-        state.clear_auth_cache();
-        tracing::info!("🔀 Overwrote ordinary alias '{}' with aggregate alias (confirmed)", alias);
-    }
-
-    // Validate candidates JSON is parseable via shared parser
-    let candidates_json = serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".to_string());
-    if let Err(e) = parse_candidates(&candidates_json) {
-        return crate::error::simple_error(
-            format!("Invalid candidates: {e}"),
-            StatusCode::BAD_REQUEST,
-        );
+        deleted_ordinary_at_alias = true;
     }
 
     // 保存别名不能悄悄改掉锁定的位置。此前 ON CONFLICT 无条件把 active_idx 写回 0：
@@ -545,22 +688,18 @@ pub async fn set_aggregate_alias(
     // 用户看到的是「锁定没用」「自己解锁了」。这里按候选身份（account_id+model）
     // 把旧 active 映射到新列表：还在就保留位置和锁；真的没了才归零，且明确解锁
     // （锁一个已经不存在的候选毫无意义，静默钉在 #1 更糟）。
-    let (keep_active, keep_locked) = match sqlx::query_as::<_, (String, Option<i64>, Option<i64>)>(
-        "SELECT candidates, active_idx, locked FROM aggregate_aliases WHERE alias = ?",
-    )
-    .bind(&alias)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten()
-    {
-        Some((old_json, old_active, old_locked)) => {
-            let (idx, keep_locked) =
-                llmux_core::aggregate::preserve_active_state(&old_json, old_active, old_locked, &parsed);
+    let (keep_active, keep_locked) = match target_row.as_ref() {
+        Some((_, old_alias, old_json, old_active, old_locked)) => {
+            let (idx, keep_locked) = llmux_core::aggregate::preserve_active_state(
+                old_json,
+                *old_active,
+                *old_locked,
+                &parsed,
+            );
             if old_locked.unwrap_or(0) == 1 && keep_locked == 0 {
                 tracing::warn!(
                     "🔓 [agg:{}] 锁定的候选不在新列表里了 —— 解锁并回到 #1",
-                    alias
+                    old_alias
                 );
             }
             (idx, keep_locked)
@@ -568,79 +707,175 @@ pub async fn set_aggregate_alias(
         None => (0, 0),
     };
 
-    match sqlx::query(
-        "INSERT INTO aggregate_aliases (alias, candidates, interval_secs, upstream_api, first_byte_timeout_secs, active_idx, locked, adaptive_split, adaptive_max_spill_pct, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(alias) DO UPDATE SET candidates=excluded.candidates, interval_secs=excluded.interval_secs, upstream_api=excluded.upstream_api, first_byte_timeout_secs=excluded.first_byte_timeout_secs, active_idx=excluded.active_idx, locked=excluded.locked, adaptive_split=excluded.adaptive_split, adaptive_max_spill_pct=excluded.adaptive_max_spill_pct, updated_at=CURRENT_TIMESTAMP",
-    )
-    .bind(&alias)
-    .bind(&candidates_json)
-    .bind(interval_secs)
-    .bind(&upstream_api)
-    .bind(first_byte_timeout_secs)
-    .bind(keep_active)
-    .bind(keep_locked)
-    .bind(adaptive_split as i64)
-    .bind(adaptive_max_spill_pct)
-    .execute(&state.pool)
-    .await
-    {
-        Ok(_) => {
-            state.aggregate_router.lock().unwrap().remove(&alias);
-            state.invalidate_aggregate_cache(&alias);
-            if let Ok(mut cache) = state.models_cache.lock() {
-                *cache = None;
+    // 改名：在同一事务里迁移授权与所有已知引用，不留悬空名字。
+    let mut renamed_old: Option<String> = None;
+    let mut touched_aggregates: Vec<String> = Vec::new();
+    let mut touched_model_aliases: Vec<String> = Vec::new();
+    if let Some((_, old_alias, _, _, _)) = target_row.as_ref() {
+        if old_alias != &alias {
+            if let Err(e) =
+                super::aliases::rewrite_allowed_models_alias_in_tx(&mut *tx, old_alias, &alias)
+                    .await
+            {
+                return crate::error::simple_error(e, StatusCode::INTERNAL_SERVER_ERROR);
             }
-            tracing::info!("🔀 Set aggregate alias {} ({} candidates)", alias, parsed.len());
-            // 本聚合可能被别的聚合别名引用着（那边存的是拍平快照）。这次候选变了，
-            // 立刻把它们重展开 —— 否则「跟着走」的语义只在新引用时才成立。
-            match llmux_core::aggregate::resync_aggregate_candidates(&state.pool, &alias).await {
-                Ok(touched) => {
-                    for agg in touched {
-                        state.invalidate_aggregate_cache(&agg);
-                    }
-                }
-                Err(e) => tracing::warn!(
-                    "🔀 聚合别名 {alias} 保存后重展开引用它的聚合失败（引用方保持旧快照）：{e}"
-                ),
+            match super::aliases::rewrite_candidate_source_refs_in_tx(
+                &mut *tx,
+                "via_aggregate",
+                old_alias,
+                &alias,
+                target_id,
+            )
+            .await
+            {
+                Ok(v) => touched_aggregates.extend(v),
+                Err(e) => return crate::error::simple_error(e, StatusCode::INTERNAL_SERVER_ERROR),
             }
-            // 验证改到后台：探测逐个走、每个最长 30s，放响应里会让保存接口
-            // 卡住（聚合多候选时尤其明显）。结果写 model_test_results，
-            // UI 卡片稍后经 health/summary 展示。
-            let bg_state = state.clone();
-            let bg_candidates = candidates_json.clone();
-            let bg_alias = alias.clone();
-            tokio::spawn(async move {
-                let Ok(typed) = parse_candidates(&bg_candidates) else { return };
-                for cand in typed {
-                    let ids = vec![cand.account_id];
-                    let mut row =
-                        super::verify::verify_targets(&bg_state, &cand.model, None, &ids).await;
-                    if let Some(v) = row.pop() {
-                        tracing::info!(
-                            "🔀 [aggregate:{bg_alias}] verify {}/{}: {}",
-                            cand.model,
-                            cand.account_id,
-                            match v["success"].as_bool() { Some(true) => "OK", Some(false) => "FAILED", _ => "?" },
-                        );
-                    }
-                }
-            });
-            let mut resp = json!({
-                "success": true,
-                "message": "Aggregate alias set successfully",
-                "candidates": parsed.len(),
-            });
-            if !notes.is_empty() {
-                // 别名候选被展开成了几个账户、丢了哪些停用账户、协议不一致 ——
-                // 这些只有后端知道（用户挑的是别名），不写出来就没人会发现。
-                resp["notes"] = json!(notes);
+            match super::aliases::rewrite_redirecting_alias_targets_in_tx(
+                &mut *tx, old_alias, &alias, None,
+            )
+            .await
+            {
+                Ok(v) => touched_model_aliases.extend(v),
+                Err(e) => return crate::error::simple_error(e, StatusCode::INTERNAL_SERVER_ERROR),
             }
-            Json(resp).into_response()
+            renamed_old = Some(old_alias.clone());
         }
-        Err(e) => crate::error::simple_error(
+    }
+
+    let write_result = if let Some((row_id, _, _, _, _)) = target_row.as_ref() {
+        sqlx::query(
+            "UPDATE aggregate_aliases SET alias = ?, candidates = ?, interval_secs = ?, upstream_api = ?, first_byte_timeout_secs = ?, active_idx = ?, locked = ?, adaptive_split = ?, adaptive_max_spill_pct = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(&alias)
+        .bind(&candidates_json)
+        .bind(interval_secs)
+        .bind(&upstream_api)
+        .bind(first_byte_timeout_secs)
+        .bind(keep_active)
+        .bind(keep_locked)
+        .bind(adaptive_split as i64)
+        .bind(adaptive_max_spill_pct)
+        .bind(row_id)
+        .execute(&mut *tx)
+        .await
+    } else {
+        sqlx::query(
+            "INSERT INTO aggregate_aliases (alias, candidates, interval_secs, upstream_api, first_byte_timeout_secs, active_idx, locked, adaptive_split, adaptive_max_spill_pct, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        )
+        .bind(&alias)
+        .bind(&candidates_json)
+        .bind(interval_secs)
+        .bind(&upstream_api)
+        .bind(first_byte_timeout_secs)
+        .bind(keep_active)
+        .bind(keep_locked)
+        .bind(adaptive_split as i64)
+        .bind(adaptive_max_spill_pct)
+        .execute(&mut *tx)
+        .await
+    };
+    if let Err(e) = write_result {
+        return crate::error::simple_error(
             format!("Failed to set aggregate alias: {e}"),
             StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+    if let Err(e) = tx.commit().await {
+        return crate::error::simple_error(
+            format!("Failed to commit aggregate alias transaction: {e}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+
+    // 提交成功后再清缓存 / 内存态（失败事务不会污染内存）。
+    {
+        let mut router = state.aggregate_router.lock().unwrap();
+        router.remove(&alias);
+        if let Some(old_alias) = renamed_old.as_deref() {
+            router.remove(old_alias);
+        }
+    }
+    state.invalidate_aggregate_cache(&alias);
+    state.invalidate_model_cache(&alias);
+    if let Some(old_alias) = renamed_old.as_deref() {
+        state.invalidate_aggregate_cache(old_alias);
+        state.invalidate_model_cache(old_alias);
+    }
+    if deleted_ordinary_at_alias {
+        match llmux_core::aggregate::aggregates_referencing(&state.pool, &alias).await {
+            Ok(refs) => {
+                for agg in refs {
+                    state.invalidate_aggregate_cache(&agg);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to list aggregates referencing overwritten alias {alias}: {e}"
+                )
+            }
+        }
+        tracing::info!("🔀 Overwrote ordinary alias '{}' with aggregate alias (confirmed)", alias);
+    }
+    for m in &touched_model_aliases {
+        state.invalidate_model_cache(m);
+    }
+    for agg in &touched_aggregates {
+        state.invalidate_aggregate_cache(agg);
+    }
+    if let Ok(mut cache) = state.models_cache.lock() {
+        *cache = None;
+    }
+    state.clear_auth_cache();
+    tracing::info!("🔀 Set aggregate alias {} ({} candidates)", alias, parsed.len());
+    if let Some(old_alias) = renamed_old.as_deref() {
+        tracing::info!("🔀 Renamed aggregate alias {old_alias} -> {alias}");
+    }
+    // 本聚合可能被别的聚合别名引用着（那边存的是拍平快照）。这次候选 / 名字变了，
+    // 立刻把它们重展开 —— 否则「跟着走」的语义只在新引用时才成立。
+    match llmux_core::aggregate::resync_aggregate_candidates(&state.pool, &alias).await {
+        Ok(touched) => {
+            for agg in touched {
+                state.invalidate_aggregate_cache(&agg);
+            }
+        }
+        Err(e) => tracing::warn!(
+            "🔀 聚合别名 {alias} 保存后重展开引用它的聚合失败（引用方保持旧快照）：{e}"
         ),
     }
+    // 验证改到后台：探测逐个走、每个最长 30s，放响应里会让保存接口
+    // 卡住（聚合多候选时尤其明显）。结果写 model_test_results，
+    // UI 卡片稍后经 health/summary 展示。
+    let bg_state = state.clone();
+    let bg_candidates = candidates_json.clone();
+    let bg_alias = alias.clone();
+    tokio::spawn(async move {
+        let Ok(typed) = parse_candidates(&bg_candidates) else { return };
+        for cand in typed {
+            let ids = vec![cand.account_id];
+            let mut row =
+                super::verify::verify_targets(&bg_state, &cand.model, None, &ids).await;
+            if let Some(v) = row.pop() {
+                tracing::info!(
+                    "🔀 [aggregate:{bg_alias}] verify {}/{}: {}",
+                    cand.model,
+                    cand.account_id,
+                    match v["success"].as_bool() { Some(true) => "OK", Some(false) => "FAILED", _ => "?" },
+                );
+            }
+        }
+    });
+    let mut resp = json!({
+        "success": true,
+        "message": "Aggregate alias set successfully",
+        "candidates": parsed.len(),
+    });
+    if !notes.is_empty() {
+        // 别名候选被展开成了几个账户、丢了哪些停用账户、协议不一致 ——
+        // 这些只有后端知道（用户挑的是别名），不写出来就没人会发现。
+        resp["notes"] = json!(notes);
+    }
+    Json(resp).into_response()
 }
 
 pub async fn delete_aggregate_alias(
