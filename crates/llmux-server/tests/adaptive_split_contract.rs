@@ -399,8 +399,6 @@ async fn only_streaming_success_feeds_baseline() {
             1500,
             success,
             None,
-            None,
-            None,
             Some(500),
             is_stream,
             None,

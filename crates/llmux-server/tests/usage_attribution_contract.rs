@@ -84,8 +84,6 @@ async fn attribution_columns_record_requested_model_aggregate_and_candidate_inde
             1500,
             true,
             None,
-            None,
-            None,
             Some(500),
             true,
             None,

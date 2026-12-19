@@ -68,131 +68,8 @@ fn upstream_responses_failure(back: Back, target: Protocol, data: &Value) -> Opt
     llmux_core::proxy::responses::responses_failure(data)
 }
 
-/// How a streaming aggregate response actually ended.
-///
-/// The aggregate dispatcher knows the upstream only once HTTP headers arrive.
-/// A 200 only means the candidate accepted the request, not that the stream
-/// reached a successful terminal event. Promotion/migration is therefore
-/// deferred to actual terminal completion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StreamOutcome {
-    Completed,
-    Failed,
-    Truncated,
-    Cancelled,
-}
-
-/// Deferred aggregate-candidate outcome for one streaming response.
-///
-/// `Completed` records success and runs the normal three-confirm migration;
-/// `Failed`/`Truncated` mark the candidate failed without advancing `active`;
-/// `Cancelled` means the downstream went away and is neutral to the upstream
-/// candidate. `settled` makes the outcome idempotent across early-return paths
-/// in the streaming task.
-#[derive(Clone)]
-pub(crate) struct AggregateStreamTracker {
-    alias: String,
-    hit: usize,
-    len: usize,
-    anchor_attempted: bool,
-    router: std::sync::Arc<std::sync::Mutex<llmux_core::aggregate::AggregateRouter>>,
-    pool: sqlx::SqlitePool,
-    settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// In-flight concurrency guard for the winning upstream call. Kept in the
-    /// tracker so a streaming response holds it until the async stream task
-    /// drops its last tracker clone.
-    smart_in_flight: Option<std::sync::Arc<llmux_core::smart_route::InFlightGuard>>,
-}
-
-impl AggregateStreamTracker {
-    pub(crate) fn new(
-        alias: String,
-        hit: usize,
-        len: usize,
-        anchor_attempted: bool,
-        router: std::sync::Arc<std::sync::Mutex<llmux_core::aggregate::AggregateRouter>>,
-        pool: sqlx::SqlitePool,
-    ) -> Self {
-        Self {
-            alias,
-            hit,
-            len,
-            anchor_attempted,
-            router,
-            pool,
-            settled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            smart_in_flight: None,
-        }
-    }
-
-    pub(crate) fn set_in_flight(&mut self, guard: llmux_core::smart_route::InFlightGuard) {
-        self.smart_in_flight = Some(std::sync::Arc::new(guard));
-    }
-
-    pub(crate) async fn finish(&self, outcome: StreamOutcome) {
-        if self
-            .settled
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return;
-        }
-        match outcome {
-            StreamOutcome::Completed => {
-                let switched = {
-                    let mut router = self.router.lock().unwrap();
-                    router.note_candidate_success(&self.alias, self.hit, self.len);
-                    router.record_request_outcome(
-                        &self.alias,
-                        self.hit,
-                        self.len,
-                        Instant::now(),
-                        self.anchor_attempted,
-                    )
-                };
-                if switched {
-                    tracing::info!(
-                        "🔀 [agg:{}] stream candidate {} completed — V migrated",
-                        self.alias,
-                        self.hit
-                    );
-                    llmux_core::aggregate::persist_active(&self.pool, &self.alias, self.hit).await;
-                }
-            }
-            StreamOutcome::Failed | StreamOutcome::Truncated => {
-                let label = match outcome {
-                    StreamOutcome::Failed => "failed",
-                    StreamOutcome::Truncated => "truncated",
-                    _ => unreachable!(),
-                };
-                tracing::warn!(
-                    "🔀 [agg:{}] stream candidate {} {label} before terminal success — no migration",
-                    self.alias,
-                    self.hit
-                );
-                self.router
-                    .lock()
-                    .unwrap()
-                    .note_candidate_failure(&self.alias, self.hit, self.len);
-            }
-            StreamOutcome::Cancelled => {
-                tracing::info!(
-                    "🔀 [agg:{}] stream candidate {} cancelled downstream — neutral outcome",
-                    self.alias,
-                    self.hit
-                );
-            }
-        }
-    }
-}
-
-pub(crate) async fn report_stream_outcome(
-    tracker: Option<&AggregateStreamTracker>,
-    outcome: StreamOutcome,
-) {
-    if let Some(tracker) = tracker {
-        tracker.finish(outcome).await;
-    }
-}
+pub(crate) use super::stream::{AggregateStreamTracker, StreamOutcome, report_stream_outcome};
+use super::executor::{build_target_request, refresh_for_dispatch};
 
 /// Build the forward body and the matching back-conversion for one
 /// (ingress, target) pair. Both dispatchers use this so the matrix cannot drift.
@@ -507,35 +384,11 @@ pub(crate) async fn dispatch_with_conversion(
             }
         };
 
-        // Build the provider request for the target protocol, preserving the
-        // existing base_url / anthropic_base_url transport (read-only).
-        // codex 原生账户：JWT 过期就先 refresh（`auth.go:borrow` 的 proactive 路径）。
-        // `account` 是 `&` 借用不能改 —— refresh 后重建 owned 副本再 build。
         let mut refreshed_owned;
-        let mut account = if llmux_core::adapters::is_codex_native(account) {
-            match llmux_core::codex_auth::load_creds(account) {
-                Some(creds) if creds.is_expired() => {
-                    match llmux_core::codex_auth::refresh_and_save(&state.pool, account.id, &account.codex_auth_json).await {
-                        Ok(new_json) => {
-                            tracing::info!("🔑 codex token refreshed pre-request for account {}", account.alias);
-                            refreshed_owned = llmux_core::adapters::Account { codex_auth_json: new_json, ..account.clone() };
-                            &refreshed_owned
-                        }
-                        Err(e) => {
-                            last_error = Some(format!("Codex token refresh failed for {}: {e}", account.alias));
-                            failed_candidates += 1;
-                            continue;
-                        }
-                    }
-                }
-                _ => account,
-            }
-        } else if llmux_core::adapters::is_gemini_pro(account) {
-            // Google AI Pro：请求前按 expiry_date 刷新（空闲账户到期后不会自我锁死）。
-            refreshed_owned = llmux_core::gemini_auth::ensure_fresh(&state.pool, account, &state.master_key).await;
-            &refreshed_owned
-        } else {
-            account
+        let mut account = match refresh_for_dispatch(&state, account).await {
+            Ok(Some(fresh)) => { refreshed_owned = fresh; &refreshed_owned }
+            Ok(None) => account,
+            Err(error) => { last_error = Some(error); failed_candidates += 1; continue; }
         };
         let gemini_upstream = llmux_core::adapters::is_gemini_pro(account);
         let gemini_body = if gemini_upstream {
@@ -1133,22 +986,6 @@ pub(crate) async fn dispatch_with_conversion(
     middleware::send_error(&error_msg, "upstream_error", StatusCode::BAD_GATEWAY, is_anthropic)
 }
 
-/// Build the upstream `ProviderRequest` for a given target protocol.
-///
-/// Delegates to `adapters::build_passthrough_with_beta` so the new
-/// `chat/responses/messages_endpoint` columns (with legacy `base_url` fallback
-/// via `protocol::endpoint_for`) are honored. Anthropic headers are set when
-/// the target is `Messages`.
-
-fn build_target_request(
-    account: &adapters::Account,
-    target: Protocol,
-    body: &Value,
-    anthropic_beta: &Option<String>,
-) -> ProviderRequest {
-    adapters::build_passthrough_with_beta(account, target, body, anthropic_beta.as_deref())
-}
-
 /// Convert one non-streaming upstream body back to the client protocol and
 /// return `(converted, prompt, completion, cache_read, cache_create)`.
 /// Mirrors the `Back` variants used by the streaming path.
@@ -1400,7 +1237,7 @@ fn responses_body_shape(body: &Value) -> String {
 pub(crate) async fn dispatch_aggregate_with_conversion(
     ingress: Protocol,
     state: AppState,
-    auth: AuthContext,
+    _auth: AuthContext,
     uri: axum::http::Uri,
     headers: HeaderMap,
     body: Value,
@@ -1570,7 +1407,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             result => {
                 let reason = match result {
                     Ok(Some(_)) => "retired model",
-                    Ok(None) => "missing, inactive, retired or unusable account",
+                    Ok(None) => "not found or inactive, retired or unusable",
                     Err(_) => "account lookup failed",
                 };
                 super::helpers::note_skip_reason(&mut last_error, format!("Candidate {i} account {}: {reason}", cand.account_id));
@@ -1585,34 +1422,17 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             cooled_skips += 1;
             continue;
         }
-        // codex 原生账户：JWT 过期就先 refresh（与 dispatch_with_conversion 主循环同逻辑）。
-        if llmux_core::adapters::is_gemini_pro(&account) {
-            account = llmux_core::gemini_auth::ensure_fresh(&state.pool, &account, &state.master_key).await;
-        }
-        if llmux_core::adapters::is_codex_native(&account) {
-            match llmux_core::codex_auth::load_creds(&account) {
-                Some(creds) if creds.is_expired() => {
-                    match llmux_core::codex_auth::refresh_and_save(&state.pool, account.id, &account.codex_auth_json).await {
-                        Ok(new_json) => {
-                            tracing::info!("🔑 codex token refreshed pre-request for account {}", account.alias);
-                            account = llmux_core::adapters::Account { codex_auth_json: new_json, ..account.clone() };
-                        }
-                        Err(e) => {
-                            last_error = Some(format!("Codex token refresh failed for {}: {e}", account.alias));
-                            failed_candidates += 1;
-                            continue;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
         // Per-candidate target computation (Task 6).
         let mut target = tool_aware_target(ingress, mode, &account, &cand.model, &custom_tools);
         if !llmux_core::protocol::supports(&account, target) {
             crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Candidate {} account {} does not support {:?} target", i, cand.account_id, target));
             failed_candidates += 1;
             continue;
+        }
+        match refresh_for_dispatch(&state, &account).await {
+            Ok(Some(fresh)) => account = fresh,
+            Ok(None) => {}
+            Err(error) => { last_error = Some(error); unavailable_skips += 1; continue; }
         }
         let mut patched = body.clone();
         patched["model"] = Value::String(cand.model.clone());
@@ -2596,7 +2416,7 @@ async fn anthropic_to_responses_streaming(
 /// (e.g. "chat/completions" or "responses").
 async fn openai_dispatch(
     state: AppState,
-    auth: AuthContext,
+    _auth: AuthContext,
     uri: axum::http::Uri,
     _headers: HeaderMap,
     body: Value,
