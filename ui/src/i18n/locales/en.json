@@ -396,6 +396,42 @@
     }
   },
   "models": {
+    "tabs": {
+      "routing": "Routes",
+      "catalog": "Model catalog",
+      "health": "Health"
+    },
+    "addMenu": {
+      "label": "Add",
+      "aliasHint": "Bind an account or redirect to a model or route.",
+      "aggregateHint": "Set candidate priority, failover and traffic splitting."
+    },
+    "pagination": {
+      "prev": "Previous page",
+      "next": "Next page",
+      "range": "{{from}}–{{to}} of {{total}}",
+      "page": "Page {{page}} of {{total}}"
+    },
+    "health": {
+      "title": "Model health",
+      "subtitle": "Latest probes and traffic by account and model",
+      "total": "Total",
+      "ok": "Healthy",
+      "failed": "Failed",
+      "suspended": "Cooling down",
+      "empty": "No health data yet. Refresh or run a probe.",
+      "account": "Account",
+      "model": "Model",
+      "status": "Status",
+      "protocol": "Protocol",
+      "latency": "Latency",
+      "lastChecked": "Last checked",
+      "cooldown": "Retry in {{t}} ({{n}} consecutive failures)",
+      "refreshError": "Health refresh failed: {{error}}"
+    },
+    "queueStartFailed": "Could not start {{label}}: {{error}}",
+    "queueStartFailedDetail": "Could not start probe queue",
+    "refreshError": "Refresh failed: {{error}}",
     "title": "Model Management",
     "subtitle": "Explore available models and manage custom aliases.",
     "fixedProtocolHint": "{{category}} accounts only support {{protocol}} (upstream endpoint is fixed by the backend), so this cannot be changed.",

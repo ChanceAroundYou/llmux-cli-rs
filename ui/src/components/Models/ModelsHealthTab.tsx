@@ -1,0 +1,247 @@
+import React, { useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { RefreshCcw } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { parseServerDate } from '@/utils/date';
+import { fmtSec } from '@/utils/format';
+import { cn } from '@/lib/utils';
+import { Pagination, paginate, paginationMeta } from './Pagination';
+import { formatCooldownSeconds, useCooldownRemaining } from './CooldownCountdown';
+import type { ModelHealthResult } from './types';
+
+export type HealthAccount = {
+  id: number | string;
+  alias: string;
+  provider_id?: string | null;
+};
+
+export type HealthRow = {
+  key: string;
+  accountId: number | null;
+  accountAlias: string | null;
+  providerId: string | null;
+  model: string;
+  result: ModelHealthResult;
+};
+
+export const HEALTH_PAGE_SIZE = 50;
+
+export function parseHealthKey(key: string): { accountId: number | null; model: string } {
+  const idx = key.indexOf(':');
+  if (idx === -1) return { accountId: null, model: key };
+  const prefix = key.slice(0, idx);
+  if (prefix === 'na' || prefix === '') return { accountId: null, model: key.slice(idx + 1) };
+  const accountId = Number(prefix);
+  if (!Number.isFinite(accountId)) return { accountId: null, model: key };
+  return { accountId, model: key.slice(idx + 1) };
+}
+
+export function buildHealthRows(
+  testResults: Record<string, ModelHealthResult>,
+  accounts: readonly HealthAccount[],
+): HealthRow[] {
+  const accountById = new Map<number, HealthAccount>();
+  for (const account of accounts || []) {
+    accountById.set(Number(account.id), account);
+  }
+  const rows: HealthRow[] = Object.entries(testResults || {}).map(([key, result]) => {
+    const { accountId, model } = parseHealthKey(key);
+    const account = accountId != null ? accountById.get(accountId) : undefined;
+    return {
+      key,
+      accountId,
+      accountAlias: account?.alias ?? null,
+      providerId: account?.provider_id ?? null,
+      model,
+      result,
+    };
+  });
+  rows.sort((a, b) => {
+    const sa = a.result?.suspension?.suspended ? 0 : 1;
+    const sb = b.result?.suspension?.suspended ? 0 : 1;
+    if (sa !== sb) return sa - sb;
+    const fa = a.result?.success ? 1 : 0;
+    const fb = b.result?.success ? 1 : 0;
+    if (fa !== fb) return fa - fb;
+    const aa = a.accountAlias || '';
+    const ab = b.accountAlias || '';
+    return aa.localeCompare(ab) || a.model.localeCompare(b.model) || a.key.localeCompare(b.key);
+  });
+  return rows;
+}
+
+function formatHealthTime(value: string | undefined, language: string): string {
+  if (!value) return '—';
+  const date = parseServerDate(value);
+  if (!date || Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString(language, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function HealthRowView({ row }: { row: HealthRow }) {
+  const { t, i18n } = useTranslation();
+  const susp = row.result?.suspension;
+  const suspended = Boolean(susp?.suspended);
+  const remainingSecs = useCooldownRemaining(suspended ? susp?.remaining_secs ?? 0 : 0);
+  const cooldownText = formatCooldownSeconds(remainingSecs);
+
+  let statusLabel: string;
+  let statusClass: string;
+  if (row.result?.loading) {
+    statusLabel = t('models.testing');
+    statusClass = 'text-muted-foreground';
+  } else if (suspended) {
+    statusLabel = t('models.health.suspended', '冷却中');
+    statusClass = 'text-muted-foreground';
+  } else if (row.result?.success) {
+    statusLabel = t('models.health.ok', '正常');
+    statusClass = 'text-success';
+  } else {
+    statusLabel = t('models.health.failed', '失败');
+    statusClass = 'text-destructive';
+  }
+
+  const protocols = row.result?.supported?.length
+    ? row.result.supported.join(' / ')
+    : row.result?.via || '—';
+
+  return (
+    <tr className="border-t border-border/60 align-top">
+      <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">
+        {row.accountAlias || (row.accountId != null ? `#${row.accountId}` : '—')}
+        {row.providerId && <span className="block text-[10px] opacity-60">{row.providerId}</span>}
+      </td>
+      <td className="px-3 py-2 text-xs font-medium break-all">
+        {row.model}
+        {row.result?.error && (
+          <span className="block text-[11px] font-normal text-destructive" title={row.result.error}>
+            {row.result.error}
+          </span>
+        )}
+      </td>
+      <td className={cn('px-3 py-2 text-xs whitespace-nowrap', statusClass)}>
+        {statusLabel}
+        {suspended && remainingSecs > 0 && (
+          <span className="block text-[11px] text-muted-foreground font-normal">
+            {t('models.health.cooldown', '{{t}} 后可重试（连续失败 {{n}} 次）', {
+              t: cooldownText,
+              n: susp?.failures ?? 0,
+            })}
+          </span>
+        )}
+      </td>
+      <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">{protocols}</td>
+      <td className="px-3 py-2 text-xs text-success font-bold whitespace-nowrap">
+        {row.result?.latency != null ? fmtSec(row.result.latency) : '—'}
+      </td>
+      <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">
+        {formatHealthTime(row.result?.lastChecked, i18n.language)}
+      </td>
+    </tr>
+  );
+}
+
+export function ModelsHealthTab({
+  testResults,
+  accounts,
+  isRefreshing,
+  onRefresh,
+}: {
+  testResults: Record<string, ModelHealthResult>;
+  accounts: readonly HealthAccount[];
+  isRefreshing?: boolean;
+  onRefresh?: () => void;
+}) {
+  const { t } = useTranslation();
+  const [page, setPage] = useState(1);
+  const rows = useMemo(() => buildHealthRows(testResults, accounts), [testResults, accounts]);
+  const summary = useMemo(() => {
+    let ok = 0;
+    let failed = 0;
+    let suspended = 0;
+    let loading = 0;
+    for (const row of rows) {
+      if (row.result?.loading) loading += 1;
+      else if (row.result?.suspension?.suspended) suspended += 1;
+      else if (row.result?.success) ok += 1;
+      else failed += 1;
+    }
+    return { total: rows.length, ok, failed, suspended, loading };
+  }, [rows]);
+  const meta = paginationMeta(rows.length, page, HEALTH_PAGE_SIZE);
+  const visibleRows = paginate(rows, page, HEALTH_PAGE_SIZE);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-2 px-1">
+        <div>
+          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-[0.2em] flex items-center gap-2">
+            {t('models.health.title', '健康状态')}
+          </h2>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {t('models.health.subtitle', '按账户与模型隔离的最近拨测 / 真实流量健康结果')}
+          </p>
+        </div>
+        {onRefresh && (
+          <Button variant="outline" size="sm" onClick={onRefresh} disabled={isRefreshing}>
+            <RefreshCcw size={14} className={cn(isRefreshing && 'animate-spin')} />
+            {t('models.actions.refresh')}
+          </Button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+        {[
+          [t('models.health.total', '总计'), summary.total, 'text-foreground'],
+          [t('models.health.ok', '正常'), summary.ok, 'text-success'],
+          [t('models.health.failed', '失败'), summary.failed, 'text-destructive'],
+          [t('models.health.suspended', '冷却中'), summary.suspended, 'text-muted-foreground'],
+          [t('models.testing'), summary.loading, 'text-muted-foreground'],
+        ].map(([label, value, tone]) => (
+          <div key={String(label)} className="rounded-lg border border-border bg-card px-3 py-2">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">{label}</div>
+            <div className={cn('mt-0.5 text-lg font-semibold tabular-nums', tone)}>{value}</div>
+          </div>
+        ))}
+      </div>
+
+      {rows.length === 0 ? (
+        <div className="py-16 text-center border-2 border-dashed border-border rounded-3xl">
+          <p className="text-sm text-muted-foreground font-medium italic">
+            {t('models.health.empty', '暂无健康记录，刷新或拨测后出现')}
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="overflow-x-auto rounded-xl border border-border bg-card">
+            <table className="w-full border-collapse text-left">
+              <thead className="bg-muted/30 text-[10px] uppercase tracking-wider text-muted-foreground">
+                <tr>
+                  <th className="px-3 py-2 font-semibold">{t('models.health.account', '账户')}</th>
+                  <th className="px-3 py-2 font-semibold">{t('models.health.model', '模型')}</th>
+                  <th className="px-3 py-2 font-semibold">{t('models.health.status', '状态')}</th>
+                  <th className="px-3 py-2 font-semibold">{t('models.health.protocol', '协议')}</th>
+                  <th className="px-3 py-2 font-semibold">{t('models.health.latency', '耗时')}</th>
+                  <th className="px-3 py-2 font-semibold">{t('models.health.lastChecked', '最近检查')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleRows.map(row => <HealthRowView key={row.key} row={row} />)}
+              </tbody>
+            </table>
+          </div>
+          <Pagination
+            page={meta.page}
+            pageSize={HEALTH_PAGE_SIZE}
+            totalItems={rows.length}
+            onPageChange={setPage}
+          />
+        </>
+      )}
+    </div>
+  );
+}

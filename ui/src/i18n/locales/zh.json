@@ -398,6 +398,42 @@
     }
   },
   "models": {
+    "tabs": {
+      "routing": "路由管理",
+      "catalog": "模型目录",
+      "health": "健康"
+    },
+    "addMenu": {
+      "label": "新增",
+      "aliasHint": "绑定账户，或重定向到模型或其他路由。",
+      "aggregateHint": "配置候选优先级、故障转移和分流。"
+    },
+    "pagination": {
+      "prev": "上一页",
+      "next": "下一页",
+      "range": "第 {{from}}–{{to}} 条，共 {{total}} 条",
+      "page": "第 {{page}} / {{total}} 页"
+    },
+    "health": {
+      "title": "健康状态",
+      "subtitle": "按账户和模型显示最近拨测和实际请求结果",
+      "total": "总计",
+      "ok": "正常",
+      "failed": "失败",
+      "suspended": "冷却中",
+      "empty": "暂无健康记录，请刷新或拨测",
+      "account": "账户",
+      "model": "模型",
+      "status": "状态",
+      "protocol": "协议",
+      "latency": "耗时",
+      "lastChecked": "最近检查",
+      "cooldown": "{{t}} 后可重试（连续失败 {{n}} 次）",
+      "refreshError": "健康状态刷新失败：{{error}}"
+    },
+    "queueStartFailed": "{{label}}启动失败：{{error}}",
+    "queueStartFailedDetail": "启动拨测队列失败",
+    "refreshError": "刷新失败：{{error}}",
     "title": "模型管理",
     "subtitle": "查看可用模型并管理自定义别名。",
     "fixedProtocolHint": "{{category}} 账户只支持 {{protocol}} 协议（上游地址由后端固定），不能修改。",

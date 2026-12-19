@@ -5,44 +5,53 @@ import {
   Box,
   Search,
   RefreshCcw,
-  ChevronRight,
-  Plus,
   Save,
   Trash2,
-  LayoutGrid,
   Zap,
   ArrowRight,
-  Copy,
   Layers,
   ChevronUp,
   ChevronDown,
-  PauseCircle,
-  Ban,
-  RotateCcw,
-  Lock,
-  Unlock
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Dialog, ConfirmDialog } from '../components/Modal';
 import { CopyButton } from '../components/CopyButton';
-import { parseServerDate } from '../utils/date';
 import { fmtSec } from '../utils/format';
 import { cn } from '../lib/utils'
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { AddMenu } from '@/components/Models/AddMenu';
+import { Pagination, paginate, paginationMeta } from '@/components/Models/Pagination';
+import { ModelGridCard } from '@/components/Models/ModelGridCard';
+import { ModelsHealthTab } from '@/components/Models/ModelsHealthTab';
+import type { ModelHealthResult } from '@/components/Models/types';
 
-function formatContextLength(n: number): string {
-  if (n >= 1_000_000) {
-    const m = n / 1_000_000;
-    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
-  }
-  if (n >= 1_000) {
-    const k = n / 1_000;
-    return Number.isInteger(k) ? `${k}K` : `${k.toFixed(1)}K`;
-  }
-  return `${n}`;
-}
+const ALIAS_PAGE_SIZE = 12;
+const AGGREGATE_PAGE_SIZE = 12;
+const MODEL_PAGE_SIZE = 20;
+
+type OrdinaryAliasPending = {
+  target: string;
+  provider: string;
+  selectedAccountIds: number[];
+  preferredAccountId: number | null;
+  downstreamMode: string;
+  firstByteTimeoutSecs: number | null;
+  id?: number;
+};
+
+type AggregateAliasPending = {
+  candidates: AggregateCandidateInput[];
+  upstreamApi: string;
+  firstByteTimeoutSecs: number | null;
+  adaptive: { split: boolean; maxSpillPct: number };
+  id?: number;
+};
+
+type OverwriteConfirm =
+  | { kind: 'ordinary'; alias: string; pending: AggregateAliasPending }
+  | { kind: 'aggregate'; alias: string; pending: OrdinaryAliasPending };
 
 // 下游模式（downstreamMode）→ 协议；default 表示尽可能透传（不过滤账户）
 const DOWNSTREAM_MODES = ['default', 'chat', 'responses', 'messages'];
@@ -91,11 +100,11 @@ type AggregateCandidateRow = {
 const isAliasRefRow = (c: AggregateCandidateRow) => c.alias_ref != null || c.aggregate_ref != null;
 const isAggregateRefRow = (c: AggregateCandidateRow) => c.aggregate_ref != null;
 /// 引用来源已消失（那条普通别名被删/改名）—— 后端保存时会 400，运行时也会跳过该候选。
-const missingViaAlias = (c: AggregateCandidateRow, ordinary: { alias: string }[]) =>
-  !!c.via_alias && !ordinary.some(a => a.alias === c.via_alias);
+const missingViaAlias = (c: AggregateCandidateRow, ordinaryAliases: ReadonlySet<string>) =>
+  !!c.via_alias && !ordinaryAliases.has(c.via_alias);
 /// 同上，来源是聚合别名（`missing_aggregate_sources` 的另一半）。
-const missingViaAggregate = (c: AggregateCandidateRow, aggregates: { alias: string }[]) =>
-  !!c.via_aggregate && !aggregates.some(a => a.alias === c.via_aggregate);
+const missingViaAggregate = (c: AggregateCandidateRow, aggregateAliases: ReadonlySet<string>) =>
+  !!c.via_aggregate && !aggregateAliases.has(c.via_aggregate);
 
 /// 拨测入口按钮。三个入口（别名 / 聚合 / 模型）视觉与交互完全一致，只有待测集合
 /// 不同；各自持有独立状态，所以点其中一个不会让另外两个也显示「测试中」。
@@ -135,10 +144,72 @@ function ScopeTestButton({
 }
 
 export default function Models() {
-  const { t, i18n } = useTranslation();
-  const { availableModels, aliases, aggregateAliases, accounts, isLoading, streaming, healthCache, queueCache, fetchModels, streamModels, fetchAliases, fetchAggregateAliases, fetchAccounts, fetchSummary, addAlias, deleteAlias, saveAggregateAlias, deleteAggregateAlias, setAggregateActive, setAggregateLock, setModelDisabled, testModel } = useModelsStore();
+  const { t } = useTranslation();
+  const { availableModels, aliases, aggregateAliases, accounts, isLoading, streaming, error: modelsError, healthCache, queueCache, streamModels, fetchAliases, fetchAggregateAliases, fetchAccounts, fetchSummary, addAlias, deleteAlias, saveAggregateAlias, deleteAggregateAlias, setAggregateActive, setAggregateLock, setModelDisabled, testModel } = useModelsStore();
   const safeModels = availableModels || [];
   const safeAccounts = accounts || [];
+  const [activeTab, setActiveTab] = useState<'routing' | 'catalog' | 'health'>('routing');
+  const [aliasPage, setAliasPage] = useState(1);
+  const [aggregatePage, setAggregatePage] = useState(1);
+  const [modelPage, setModelPage] = useState(1);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [queueError, setQueueError] = useState<{ scope: TestScope; label: string; message: string } | null>(null);
+
+  // Account / model / alias indexes: render loops and modals look these up instead of
+  // repeatedly scanning the arrays with find/some/filter on every keystroke or tick.
+  const accountById = useMemo(() => {
+    const map = new Map<number, typeof safeAccounts[number]>();
+    for (const account of safeAccounts) map.set(Number(account.id), account);
+    return map;
+  }, [safeAccounts]);
+  const accountByAlias = useMemo(() => {
+    const map = new Map<string, typeof safeAccounts[number]>();
+    for (const account of safeAccounts) {
+      if (account.alias) map.set(account.alias, account);
+    }
+    return map;
+  }, [safeAccounts]);
+  const activeAccounts = useMemo(() => safeAccounts.filter(a => a.is_active === 1), [safeAccounts]);
+  const modelByOwnerAndId = useMemo(() => {
+    const map = new Map<string, typeof safeModels[number]>();
+    for (const model of safeModels) map.set(`${model.owned_by}:${model.id}`, model);
+    return map;
+  }, [safeModels]);
+  const modelOwnersById = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const model of safeModels) {
+      let owners = map.get(model.id);
+      if (!owners) {
+        owners = new Set();
+        map.set(model.id, owners);
+      }
+      owners.add(model.owned_by);
+    }
+    return map;
+  }, [safeModels]);
+  const modelsByOwner = useMemo(() => {
+    const map = new Map<string, typeof safeModels>();
+    for (const model of safeModels) {
+      const list = map.get(model.owned_by);
+      if (list) list.push(model);
+      else map.set(model.owned_by, [model]);
+    }
+    return map;
+  }, [safeModels]);
+  const aliasByName = useMemo(() => {
+    const map = new Map<string, typeof aliases[number]>();
+    for (const alias of aliases) map.set(alias.alias, alias);
+    return map;
+  }, [aliases]);
+  const aliasNames = useMemo(() => new Set(aliases.map(a => a.alias)), [aliases]);
+  const aggregateByName = useMemo(() => {
+    const map = new Map<string, typeof aggregateAliases[number]>();
+    for (const agg of aggregateAliases) map.set(agg.alias, agg);
+    return map;
+  }, [aggregateAliases]);
+  const aggregateNames = useMemo(() => new Set(aggregateAliases.map(a => a.alias)), [aggregateAliases]);
+
   const [search, setSearch] = useState('');
   const [activeProvider, setActiveProvider] = useState<string>('');
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -147,7 +218,7 @@ export default function Models() {
   const [targetOpen, setTargetOpen] = useState(false);
   const [aliasForm, setAliasForm] = useState({ alias: '', target: '', provider: '', selectedAccountIds: [] as number[], preferredAccountId: null as number | null, downstreamMode: 'chat' as string, firstByteTimeoutSecs: null as number | null });
   // 选中的账户都是同一种固定端点账户 → 下游协议唯一，选择器改为只读展示。
-  const selectedFixedProtocols = aliasForm.selectedAccountIds.map(id => fixedProtocolFor(safeAccounts.find(a => a.id === id)));
+  const selectedFixedProtocols = aliasForm.selectedAccountIds.map(id => fixedProtocolFor(accountById.get(Number(id))));
   const aliasFixedProtocol = selectedFixedProtocols.length > 0 && selectedFixedProtocols.every(p => p === selectedFixedProtocols[0])
     ? selectedFixedProtocols[0] : null;
   const aliasDownstreamMode = aliasFixedProtocol ?? (aliasForm.downstreamMode || 'default');
@@ -156,13 +227,27 @@ export default function Models() {
   // 测速/健康按账户隔离：key = accountId:modelId（避免同名模型互串）
   const healthKey = (accountId: number | null | undefined, modelId: string) => `${accountId ?? 'na'}:${modelId}`;
   const modelAccountId = (owned_by: string, modelId: string): number | null => {
-    const m = safeModels.find(x => x.owned_by === owned_by && x.id === modelId);
-    if (!m) return null;
-    const acc = safeAccounts.find(a => a.alias === owned_by);
+    if (!modelByOwnerAndId.has(`${owned_by}:${modelId}`)) return null;
+    const acc = accountByAlias.get(owned_by);
     return acc ? Number(acc.id) : null;
   };
+  const aliasAccountIdFor = (a: typeof aliases[number]): number | null => {
+    let accountId: number | null = null;
+    if (a.account_ids) {
+      try {
+        const ids: number[] = JSON.parse(a.account_ids);
+        if (ids.length) accountId = Number(ids[0]);
+      } catch {}
+    }
+    if (accountId == null && a.preferred_account_id != null) accountId = Number(a.preferred_account_id);
+    if (accountId == null && a.provider_id) {
+      const acc = accountByAlias.get(a.provider_id);
+      if (acc) accountId = Number(acc.id);
+    }
+    return accountId;
+  };
 
-  const [testResults, setTestResults] = useState<Record<string, { success: boolean; latency?: number; error?: string; loading?: boolean; lastChecked?: string; limitsCache?: any; limitsUpdatedAt?: string; via?: string | null; supported?: string[]; suspension?: { suspended: boolean; failures: number; remaining_secs: number; last_error?: string | null } | null }>>({});
+  const [testResults, setTestResults] = useState<Record<string, ModelHealthResult>>({});
   const [gridQueue, setGridQueue] = useState<QueueStatus>(IDLE_QUEUE);
   const [aliasQueue, setAliasQueue] = useState<QueueStatus>(IDLE_QUEUE);
   const [aggregateQueue, setAggregateQueue] = useState<QueueStatus>(IDLE_QUEUE);
@@ -185,12 +270,20 @@ export default function Models() {
   };
   const [aliasToDelete, setAliasToDelete] = useState<{id: number, name: string} | null>(null);
   const [aggregateToDelete, setAggregateToDelete] = useState<{id: number, name: string} | null>(null);
-  const [overwriteConfirm, setOverwriteConfirm] = useState<{ kind: 'ordinary'|'aggregate', alias: string, pending: any } | null>(null);
+  const [overwriteConfirm, setOverwriteConfirm] = useState<OverwriteConfirm | null>(null);
   const [editingAliasId, setEditingAliasId] = useState<number | null>(null);
   const [isAggregateModalOpen, setIsAggregateModalOpen] = useState(false);
   const [editingAggregateId, setEditingAggregateId] = useState<number | null>(null);
   const [aggregateForm, setAggregateForm] = useState<{ alias: string; downstreamMode: string; candidates: AggregateCandidateRow[]; firstByteTimeoutSecs: number | ''; adaptiveSplit: boolean; adaptiveMaxSpillPct: number }>({ alias: '', downstreamMode: 'chat', candidates: [{ account_id: '', model: '' }], firstByteTimeoutSecs: '', adaptiveSplit: false, adaptiveMaxSpillPct: 50 });
   const [aggregateFormNotice, setAggregateFormNotice] = useState<string | null>(null);
+  const selectableAggregateRefs = useMemo(
+    () => aggregateAliases.filter(a => a.alias !== aggregateForm.alias.trim()),
+    [aggregateAliases, aggregateForm.alias],
+  );
+  const selectableAliasRefs = useMemo(
+    () => aliases.filter(a => a.alias !== aggregateForm.alias.trim()),
+    [aliases, aggregateForm.alias],
+  );
   /// 保存后后端回的话：别名候选展开成了什么、丢了哪些停用账户、协议不一致。
   /// 只有后端知道，不显示出来用户只会问「为什么没走到那个候选」。
   const [aggregateSaveNotes, setAggregateSaveNotes] = useState<string[]>([]);
@@ -210,43 +303,71 @@ export default function Models() {
   };
 
   const fetchHealth = async () => {
+    setHealthLoading(true);
     try {
       const res = await apiFetch('/api/models/health');
-      if (res.ok) {
-        const data: any[] = await res.json();
-        setTestResults(prev => {
-          const next = { ...prev };
-          // 按 (account_id, model) 隔离写入，不再按裸 model 合并
-          data.forEach((row: any) => {
-            const key = healthKey(row.account_id, row.model);
-            if (next[key]?.loading) return;
-            next[key] = {
-              success: Boolean(row.success),
-              latency: row.latency,
-              error: row.error,
-              lastChecked: row.last_checked,
-              limitsCache: row.limits_cache,
-              limitsUpdatedAt: row.limits_cache_updated_at,
-              via: (row.supported?.[0] ?? row.via) ?? null,
-              supported: Array.isArray(row.supported) ? row.supported : undefined,
-              suspension: row.suspension ?? null,
-            };
-          });
-          return next;
-        });
+      if (!res.ok) {
+        setHealthError(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`);
+        return;
       }
+      const data: any[] = await res.json();
+      setHealthError(null);
+      setTestResults(prev => {
+        const next = { ...prev };
+        // 按 (account_id, model) 隔离写入，不再按裸 model 合并
+        data.forEach((row: any) => {
+          const key = healthKey(row.account_id, row.model);
+          if (next[key]?.loading) return;
+          next[key] = {
+            success: Boolean(row.success),
+            latency: row.latency,
+            error: row.error,
+            lastChecked: row.last_checked,
+            limitsCache: row.limits_cache,
+            limitsUpdatedAt: row.limits_cache_updated_at,
+            via: (row.supported?.[0] ?? row.via) ?? null,
+            supported: Array.isArray(row.supported) ? row.supported : undefined,
+            suspension: row.suspension ?? null,
+          };
+        });
+        return next;
+      });
     } catch (e) {
       console.error("Failed to fetch models health", e);
+      setHealthError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setHealthLoading(false);
     }
   };
 
-  // 1. 初始加载：models snapshot + summary 聚合(5→1)，随后增量流。summary 失败自动回退到 fan-out。
+  // 模型清单走 SSE，只在打开目录页或需要清单的编辑器时启动；默认路由页只拿 summary。
+  const modelsRequestedRef = useRef(false);
+  const ensureModelsLoaded = () => {
+    if (modelsRequestedRef.current) return;
+    modelsRequestedRef.current = true;
+    void streamModels(false);
+  };
+  const handleRefresh = () => {
+    const needsModels = activeTab === 'catalog' || isModalOpen || isAggregateModalOpen;
+    if (needsModels) {
+      modelsRequestedRef.current = true;
+      void streamModels(true);
+    } else if (activeTab !== 'health') {
+      void fetchSummary();
+    }
+    void fetchHealth();
+  };
+
+  // 1. 初始加载：只取 summary（别名/聚合/账户/健康/队列快照），不请求完整模型清单。
   useEffect(() => {
-    fetchModels().then(() => streamModels(false));
     const ac = new AbortController();
     fetchSummary(ac.signal);
     return () => ac.abort();
   }, []);
+
+  useEffect(() => {
+    if (activeTab === 'catalog' || isModalOpen || isAggregateModalOpen) ensureModelsLoaded();
+  }, [activeTab, isModalOpen, isAggregateModalOpen]);
 
   // summary 到位后把 health/queue 同步到本地 state（首屏不再等最慢一路）
   useEffect(() => {
@@ -289,18 +410,7 @@ export default function Models() {
   // 后端只有一条队列：谁在跑，三个按钮都禁用，避免互相踩。
   const queueBusy = aliasQueue.isRunning || aggregateQueue.isRunning || gridQueue.isRunning;
 
-  // 有没有卡片处于冷却中 —— 只有这时候才需要每秒滴答，其他时候不白跑定时器。
-  const anySuspended = useMemo(
-    () => Object.values(testResults).some(r => r?.suspension?.suspended),
-    [testResults],
-  );
-  // 冷却倒计时的时钟：`remaining_secs` 是后端算的快照，本地按秒递减才不会跳。
-  const [nowTick, setNowTick] = useState(0);
-  useEffect(() => {
-    if (!anySuspended) return;
-    const t = setInterval(() => setNowTick(n => n + 1), 1000);
-    return () => clearInterval(t);
-  }, [anySuspended]);
+  // 冷却倒计时已拆到每张卡片/健康行自己的组件里，页面不再每秒整体重渲染。
 
   // 2. 轮询：只要后端说队列在跑就跟着刷新 —— 不再要求 runningScope 是本标签页
   // 设的。此前依赖 runningScope，导致刷新页面/另一个标签页起的队列永远不轮询，
@@ -355,6 +465,40 @@ export default function Models() {
     }).sort((a, b) => (a.disabled ? 1 : 0) - (b.disabled ? 1 : 0));
   }, [safeModels, search, activeProvider]);
 
+  const aliasMeta = paginationMeta(aliases.length, aliasPage, ALIAS_PAGE_SIZE);
+  const pagedAliases = useMemo(
+    () => paginate(aliases, aliasPage, ALIAS_PAGE_SIZE),
+    [aliases, aliasPage],
+  );
+  const aggregateMeta = paginationMeta(aggregateAliases.length, aggregatePage, AGGREGATE_PAGE_SIZE);
+  const pagedAggregates = useMemo(
+    () => paginate(aggregateAliases, aggregatePage, AGGREGATE_PAGE_SIZE),
+    [aggregateAliases, aggregatePage],
+  );
+  const modelMeta = paginationMeta(filteredModels.length, modelPage, MODEL_PAGE_SIZE);
+  const pagedModels = useMemo(
+    () => paginate(filteredModels, modelPage, MODEL_PAGE_SIZE),
+    [filteredModels, modelPage],
+  );
+
+  const handleAssignModel = (model: typeof safeModels[number]) => {
+    setEditingAliasId(null);
+    const matchingOwners = modelOwnersById.get(model.id) ?? new Set([model.owned_by]);
+    const matchingIds = activeAccounts
+      .filter(a => matchingOwners.has(a.alias))
+      .map(a => Number(a.id));
+    setAliasForm({
+      alias: '',
+      target: model.id,
+      provider: model.owned_by,
+      selectedAccountIds: matchingIds,
+      preferredAccountId: null,
+      downstreamMode: 'default',
+      firstByteTimeoutSecs: null,
+    });
+    setIsModalOpen(true);
+  };
+
   const handleTestAll = (scope: TestScope) => {
     if (queueBusy) return;
     setTestAllScope(scope);
@@ -375,25 +519,37 @@ export default function Models() {
       return;
     }
     setRunningScope(scope);
-    await startTestQueue(items, scope);
-    const status = await fetchTestQueueStatus();
-    setQueueForScope(scope, status);
-    setTestAllConfirm(false);
-    setQueueNotice({ scope, label, count: items.length });
+    setQueueError(null);
+    setQueueNotice(null);
+    setQueueForScope(scope, IDLE_QUEUE);
+    try {
+      const started = await startTestQueue(items, scope);
+      // 后端冲突/校验失败会回 { error }（没有 success 字段）；只有明确的 success: true 才算启动。
+      if (!started || started.success !== true) {
+        const message = started?.error || t('models.queueStartFailedDetail', '启动拨测队列失败');
+        setQueueError({ scope, label, message });
+        setRunningScope(null);
+        setQueueForScope(scope, IDLE_QUEUE);
+        setTestAllConfirm(false);
+        return;
+      }
+      const status = await fetchTestQueueStatus();
+      setQueueForScope(scope, status);
+      setTestAllConfirm(false);
+      setQueueNotice({ scope, label, count: items.length });
+    } catch (err: any) {
+      const message = err?.message || t('models.queueStartFailedDetail', '启动拨测队列失败');
+      setQueueError({ scope, label, message });
+      setRunningScope(null);
+      setQueueForScope(scope, IDLE_QUEUE);
+      setTestAllConfirm(false);
+    }
   };
 
   const executeTestAll = async () => {
     // 仅测试已配置别名的模型，并携带 accountId 以隔离同名模型
     const modelsToTest = aliases.map(a => {
-      let accountId: number | undefined = undefined;
-      if (a.account_ids) {
-        try { const ids: number[] = JSON.parse(a.account_ids); if (ids.length) accountId = Number(ids[0]); } catch {}
-      }
-      if (accountId == null && a.preferred_account_id != null) accountId = Number(a.preferred_account_id);
-      if (accountId == null && a.provider_id) {
-        const acc = safeAccounts.find(x => x.alias === a.provider_id);
-        if (acc) accountId = Number(acc.id);
-      }
+      const accountId = aliasAccountIdFor(a);
       return { model: a.target_model, providerId: a.provider_id || '', ...(accountId != null ? { accountId } : {}) };
     }).filter(m => m.model);
 
@@ -418,7 +574,7 @@ export default function Models() {
   const executeTestModels = async () => {
     const source = hasFilter
       ? filteredModels
-      : safeModels.filter(m => m.owned_by === activeProvider);
+      : (modelsByOwner.get(activeProvider) ?? []);
     const items = source.filter(m => !m.disabled).map(m => {
       const aid = modelAccountId(m.owned_by, m.id);
       return { model: m.id, providerId: m.owned_by, ...(aid != null ? { accountId: aid } : {}) };
@@ -433,17 +589,11 @@ export default function Models() {
   const handleAddAlias = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      // If editing and alias name changed, delete old alias first
-      if (editingAliasId !== null) {
-        const originalAlias = aliases.find(a => a.id === editingAliasId);
-        if (originalAlias && originalAlias.alias !== aliasForm.alias) {
-          await deleteAlias(editingAliasId);
-        }
-      }
+      // 改名不再先删旧别名：由 addAlias 末尾的 id 让后端原地更新，避免中途失败丢配置。
       // 强制模式（非 default）下，选中账户必须支持该协议，否则 409 提示
       if (aliasDownstreamMode !== 'default') {
         const unsupported = aliasForm.selectedAccountIds.filter(id => {
-          const acc = safeAccounts.find(a => a.id === id);
+          const acc = accountById.get(Number(id));
           return acc ? !supports(acc, aliasDownstreamMode) : true;
         });
         if (unsupported.length > 0) {
@@ -469,7 +619,19 @@ export default function Models() {
       setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
     } catch (err: any) {
       if (err?.status === 409 && err?.conflict === 'aggregate') {
-        setOverwriteConfirm({ kind: 'aggregate', alias: aliasForm.alias, pending: { target: aliasForm.target, provider: aliasForm.provider, selectedAccountIds: aliasForm.selectedAccountIds, preferredAccountId: aliasForm.preferredAccountId, downstreamMode: aliasForm.downstreamMode } });
+        setOverwriteConfirm({
+          kind: 'aggregate',
+          alias: aliasForm.alias,
+          pending: {
+            target: aliasForm.target,
+            provider: aliasForm.provider,
+            selectedAccountIds: [...aliasForm.selectedAccountIds],
+            preferredAccountId: aliasForm.preferredAccountId,
+            downstreamMode: aliasDownstreamMode,
+            firstByteTimeoutSecs: aliasForm.firstByteTimeoutSecs,
+            id: editingAliasId ?? undefined,
+          },
+        });
         return;
       }
       // 名字被**另一条**普通别名占用：这不是「要覆盖吗」的确认场景，也没有 confirm 逃生口，
@@ -558,7 +720,7 @@ export default function Models() {
     if (!aggregateForm.alias.trim() || candidates.length === 0) return;
     // 引用来源已被删除的候选：后端保存时会 400（不能把坏配置悄悄存成「看起来正常」）。
     // 先在这儿说清该怎么办，比让用户点保存后吃一条英文错误串有用。
-    const broken = rows.filter(c => !isAliasRefRow(c) && (missingViaAlias(c, aliases) || missingViaAggregate(c, aggregateAliases)));
+    const broken = rows.filter(c => !isAliasRefRow(c) && (missingViaAlias(c, aliasNames) || missingViaAggregate(c, aggregateNames)));
     if (broken.length > 0) {
       setAggregateFormNotice(`候选来源已删除：${broken.map(c => c.via_aggregate
         ? `账户 #${c.account_id} ← 聚合别名 ${c.via_aggregate}`
@@ -569,30 +731,43 @@ export default function Models() {
     // 具体候选行上，比吃一条英文 400 有用。判据与后端一致：只看候选自己的
     // upstream_api（引用行 = 被引用那条记录强制的 upstream_api），default 不算冲突。
     const refMode = (c: AggregateCandidateRow) => isAggregateRefRow(c)
-      ? aggregateAliases.find(a => a.alias === c.aggregate_ref)?.upstream_api
-      : aliases.find(a => a.alias === c.alias_ref)?.upstream_api;
+      ? aggregateByName.get(c.aggregate_ref!)?.upstream_api
+      : aliasByName.get(c.alias_ref!)?.upstream_api;
     const refLabel = (c: AggregateCandidateRow) => isAggregateRefRow(c) ? `聚合别名 ${c.aggregate_ref}` : `别名 ${c.alias_ref}`;
     const clash = rows.filter(c => aliasModeConflict(isAliasRefRow(c) ? refMode(c) : c.upstream_api));
     if (clash.length > 0) {
       setAggregateFormNotice(`协议冲突：${clash.map(c => isAliasRefRow(c) ? refLabel(c) : `账户 #${c.account_id} ${c.model}`).join('、')} 与本聚合强制的上游协议不一致 —— 删掉这些候选，或把上面的「上游协议」改成 default（或与之相同的值）。`);
       return;
     }
-    // If editing and alias changed, delete old first
-    if (editingAggregateId !== null) {
-      const orig = aggregateAliases.find(a => a.id === editingAggregateId);
-      if (orig && orig.alias !== aggregateForm.alias.trim()) {
-        await deleteAggregateAlias(editingAggregateId);
-      }
-    }
+    // 改名不再先删旧聚合别名：saveAggregateAlias 末尾的 id 让后端原地更新。
     try {
       const timeout = aggregateForm.firstByteTimeoutSecs === '' ? null : Number(aggregateForm.firstByteTimeoutSecs);
-      const notes = await saveAggregateAlias(aggregateForm.alias.trim(), candidates, undefined, undefined, aggregateForm.downstreamMode || 'default', timeout, { split: aggregateForm.adaptiveSplit, maxSpillPct: aggregateForm.adaptiveMaxSpillPct });
+      const notes = await saveAggregateAlias(
+        aggregateForm.alias.trim(),
+        candidates,
+        undefined,
+        undefined,
+        aggregateForm.downstreamMode || 'default',
+        timeout,
+        { split: aggregateForm.adaptiveSplit, maxSpillPct: aggregateForm.adaptiveMaxSpillPct },
+        editingAggregateId ?? undefined,
+      );
       setAggregateSaveNotes(notes);
       showBgVerifyHint();
       closeAggregateModal();
     } catch (err: any) {
       if (err?.status === 409 && err?.conflict === 'ordinary') {
-        setOverwriteConfirm({ kind: 'ordinary', alias: aggregateForm.alias.trim(), pending: candidates });
+        setOverwriteConfirm({
+          kind: 'ordinary',
+          alias: aggregateForm.alias.trim(),
+          pending: {
+            candidates,
+            upstreamApi: aggregateForm.downstreamMode || 'default',
+            firstByteTimeoutSecs: aggregateForm.firstByteTimeoutSecs === '' ? null : Number(aggregateForm.firstByteTimeoutSecs),
+            adaptive: { split: aggregateForm.adaptiveSplit, maxSpillPct: aggregateForm.adaptiveMaxSpillPct },
+            id: editingAggregateId ?? undefined,
+          },
+        });
         return;
       }
       setAggregateFormNotice(err?.message || '保存失败');
@@ -614,17 +789,54 @@ export default function Models() {
           </div>
         </div>
         <div className="flex items-center gap-2">
-           <Button
-             variant="outline"
-             size="sm"
-             onClick={() => { streamModels(true); fetchHealth(); }}
-             title={t('models.actions.refresh')}
-           >
-             <RefreshCcw size={16} className={cn((isLoading || streaming) && "animate-spin")} />
-             {t('models.actions.refresh')}
-           </Button>
+          <AddMenu
+            onCreateAlias={() => {
+              setEditingAliasId(null);
+              setAliasModeNotice(null);
+              setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
+              setIsModalOpen(true);
+            }}
+            onCreateAggregate={() => openAggregateModal()}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleRefresh}
+            title={t('models.actions.refresh')}
+          >
+            <RefreshCcw size={16} className={cn((isLoading || streaming) && "animate-spin")} />
+            {t('models.actions.refresh')}
+          </Button>
         </div>
       </div>
+
+      {modelsError && (
+        <div role="alert" className="text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-lg px-3 py-2">
+          {t('models.refreshError', '刷新失败：{{error}}', { error: modelsError })}
+        </div>
+      )}
+      {healthError && (
+        <div role="alert" className="text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-lg px-3 py-2">
+          {t('models.health.refreshError', '健康状态刷新失败：{{error}}', { error: healthError })}
+        </div>
+      )}
+      {queueError && (
+        <div role="alert" className="flex items-center justify-between gap-3 text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-lg px-3 py-2">
+          <span>
+            {t('models.queueStartFailed', '{{label}}启动失败：{{error}}', {
+              label: queueError.label,
+              error: queueError.message,
+            })}
+          </span>
+          <button
+            type="button"
+            className="text-xs text-muted-foreground hover:text-foreground shrink-0"
+            onClick={() => setQueueError(null)}
+          >
+            {t('common.done', '知道了')}
+          </button>
+        </div>
+      )}
 
       {bgVerifyHint && (
         <div className="flex items-center gap-2 text-sm text-muted-foreground bg-primary/10 border border-primary/20 rounded-lg px-3 py-2">
@@ -633,6 +845,19 @@ export default function Models() {
         </div>
       )}
 
+      <Tabs
+        value={activeTab}
+        onValueChange={value => setActiveTab(value as 'routing' | 'catalog' | 'health')}
+        className="space-y-5"
+      >
+        <TabsList>
+          <TabsTrigger value="routing">{t('models.tabs.routing', '路由管理')}</TabsTrigger>
+          <TabsTrigger value="catalog">{t('models.tabs.catalog', '模型目录')}</TabsTrigger>
+          <TabsTrigger value="health">{t('models.tabs.health', '健康')}</TabsTrigger>
+        </TabsList>
+
+        {activeTab === 'routing' && (
+        <div className="space-y-8">
       {/* Aliases Section (Condensed) */}
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2 px-1">
@@ -649,24 +874,15 @@ export default function Models() {
               done={queueNotice?.scope === 'aliases' ? queueNotice : null}
               onClick={() => handleTestAll('aliases')}
             />
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => { setEditingAliasId(null); setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null }); setIsModalOpen(true); }}
-            >
-              <Plus size={16} />
-              {t('models.createAlias')}
-            </Button>
           </div>
         </div>
         {aliases.length > 0 && (
+        <>
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-              {aliases.map(a => {
-                let aliasAccountId: number | null = null;
-                if (a.account_ids) { try { const ids: number[] = JSON.parse(a.account_ids); if (ids.length) aliasAccountId = Number(ids[0]); } catch {} }
-                if (aliasAccountId == null && a.preferred_account_id != null) aliasAccountId = Number(a.preferred_account_id);
-                if (aliasAccountId == null && a.provider_id) { const acc = safeAccounts.find(x => x.alias === a.provider_id); if (acc) aliasAccountId = Number(acc.id); }
+              {pagedAliases.map(a => {
+                const aliasAccountId = aliasAccountIdFor(a);
                 const result = testResults[aliasAccountId != null ? healthKey(aliasAccountId, a.target_model) : a.target_model] ?? testResults[a.target_model];
+                const targetAggregate = !a.provider_id ? aggregateByName.get(a.target_model) : undefined;
                 return (
                   <div
                     key={a.id}
@@ -701,10 +917,10 @@ export default function Models() {
                           <div className="text-xs font-bold truncate text-muted-foreground">{a.target_model}</div>
                           {/* 目标是聚合别名：列表里必须一眼能看出来，否则「a → G」
                               看起来和「a → 某个模型」一模一样，排查路由时会先怀疑后端。 */}
-                          {!a.provider_id && aggregateAliases.some(g => g.alias === a.target_model) && !aliases.some(x => x.alias === a.target_model) && (
+                          {targetAggregate && !aliasNames.has(a.target_model) && (
                             <span
                               className="shrink-0 text-[10px] px-1.5 py-0.5 rounded border text-violet-600 border-violet-500/40 bg-violet-500/10"
-                              title={`目标是一条聚合别名（${aggregateAliases.find(g => g.alias === a.target_model)?.candidates.length ?? 0} 个候选）：请求按聚合路由`}
+                              title={`目标是一条聚合别名（${targetAggregate.candidates.length} 个候选）：请求按聚合路由`}
                             >〔聚合〕</span>
                           )}
                           {/* 超时值一直显示：空值不是「没有限制」，而是走后端默认 30s
@@ -746,6 +962,13 @@ export default function Models() {
                 );
               })}
         </div>
+        <Pagination
+          page={aliasMeta.page}
+          pageSize={ALIAS_PAGE_SIZE}
+          totalItems={aliases.length}
+          onPageChange={setAliasPage}
+        />
+        </>
         )}
       </div>
 
@@ -765,14 +988,6 @@ export default function Models() {
               done={queueNotice?.scope === 'aggregates' ? queueNotice : null}
               onClick={() => handleTestAll('aggregates')}
             />
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => openAggregateModal()}
-            >
-              <Layers size={16} />
-              {t('models.aggregateAlias')}
-            </Button>
           </div>
         </div>
         {aggregateSaveNotes.length > 0 && (
@@ -785,8 +1000,9 @@ export default function Models() {
           </div>
         )}
         {aggregateAliases.length > 0 && (
+        <>
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-              {aggregateAliases.map(agg => {
+              {pagedAggregates.map(agg => {
                 const isActive = (idx: number) => agg.active === idx;
                 const isLocked = !!(agg as any).locked;
                 const statusDot = (idx: number) => {
@@ -825,7 +1041,7 @@ export default function Models() {
                     </div>
                     <div className="space-y-1">
                       {agg.candidates.map((c: any, idx: number) => {
-                        const acc = safeAccounts.find(a => a.id === c.account_id);
+                        const acc = accountById.get(Number(c.account_id));
                         const lockedHere = !!(agg as any).locked && agg.active === idx;
                         // 引用来源已被删除：运行时这一候选会被跳过、且不记失败。
                         // 卡片上不标出来的话，「这个聚合为什么 502」就只能去翻日志。
@@ -871,13 +1087,24 @@ export default function Models() {
                 );
               })}
         </div>
+        <Pagination
+          page={aggregateMeta.page}
+          pageSize={AGGREGATE_PAGE_SIZE}
+          totalItems={aggregateAliases.length}
+          onPageChange={setAggregatePage}
+        />
+        </>
         )}
       </div>
+        </div>
+        )}
 
+        {activeTab === 'catalog' && (
+        <div className="space-y-6">
       {/* Filters & Tabs */}
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-4 flex-wrap">
-           <Tabs value={activeProvider} onValueChange={setActiveProvider} className="overflow-x-auto">
+           <Tabs value={activeProvider} onValueChange={(provider) => { setActiveProvider(provider); setModelPage(1); }} className="overflow-x-auto">
               <TabsList className="bg-muted/50 border border-border/50">
                 {providers.map(p => (
                   <TabsTrigger key={p} value={p} className="text-xs font-bold capitalize">
@@ -911,7 +1138,7 @@ export default function Models() {
                   type="text"
                   placeholder={t('models.filter.searchPlaceholder')}
                   value={search}
-                  onChange={e => setSearch(e.target.value)}
+                  onChange={e => { setSearch(e.target.value); setModelPage(1); }}
                   className={search ? 'pl-3' : 'pl-9'}
                 />
              </div>
@@ -921,200 +1148,33 @@ export default function Models() {
 
       {/* Models Grid — key by owned_by:modelId so 同名模型在不同账户各有一张卡 */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-        {filteredModels.map((model) => {
+        {pagedModels.map((model) => {
           const isPlaceholder = model.id?.endsWith('-models-unavailable');
           const cardAccountId = modelAccountId(model.owned_by, model.id);
           const cardKey = healthKey(cardAccountId, model.id);
-          const cardResult = (!isPlaceholder ? (testResults[cardKey] ?? testResults[model.id]) : undefined);
-          // 连续失败暂停中（方案 A）：整卡打灰。倒计时按本地时钟递减
-          // —— remaining_secs 是后端算的快照，每秒减一才不会跳。
-          const susp = cardResult?.suspension;
-          const suspended = Boolean(susp?.suspended);
-          const remainingSecs = suspended ? Math.max(0, (susp!.remaining_secs) - nowTick) : 0;
-          const cooldownText = remainingSecs > 0
-            ? `${Math.floor(remainingSecs / 60)}:${String(remainingSecs % 60).padStart(2, '0')}`
-            : '';
+          const cardResult = !isPlaceholder ? (testResults[cardKey] ?? testResults[model.id]) : undefined;
           return (
-          <div key={`${model.owned_by}:${model.id}`} className={cn("p-4 rounded-xl border bg-card hover:border-primary/40 transition-all group flex flex-col justify-between min-h-[160px]",
-            isPlaceholder ? "border-dashed border-warning/30 bg-warning/5" : "border-border",
-            suspended && "opacity-60 grayscale-[0.5] border-muted-foreground/20",
-            model.disabled && "opacity-50 grayscale border-muted-foreground/20",
-          )}>
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-primary uppercase tracking-widest">{model.owned_by}</span>
-                <div className="flex items-center gap-1.5">
-                   {suspended ? (
-                     // 暂停中优先显示暂停图标 —— 此前的红点会让人以为要立刻处理，
-                     // 但自动拨测已经停了，不需要任何动作。
-                     <span title={t('models.probeSuspendedHint', { defaultValue: '连续失败 {{n}} 次，已暂停自动拨测，{{t}} 后再试', n: susp?.failures ?? 0, t: cooldownText || '—' })}>
-                       <PauseCircle size={11} className="text-muted-foreground" />
-                     </span>
-                   ) : !isPlaceholder && cardResult?.loading ? (
-                     <RefreshCcw size={10} className="animate-spin text-muted-foreground" />
-                   ) : !isPlaceholder && cardResult ? (
-                     <div className={cn(
-                       "w-1.5 h-1.5 rounded-full",
-                       cardResult?.success ? "bg-success shadow-[0_0_8px_rgba(34,197,94,0.6)]" : "bg-destructive shadow-[0_0_8px_rgba(239,68,68,0.6)]"
-                     )} title={cardResult?.error} />
-                   ) : null}
-                   <LayoutGrid size={12} className="text-muted-foreground/30" />
-                </div>
-              </div>
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <h3 className="font-semibold text-sm tracking-tight line-clamp-2 leading-snug">{model.name || model.id}</h3>
-                  {model.context_length != null && model.context_length > 0 && (
-                    <span
-                      className="shrink-0 text-[10px] font-bold text-muted-foreground/60 bg-muted/50 border border-border/50 rounded px-1.5 py-0.5"
-                      title={`${t('models.contextLength')}: ${model.context_length.toLocaleString()}`}
-                    >
-                      {formatContextLength(model.context_length)}
-                    </span>
-                  )}
-                </div>
-                <CopyButton
-                  value={model.id}
-                  size={12}
-                  className="mt-0.5 opacity-40 hover:opacity-100 transition-opacity"
-                  title={t('models.actions.copyName')}
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                {cardResult?.supported?.length ? (
-                  <span
-                    className="flex items-center gap-0.5"
-                    title={t('models.probeVia', '探测到该模型可用的上游协议，按 chat > messages > responses 排序（仅作提示，实际路由按别名配置）')}
-                  >
-                    {cardResult.supported.map((proto: string, idx: number) => (
-                      <span
-                        key={proto}
-                        className={cn(
-                          "text-[10px] font-bold uppercase rounded px-1.5 py-0.5 border",
-                          idx === 0
-                            ? "text-primary/80 bg-primary/10 border-primary/30"
-                            : "text-muted-foreground/50 bg-muted/40 border-border/50"
-                        )}
-                      >
-                        {proto.slice(0, 4)}
-                      </span>
-                    ))}
-                  </span>
-                ) : cardResult?.via ? (
-                  <span className="text-[10px] font-bold uppercase text-muted-foreground/60 bg-muted/50 border border-border/50 rounded px-1.5 py-0.5">
-                    {cardResult.via.slice(0, 4)}
-                  </span>
-                ) : null}
-                {cardResult?.latency != null && (
-                  <span className="text-xs text-success font-bold">{fmtSec(cardResult!.latency!)}</span>
-                )}
-              </div>
-              {!isPlaceholder && (
-                // 两行高度**恒定占位**：出错时不再往下挤动布局。报错原文常常远超
-                // 一行，层内滚动，之前 line-clamp-1 把关键信息截掉了。
-                // 暂停中改为显示冷却倒计时 —— 那才是此刻需要知道的信息。
-                suspended ? (
-                  <p className="text-xs text-muted-foreground font-medium h-8 overflow-hidden leading-4">
-                    {t('models.probeSuspended', { defaultValue: '已暂停自动拨测（连续失败 {{n}} 次）· {{t}} 后重试', n: susp?.failures ?? 0, t: cooldownText })}
-                  </p>
-                ) : (
-                  <p
-                    className="text-xs text-destructive font-medium opacity-80 h-8 overflow-y-auto whitespace-pre-wrap break-words leading-4"
-                    title={cardResult?.error}
-                  >{cardResult?.error}</p>
-                )
-              )}
-              {/* 限额进度条：只有厂商返回了 ratelimit 数据才显示 */}
-              {(() => {
-                const limits = cardResult?.limitsCache;
-                const limitsUpdatedAt = cardResult?.limitsUpdatedAt;
-                if (!limits) return null;
-                const remaining = parseInt(limits['x-ratelimit-remaining-tokens'] ?? limits['x-quota-remaining'] ?? -1);
-                const total = parseInt(limits['x-ratelimit-limit-tokens'] ?? limits['x-quota-total'] ?? -1);
-                if (remaining < 0 || total <= 0) return null;
-                const pct = Math.max(0, Math.min(100, (remaining / total) * 100));
-                const color = pct > 50 ? 'bg-success' : pct > 15 ? 'bg-warning' : 'bg-destructive';
-                return (
-                  <div className="mt-1.5 space-y-0.5">
-                    <div className="flex justify-between text-xs text-muted-foreground">
-                      <span>Tokens</span>
-                      <span>{remaining.toLocaleString()} / {total.toLocaleString()}</span>
-                    </div>
-                    <div className="h-1 w-full rounded-full bg-muted/50 overflow-hidden">
-                      <div
-                        className={cn("h-full rounded-full transition-all duration-700", color)}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                    {limitsUpdatedAt && (
-                      <div className="text-xs text-muted-foreground/40 text-right">
-                        更新于 {parseServerDate(limitsUpdatedAt).toLocaleString(i18n.language, {
-                          month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
-                        })}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
-            
-            <div className="pt-3 mt-3 border-t border-border/40 flex items-center justify-between text-xs font-bold text-muted-foreground uppercase tracking-tighter">
-               {isPlaceholder ? (
-                 <p className="text-xs text-warning font-normal normal-case truncate" title={(model as any).error}>{(model as any).error || t('models.apiUnavailable')}</p>
-               ) : !model.disabled && (
-                 <button
-                   onClick={() => handleTest(model.id, model.owned_by, cardAccountId ?? undefined)}
-                   // 刻意**不**因 suspended 而禁用：暂停只拦自动拨测，用户明确要
-                   // 单独测一次时照常放行（成功还会顺手解除暂停）。
-                   disabled={cardResult?.loading || queueBusy}
-                   className="flex items-center gap-1 hover:text-foreground transition-colors disabled:opacity-50"
-                 >
-                   <Zap size={12} className={cn(cardResult?.success && "text-warning")} />
-                   {cardResult?.loading ? t('models.testing') : t('models.testBtn')}
-                 </button>
-               )}
-               {!isPlaceholder && cardAccountId != null && (
-                 model.disabled ? (
-                   <button
-                     onClick={() => setModelDisabled(cardAccountId, model.id, false)}
-                     disabled={queueBusy}
-                     className="flex items-center gap-1 text-muted-foreground hover:text-success transition-colors disabled:opacity-50"
-                     title={t('models.actions.enable', '解除禁用（恢复探测与曝光）')}
-                   >
-                     <RotateCcw size={12} />
-                     {t('models.enableBtn', '解除禁用')}
-                   </button>
-                 ) : (
-                   <button
-                     onClick={() => setModelDisabled(cardAccountId, model.id, true)}
-                     disabled={queueBusy}
-                     className="flex items-center gap-1 text-muted-foreground hover:text-destructive transition-colors disabled:opacity-50"
-                     title={t('models.actions.disable', '禁用此模型（该账户不再探测/曝光，别名不受影响）')}
-                   >
-                     <Ban size={12} />
-                     {t('models.disableBtn', '禁用')}
-                   </button>
-                 )
-               )}
-               {!isPlaceholder && !model.disabled && (
-                 <button
-                   onClick={() => {
-                      setEditingAliasId(null);
-                      const matchingOwners = [...new Set(safeModels.filter(x => x.id === model.id).map(x => x.owned_by))];
-                      const matchingIds = safeAccounts.filter(a => matchingOwners.includes(a.alias) && a.is_active === 1).map(a => a.id);
-                      setAliasForm({ alias: '', target: model.id, provider: model.owned_by, selectedAccountIds: matchingIds, preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
-                      setIsModalOpen(true);
-                   }}
-                   className="flex items-center gap-1 text-primary hover:opacity-80 transition-opacity"
-                 >
-                   {t('models.actions.assign')}
-                   <ChevronRight size={12} />
-                 </button>
-               )}
-            </div>
-          </div>
-        )})}
+            <ModelGridCard
+              key={`${model.owned_by}:${model.id}`}
+              model={model}
+              cardAccountId={cardAccountId}
+              cardResult={cardResult}
+              queueBusy={queueBusy}
+              onTest={handleTest}
+              onSetDisabled={(disabled) => {
+                if (cardAccountId != null) setModelDisabled(cardAccountId, model.id, disabled);
+              }}
+              onAssign={() => handleAssignModel(model)}
+            />
+          );
+        })}
       </div>
+      <Pagination
+        page={modelMeta.page}
+        pageSize={MODEL_PAGE_SIZE}
+        totalItems={filteredModels.length}
+        onPageChange={setModelPage}
+      />
 
       {/* Empty State */}
       {filteredModels.length === 0 && !isLoading && (
@@ -1124,6 +1184,18 @@ export default function Models() {
            </p>
         </div>
       )}
+        </div>
+        )}
+
+        {activeTab === 'health' && (
+          <ModelsHealthTab
+            testResults={testResults}
+            accounts={safeAccounts}
+            isRefreshing={healthLoading}
+            onRefresh={fetchHealth}
+          />
+        )}
+      </Tabs>
 
       {/* Add Alias Modal */}
       <Dialog isOpen={isModalOpen} onClose={closeAliasModal} title={editingAliasId !== null ? t('models.editAlias') : t('models.createAlias')} size="lg">
@@ -1145,7 +1217,7 @@ export default function Models() {
                 value={aliasForm.target
                   ? (aliasForm.provider
                       ? `[${aliasForm.provider}] ${aliasForm.target}`
-                      : (aggregateAliases.some(g => g.alias === aliasForm.target) && !aliases.some(a => a.alias === aliasForm.target)
+                      : (aggregateNames.has(aliasForm.target) && !aliasNames.has(aliasForm.target)
                           ? `〔聚合→${aliasForm.target}〕`
                           : `[别名→${aliasForm.target}]`))
                   : targetFilter}
@@ -1170,9 +1242,10 @@ export default function Models() {
                       .filter(m => !q || (m.owned_by + ' ' + m.id).toLowerCase().includes(q));
                     // 聚合别名也能当 target：请求按聚合路由（选候选 / 故障转移 / 拨测）。
                     // 同名时普通别名优先（全仓口径），所以已存在的普通别名不在这里重复列。
+                    const pickedAliasNames = new Set(aliasItems.map(a => a.alias));
                     const aggregateItems = aggregateAliases
                       .filter(g => g.alias !== aliasForm.alias)
-                      .filter(g => !aliasItems.some(a => a.alias === g.alias))
+                      .filter(g => !pickedAliasNames.has(g.alias))
                       .filter(g => !q || g.alias.toLowerCase().includes(q));
                     const pickAlias = (name: string) => {
                       // 重定向别名：provider 留空、不绑账户，请求沿别名链解析
@@ -1181,9 +1254,11 @@ export default function Models() {
                       setTargetOpen(false);
                     };
                     const pickModel = (owner: string, id: string) => {
-                      const accts = safeAccounts;
                       // 按模型 id 匹配所有拥有该模型的账户，不只所选 owner，避免同名模型在多账户间被隐藏
-                      const matchingAccounts = accts.filter(a => a.is_active === 1 && safeModels.some(m => m.id === id && m.owned_by === a.alias));
+                      const owners = modelOwnersById.get(id);
+                      const matchingAccounts = owners
+                        ? activeAccounts.filter(a => owners.has(a.alias))
+                        : [];
                       setAliasForm({
                         ...aliasForm,
                         target: id,
@@ -1238,21 +1313,20 @@ export default function Models() {
             </div>
           </div>
           {(() => {
-            const accts = safeAccounts;
-            const matchingAccounts = aliasForm.target
-              ? accts.filter(a => a.is_active === 1 && safeModels.some(m => m.id === aliasForm.target && m.owned_by === a.alias))
+            const owners = aliasForm.target ? modelOwnersById.get(aliasForm.target) : undefined;
+            const matchingAccounts = owners
+              ? activeAccounts.filter(a => owners.has(a.alias))
               : [];
-            const otherAccounts = accts.filter(a => !matchingAccounts.some(m => m.id === a.id) && a.is_active === 1);
-            // Unsupported accounts stay visible (with a per-row warning); the
-            // runtime skips them for forced modes.
+            const matchingIds = new Set(matchingAccounts.map(a => Number(a.id)));
+            const otherAccounts = activeAccounts.filter(a => !matchingIds.has(Number(a.id)));
             const filtered = matchingAccounts;
             if (!aliasForm.target) return null;
             // 重定向别名（provider 为空 = 目标是另一个别名）：不绑账户，沿链解析
             if (!aliasForm.provider) {
-              const aggTarget = aliasForm.target ? aggregateAliases.find(g => g.alias === aliasForm.target) : undefined;
+              const aggTarget = aggregateByName.get(aliasForm.target);
               // 目标是聚合别名：请求按聚合路由（候选轮转 / 故障转移 / 联动拨测），
               // 与「重定向到另一条普通别名」是两回事，提示不能混着说。
-              if (aggTarget && !aliases.some(a => a.alias === aliasForm.target)) {
+              if (aggTarget && !aliasNames.has(aliasForm.target)) {
                 return (
                   <div className="space-y-1.5 border-t border-border pt-3">
                     <p className="text-xs text-violet-600 bg-violet-500/10 border border-violet-500/30 rounded px-2 py-1.5">
@@ -1379,7 +1453,7 @@ export default function Models() {
                     // 切换模式时，移除不再支持该协议的已选账户
                     const nextSelected = mode === 'default' ? aliasForm.selectedAccountIds
                       : aliasForm.selectedAccountIds.filter(id => {
-                          const acc = safeAccounts.find(a => a.id === id);
+                          const acc = accountById.get(Number(id));
                           return acc ? supports(acc, mode) : false;
                         });
                     setAliasModeNotice(null);
@@ -1434,7 +1508,7 @@ export default function Models() {
                   <div className="flex-1 flex flex-col gap-1.5 min-w-0">
                     {isAggregateRefRow(c) ? (
                       (() => {
-                        const ref = aggregateAliases.find(a => a.alias === c.aggregate_ref);
+                        const ref = c.aggregate_ref ? aggregateByName.get(c.aggregate_ref) : undefined;
                         return (
                           <>
                             <select
@@ -1449,7 +1523,7 @@ export default function Models() {
                               <option value="">选择聚合别名</option>
                               {/* 不含本聚合自己：自引用会被后端 400（同名冲突那一步还会把它删掉）。
                                   列的是**当前存的候选列表**，保存时看到的就是这份快照。 */}
-                              {aggregateAliases.filter(a => a.alias !== aggregateForm.alias.trim()).map(a => (
+                              {selectableAggregateRefs.map(a => (
                                 <option key={a.id} value={a.alias}>〔聚合〕{a.alias} · {a.candidates.length} 个候选</option>
                               ))}
                             </select>
@@ -1468,7 +1542,7 @@ export default function Models() {
                       })()
                     ) : isAliasRefRow(c) ? (
                       (() => {
-                        const ref = aliases.find(a => a.alias === c.alias_ref);
+                        const ref = c.alias_ref ? aliasByName.get(c.alias_ref) : undefined;
                         let boundCount = 0;
                         if (ref?.account_ids) { try { const ids = JSON.parse(ref.account_ids); if (Array.isArray(ids)) boundCount = ids.length; } catch {} }
                         return (
@@ -1486,7 +1560,7 @@ export default function Models() {
                               {/* 只列普通别名，且不含本聚合自己：引用聚合别名要走上面那个按钮
                                   （后端按 `via_aggregate` 记来源），引用自己则会被保存路由 400 ——
                                   别给出存不下来的选项。 */}
-                              {aliases.filter(a => a.alias !== aggregateForm.alias.trim()).map(a => (
+                              {selectableAliasRefs.map(a => (
                                 <option key={a.id} value={a.alias}>别名 {a.alias} → {a.target_model}</option>
                               ))}
                             </select>
@@ -1517,13 +1591,14 @@ export default function Models() {
                       className="w-full min-w-0 h-8 px-2 rounded-md border border-input bg-background text-sm"
                     >
                       <option value="">选择账户</option>
-                      {safeAccounts.filter(a => a.is_active === 1).map(a => (
+                      {activeAccounts.map(a => (
                         <option key={a.id} value={a.id}>[{a.provider_id}] {a.alias}</option>
                       ))}
                     </select>
                     {(() => {
-                      const accAlias = safeAccounts.find(a => a.id === c.account_id)?.alias;
-                      const modelsForAccount = c.account_id ? safeModels.filter(m => m.owned_by === accAlias && !m.disabled) : [];
+                      const accAlias = accountById.get(Number(c.account_id))?.alias;
+                      const ownerModels = accAlias ? (modelsByOwner.get(accAlias) ?? []) : [];
+                      const modelsForAccount = c.account_id ? ownerModels.filter(m => !m.disabled) : [];
                       const hasModels = modelsForAccount.length > 0;
                       const inList = hasModels && modelsForAccount.some(m => m.id === c.model);
                       return (
@@ -1546,8 +1621,8 @@ export default function Models() {
                       );
                     })()}
                         {c.via_alias && (
-                          <p className={cn("text-xs font-medium", missingViaAlias(c, aliases) ? "text-destructive" : "text-muted-foreground")}>
-                            {missingViaAlias(c, aliases)
+                          <p className={cn("text-xs font-medium", missingViaAlias(c, aliasNames) ? "text-destructive" : "text-muted-foreground")}>
+                            {missingViaAlias(c, aliasNames)
                               ? `来源别名 ${c.via_alias} 已不存在 —— 删掉这一行，或先建回同名别名`
                               : `来自别名 ${c.via_alias}${c.first_byte_timeout_secs != null ? ` · 超时 ${c.first_byte_timeout_secs}s` : ''}`}
                           </p>
@@ -1557,7 +1632,7 @@ export default function Models() {
                         )}
                     {(() => {
                       if (aggregateForm.downstreamMode === 'default' || c.account_id === '') return null;
-                      const acc = safeAccounts.find(a => a.id === c.account_id);
+                      const acc = accountById.get(Number(c.account_id));
                       if (acc && !supports(acc, aggregateForm.downstreamMode)) {
                         return <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">{t('models.accountUnsupportedMode', { mode: t(downstreamLabelKey(aggregateForm.downstreamMode)) })}</p>;
                       }
@@ -1654,20 +1729,48 @@ export default function Models() {
         onClose={() => setOverwriteConfirm(null)}
         onConfirm={async () => {
           if (!overwriteConfirm) return;
-          if (overwriteConfirm.kind === 'ordinary') {
-            // 覆盖重存要带**表单里选的上游协议**，不是写死的 'chat'：写死会在
-            // 「聚合本来强制 responses」这种情形下当场造出一条协议冲突的候选，
-            // 而现在协议冲突是保存时 400（2026-11-07），这条路径会直接失败。
-            await saveAggregateAlias(overwriteConfirm.alias, overwriteConfirm.pending, undefined, true, aggregateForm.downstreamMode || 'default');
-            closeAggregateModal();
-          } else {
-            const pd = overwriteConfirm.pending;
-            await addAlias(overwriteConfirm.alias, pd.target, pd.provider || undefined, pd.selectedAccountIds?.length ? pd.selectedAccountIds : undefined, pd.preferredAccountId ?? undefined, true, pd.downstreamMode || 'chat');
-            setIsModalOpen(false);
-            setEditingAliasId(null);
-            setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
+          try {
+            if (overwriteConfirm.kind === 'ordinary') {
+              // 覆盖重存要带**表单里选的上游协议**，不是写死的 'chat'：写死会在
+              // 「聚合本来强制 responses」这种情形下当场造出一条协议冲突的候选，
+              // 而现在协议冲突是保存时 400（2026-11-07），这条路径会直接失败。
+              const pd = overwriteConfirm.pending;
+              const notes = await saveAggregateAlias(
+                overwriteConfirm.alias,
+                pd.candidates,
+                undefined,
+                true,
+                pd.upstreamApi,
+                pd.firstByteTimeoutSecs,
+                pd.adaptive,
+                pd.id,
+              );
+              setAggregateSaveNotes(notes);
+              showBgVerifyHint();
+              closeAggregateModal();
+            } else {
+              const pd = overwriteConfirm.pending;
+              await addAlias(
+                overwriteConfirm.alias,
+                pd.target,
+                pd.provider || undefined,
+                pd.selectedAccountIds.length ? pd.selectedAccountIds : undefined,
+                pd.preferredAccountId ?? undefined,
+                true,
+                pd.downstreamMode || 'default',
+                pd.firstByteTimeoutSecs,
+                pd.id,
+              );
+              showBgVerifyHint();
+              setIsModalOpen(false);
+              setEditingAliasId(null);
+              setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
+            }
+          } catch (err) {
+            console.error('Failed to overwrite conflicting alias', err);
+          } finally {
+            setOverwriteConfirm(null);
           }
-          setOverwriteConfirm(null);
         }}
         title={overwriteConfirm?.kind === 'ordinary' ? '覆盖普通别名？' : '覆盖聚合别名？'}
         description={overwriteConfirm?.kind === 'ordinary' ? `别名 "${overwriteConfirm?.alias}" 已是普通别名，确认用聚合别名覆盖？普通别名将被删除，密钥授权予以保留。` : `别名 "${overwriteConfirm?.alias}" 已是聚合别名，确认用普通别名覆盖？聚合别名将被删除，密钥授权予以保留。`}
