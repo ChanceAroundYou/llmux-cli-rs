@@ -67,6 +67,123 @@ fn upstream_responses_failure(back: Back, target: Protocol, data: &Value) -> Opt
     llmux_core::proxy::responses::responses_failure(data)
 }
 
+/// How a streaming aggregate response actually ended.
+///
+/// The aggregate dispatcher knows the upstream only once HTTP headers arrive.
+/// A 200 only means the candidate accepted the request, not that the stream
+/// reached a successful terminal event. Promotion/migration is therefore
+/// deferred to actual terminal completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamOutcome {
+    Completed,
+    Failed,
+    Truncated,
+    Cancelled,
+}
+
+/// Deferred aggregate-candidate outcome for one streaming response.
+///
+/// `Completed` records success and runs the normal three-confirm migration;
+/// `Failed`/`Truncated` mark the candidate failed without advancing `active`;
+/// `Cancelled` means the downstream went away and is neutral to the upstream
+/// candidate. `settled` makes the outcome idempotent across early-return paths
+/// in the streaming task.
+#[derive(Clone)]
+pub(crate) struct AggregateStreamTracker {
+    alias: String,
+    hit: usize,
+    len: usize,
+    anchor_attempted: bool,
+    router: std::sync::Arc<std::sync::Mutex<llmux_core::aggregate::AggregateRouter>>,
+    pool: sqlx::SqlitePool,
+    settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AggregateStreamTracker {
+    pub(crate) fn new(
+        alias: String,
+        hit: usize,
+        len: usize,
+        anchor_attempted: bool,
+        router: std::sync::Arc<std::sync::Mutex<llmux_core::aggregate::AggregateRouter>>,
+        pool: sqlx::SqlitePool,
+    ) -> Self {
+        Self {
+            alias,
+            hit,
+            len,
+            anchor_attempted,
+            router,
+            pool,
+            settled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) async fn finish(&self, outcome: StreamOutcome) {
+        if self
+            .settled
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        match outcome {
+            StreamOutcome::Completed => {
+                let switched = {
+                    let mut router = self.router.lock().unwrap();
+                    router.note_candidate_success(&self.alias, self.hit, self.len);
+                    router.record_request_outcome(
+                        &self.alias,
+                        self.hit,
+                        self.len,
+                        Instant::now(),
+                        self.anchor_attempted,
+                    )
+                };
+                if switched {
+                    tracing::info!(
+                        "🔀 [agg:{}] stream candidate {} completed — V migrated",
+                        self.alias,
+                        self.hit
+                    );
+                    llmux_core::aggregate::persist_active(&self.pool, &self.alias, self.hit).await;
+                }
+            }
+            StreamOutcome::Failed | StreamOutcome::Truncated => {
+                let label = match outcome {
+                    StreamOutcome::Failed => "failed",
+                    StreamOutcome::Truncated => "truncated",
+                    _ => unreachable!(),
+                };
+                tracing::warn!(
+                    "🔀 [agg:{}] stream candidate {} {label} before terminal success — no migration",
+                    self.alias,
+                    self.hit
+                );
+                self.router
+                    .lock()
+                    .unwrap()
+                    .note_candidate_failure(&self.alias, self.hit, self.len);
+            }
+            StreamOutcome::Cancelled => {
+                tracing::info!(
+                    "🔀 [agg:{}] stream candidate {} cancelled downstream — neutral outcome",
+                    self.alias,
+                    self.hit
+                );
+            }
+        }
+    }
+}
+
+pub(crate) async fn report_stream_outcome(
+    tracker: Option<&AggregateStreamTracker>,
+    outcome: StreamOutcome,
+) {
+    if let Some(tracker) = tracker {
+        tracker.finish(outcome).await;
+    }
+}
+
 /// Build the forward body and the matching back-conversion for one
 /// (ingress, target) pair. Both dispatchers use this so the matrix cannot drift.
 fn forward_and_back(
@@ -666,6 +783,7 @@ pub(crate) async fn dispatch_with_conversion(
                         start,
                         Some(provider_request.body.to_string()),
                         usage_override,
+                        None,
                     )
                     .await,
                     Back::MessagesFromChat => super::anthropic::gemini_to_anthropic_streaming(
@@ -678,6 +796,7 @@ pub(crate) async fn dispatch_with_conversion(
                         start,
                         Some(provider_request.body.to_string()),
                         usage_override,
+                        None,
                     )
                     .await,
                     _ => unreachable!("back was checked above"),
@@ -768,9 +887,9 @@ pub(crate) async fn dispatch_with_conversion(
         match (back, streaming) {
             (Back::Passthrough, true) => {
                 if is_anthropic {
-                    return super::anthropic::anthropic_streaming_passthrough(response, &model_name, account, state.pool.clone(), &account.provider_id, start, Some(forward_body.to_string()), usage_override).await;
+                    return super::anthropic::anthropic_streaming_passthrough(response, &model_name, account, state.pool.clone(), &account.provider_id, start, Some(forward_body.to_string()), usage_override, None).await;
                 }
-                return openai_streaming_passthrough(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string())).await;
+                return openai_streaming_passthrough(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string()), None).await;
             }
             (Back::Passthrough, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -810,7 +929,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::ChatFromResponses, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return responses_to_chat_streaming(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string())).await;
+                return responses_to_chat_streaming(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string()), None).await;
             }
             (Back::ChatFromResponses, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -845,7 +964,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::ResponsesFromChat, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return chat_to_responses_streaming(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string()), custom_tools.clone()).await;
+                return chat_to_responses_streaming(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string()), custom_tools.clone(), None).await;
             }
             (Back::ResponsesFromChat, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -872,7 +991,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::ResponsesFromMessages, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return anthropic_to_responses_streaming(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string())).await;
+                return anthropic_to_responses_streaming(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string()), None).await;
             }
             (Back::ResponsesFromMessages, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -898,7 +1017,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::ChatFromMessages, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return anthropic_fallback_streaming(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string())).await;
+                return anthropic_fallback_streaming(response, &model_name, account, state.pool.clone(), start, Some(forward_body.to_string()), None).await;
             }
             (Back::ChatFromMessages, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -928,7 +1047,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::MessagesFromResponses, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return super::anthropic::responses_to_anthropic_streaming(response, &model_name, account, state.pool.clone(), &account.provider_id, start, Some(forward_body.to_string()), usage_override).await;
+                return super::anthropic::responses_to_anthropic_streaming(response, &model_name, account, state.pool.clone(), &account.provider_id, start, Some(forward_body.to_string()), usage_override, None).await;
             }
             (Back::MessagesFromResponses, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -964,7 +1083,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::MessagesFromChat, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return super::anthropic::anthropic_to_openai_streaming(response, &model_name, account, state.pool.clone(), &account.provider_id, start, Some(forward_body.to_string()), usage_override).await;
+                return super::anthropic::anthropic_to_openai_streaming(response, &model_name, account, state.pool.clone(), &account.provider_id, start, Some(forward_body.to_string()), usage_override, None).await;
             }
             (Back::MessagesFromChat, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -1758,8 +1877,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 continue;
             }
             // 发出去的那档被接受了 → 记下来（与普通 dispatcher 同）。
+            // 聚合候选成功由流任务在实际终态确认后上报（见 AggregateStreamTracker）。
             provider_request.effort.record_success();
-            state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
             hit_index = Some(i); hit_account = Some(account.clone()); hit_stream_resp = Some(response); hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_upstream_model = provider_request.upstream_model.clone(); hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
         }
         let body_bytes = match response.bytes().await {
@@ -1823,6 +1942,49 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         let override_tokens = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id));
         hit_index = Some(i); hit_account = Some(account); hit_data = Some(converted); hit_usage_override = override_tokens; break;
     }
+    if let Some(resp) = hit_stream_resp {
+        let hit = hit_index.expect("streaming aggregate hit must carry its candidate index");
+        let cand_model = agg.candidates[hit].model.clone();
+        let account = hit_account.unwrap();
+        let back = hit_back.unwrap_or(Back::Passthrough);
+        send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &cand_model);
+        // Success/migration is decided by the streaming task after the upstream
+        // reaches an actual successful terminal state, never by HTTP 200 alone.
+        let tracker = Some(AggregateStreamTracker::new(
+            alias.clone(),
+            hit,
+            len,
+            anchor_attempted,
+            state.aggregate_router.clone(),
+            state.pool.clone(),
+        ));
+        return match back {
+            Back::Passthrough if hit_gemini => {
+                let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);
+                gemini_pro_chat_streaming(resp, &cand_model, usage_model, &account, state.pool.clone(), start, Some(body.to_string()), hit_usage_override, tracker).await
+            }
+            Back::Passthrough => {
+                if ingress == Protocol::Messages {
+                    super::anthropic::anthropic_streaming_passthrough(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override, tracker).await
+                } else {
+                    openai_streaming_passthrough(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), tracker).await
+                }
+            }
+            Back::ChatFromResponses => responses_to_chat_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), tracker).await,
+            Back::ChatFromMessages => anthropic_fallback_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), tracker).await,
+            Back::MessagesFromResponses => super::anthropic::responses_to_anthropic_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override, tracker).await,
+            Back::MessagesFromChat => {
+                if hit_gemini {
+                    let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);
+                    super::anthropic::gemini_to_anthropic_streaming(resp, &cand_model, usage_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override, tracker).await
+                } else {
+                    super::anthropic::anthropic_to_openai_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override, tracker).await
+                }
+            }
+            Back::ResponsesFromChat => chat_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), custom_tools.clone(), tracker).await,
+            Back::ResponsesFromMessages => anthropic_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), tracker).await,
+        };
+    }
     if let Some(hit) = hit_index {
         let switched = state.aggregate_router
             .lock()
@@ -1831,38 +1993,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         if switched {
             tracing::info!("🔀 [agg:{}] V migrated -> {} (after 3-confirm，降级)", alias, hit);
             llmux_core::aggregate::persist_active(&state.pool, &alias, hit).await;
-        }
-        if let Some(resp) = hit_stream_resp {
-            let cand_model = agg.candidates[hit].model.clone();
-            let account = hit_account.unwrap();
-            let back = hit_back.unwrap_or(Back::Passthrough);
-            send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &cand_model);
-            return match back {
-                Back::Passthrough if hit_gemini => {
-                    let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);
-                    gemini_pro_chat_streaming(resp, &cand_model, usage_model, &account, state.pool.clone(), start, Some(body.to_string()), hit_usage_override).await
-                }
-                Back::Passthrough => {
-                    if ingress == Protocol::Messages {
-                        super::anthropic::anthropic_streaming_passthrough(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await
-                    } else {
-                        openai_streaming_passthrough(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string())).await
-                    }
-                }
-                Back::ChatFromResponses => responses_to_chat_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string())).await,
-                Back::ChatFromMessages => anthropic_fallback_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string())).await,
-                Back::MessagesFromResponses => super::anthropic::responses_to_anthropic_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await,
-                Back::MessagesFromChat => {
-                    if hit_gemini {
-                        let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);
-                        super::anthropic::gemini_to_anthropic_streaming(resp, &cand_model, usage_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await
-                    } else {
-                        super::anthropic::anthropic_to_openai_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, Some(body.to_string()), hit_usage_override).await
-                    }
-                }
-                Back::ResponsesFromChat => chat_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string()), custom_tools.clone()).await,
-                Back::ResponsesFromMessages => anthropic_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, Some(body.to_string())).await,
-            };
         }
         if let Some(data) = hit_data {
             send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &agg.candidates[hit].model);
@@ -1911,6 +2041,37 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     middleware::send_error(&error_msg, "upstream_error", StatusCode::BAD_GATEWAY, is_anthropic)
 }
 
+/// A non-streaming Responses collector only accepts a real terminal event.
+/// Partial deltas followed by an error event or EOF (no `response.completed` /
+/// `response.incomplete`) must not be turned into a synthesized success by
+/// `codex_compat::collect_stream`'s fallback path.
+fn responses_sse_events_completed(events: &[Value]) -> bool {
+    let mut terminal = false;
+    for event in events {
+        let ty = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let response = event.get("response");
+        let top_error = event.get("error").is_some_and(|v| !v.is_null());
+        let response_error = response
+            .and_then(|r| r.get("error"))
+            .is_some_and(|v| !v.is_null());
+        let response_failed = response
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_str)
+            == Some("failed");
+        if matches!(ty, "error" | "response.failed" | "response.error")
+            || top_error
+            || response_error
+            || response_failed
+        {
+            return false;
+        }
+        if matches!(ty, "response.completed" | "response.incomplete") {
+            terminal = true;
+        }
+    }
+    terminal
+}
+
 /// Codex SSE body → 完整 Responses JSON（`backend.go:collect` 的调用点封装）。
 ///
 /// codex 后端对非流式请求回的也是 SSE（首字节是 `event:` 行），不能直接
@@ -1949,7 +2110,7 @@ async fn collect_codex_response(body: &[u8], request: &Value) -> Option<Value> {
             }
         }
     }
-    if events.is_empty() {
+    if events.is_empty() || !responses_sse_events_completed(&events) {
         return None;
     }
     Some(llmux_core::codex_compat::collect_stream(&events, request))
@@ -2068,7 +2229,7 @@ async fn collect_zen_responses_response(body: &[u8], request: &Value) -> Option<
             }
         }
     }
-    if events.is_empty() {
+    if events.is_empty() || !responses_sse_events_completed(&events) {
         return None;
     }
     Some(llmux_core::codex_compat::collect_stream(&events, request))
@@ -2081,6 +2242,7 @@ async fn responses_to_chat_streaming(
     pool: sqlx::SqlitePool,
     start: Instant,
     request_body: Option<String>,
+    tracker: Option<AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
@@ -2098,7 +2260,15 @@ async fn responses_to_chat_streaming(
         let mut sse = response.bytes_stream();
         let mut chunks: u64 = 0;
         let mut ttft_ms: Option<i64> = None;
-        while let Some(chunk) = sse.next().await {
+        loop {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break; };
             match chunk {
                 Ok(c) => {
                     chunks += 1;
@@ -2110,7 +2280,10 @@ async fn responses_to_chat_streaming(
                             if sent && ttft_ms.is_none() {
                                 ttft_ms = Some(start.elapsed().as_millis() as i64);
                             }
-                            if !sent { return; }
+                            if !sent {
+                                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                                return;
+                            }
                         }
                         if converter.is_done() { break; }
                     }
@@ -2129,7 +2302,10 @@ async fn responses_to_chat_streaming(
                         if sent && ttft_ms.is_none() {
                             ttft_ms = Some(start.elapsed().as_millis() as i64);
                         }
-                        if !sent { return; }
+                        if !sent {
+                            report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                            return;
+                        }
                     }
                     if converter.is_done() { break; }
                 }
@@ -2141,11 +2317,23 @@ async fn responses_to_chat_streaming(
             if sent && ttft_ms.is_none() {
                 ttft_ms = Some(start.elapsed().as_millis() as i64);
             }
-            if !sent { return; }
+            if !sent {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                return;
+            }
         }
         let (prompt_tokens, completion_tokens) = converter.usage_tokens();
         let (cache_read, cache_create) = converter.usage_cache();
         let complete = converter.is_done() && !converter.is_failed();
+        if complete {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
+        } else if converter.is_failed() {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
+        } else if tx.is_closed() {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+        } else {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
+        }
         let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage_ip(pool.clone(), account.clone(), model.clone(), account.provider_id.clone(), prompt_tokens, completion_tokens, cache_read, cache_create, latency_ms, complete, if complete { None } else if converter.is_failed() { Some("Upstream SSE reported a failure event".to_string()) } else { Some(format!("Responses upstream ended without terminal event after {chunks} chunks")) }, request_body, received.to_body_string(), ttft_ms, true, client_ip, api_key_id, attribution.clone())
     });
@@ -2164,6 +2352,7 @@ async fn chat_to_responses_streaming(
     start: Instant,
     request_body: Option<String>,
     custom_tools: HashSet<String>,
+    tracker: Option<AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
@@ -2181,7 +2370,15 @@ async fn chat_to_responses_streaming(
         let mut sse = response.bytes_stream();
         let mut chunks: u64 = 0;
         let mut ttft_ms: Option<i64> = None;
-        while let Some(chunk) = sse.next().await {
+        loop {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break; };
             match chunk {
                 Ok(c) => {
                     chunks += 1;
@@ -2203,7 +2400,10 @@ async fn chat_to_responses_streaming(
                             if sent && ttft_ms.is_none() {
                                 ttft_ms = Some(start.elapsed().as_millis() as i64);
                             }
-                            if !sent { return; }
+                            if !sent {
+                                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                                return;
+                            }
                         }
                         if converter.is_done() { break; }
                     }
@@ -2235,7 +2435,10 @@ async fn chat_to_responses_streaming(
                         if sent && ttft_ms.is_none() {
                             ttft_ms = Some(start.elapsed().as_millis() as i64);
                         }
-                        if !sent { return; }
+                        if !sent {
+                            report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                            return;
+                        }
                     }
                 }
             }
@@ -2245,11 +2448,23 @@ async fn chat_to_responses_streaming(
             if sent && ttft_ms.is_none() {
                 ttft_ms = Some(start.elapsed().as_millis() as i64);
             }
-            if !sent { return; }
+            if !sent {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                return;
+            }
         }
         let (prompt_tokens, completion_tokens) = converter.usage_tokens();
         let (cache_read, cache_create) = converter.usage_cache();
         let complete = converter.is_done() && !converter.is_failed();
+        if complete {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
+        } else if converter.is_failed() {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
+        } else if tx.is_closed() {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+        } else {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
+        }
         let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage_ip(
             pool.clone(),
@@ -2296,6 +2511,7 @@ async fn anthropic_to_responses_streaming(
     pool: sqlx::SqlitePool,
     start: Instant,
     request_body: Option<String>,
+    tracker: Option<AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
@@ -2312,7 +2528,15 @@ async fn anthropic_to_responses_streaming(
         let mut sse = response.bytes_stream();
         let mut chunks: u64 = 0;
         let mut ttft_ms: Option<i64> = None;
-        while let Some(chunk) = sse.next().await {
+        loop {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break; };
             match chunk {
                 Ok(c) => {
                     chunks += 1;
@@ -2330,7 +2554,10 @@ async fn anthropic_to_responses_streaming(
                             if sent && ttft_ms.is_none() {
                                 ttft_ms = Some(start.elapsed().as_millis() as i64);
                             }
-                            if !sent { return; }
+                            if !sent {
+                                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                                return;
+                            }
                         }
                         if converter.is_done() { break; }
                     }
@@ -2358,7 +2585,10 @@ async fn anthropic_to_responses_streaming(
                         if sent && ttft_ms.is_none() {
                             ttft_ms = Some(start.elapsed().as_millis() as i64);
                         }
-                        if !sent { return; }
+                        if !sent {
+                            report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                            return;
+                        }
                     }
                     if converter.is_done() { break; }
                 }
@@ -2370,11 +2600,23 @@ async fn anthropic_to_responses_streaming(
             if sent && ttft_ms.is_none() {
                 ttft_ms = Some(start.elapsed().as_millis() as i64);
             }
-            if !sent { return; }
+            if !sent {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                return;
+            }
         }
         let (prompt_tokens, completion_tokens) = converter.usage_tokens();
         let (cache_read, cache_create) = converter.usage_cache();
         let complete = converter.is_done() && !converter.is_failed();
+        if complete {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
+        } else if converter.is_failed() {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
+        } else if tx.is_closed() {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+        } else {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
+        }
         let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage_ip(
             pool.clone(),
@@ -2777,6 +3019,7 @@ async fn openai_dispatch(
                 state.pool.clone(),
                 start,
                 Some(log_req_body.clone()),
+                None,
             )
             .await;
         }
@@ -3289,6 +3532,7 @@ async fn openai_streaming_passthrough(
     pool: sqlx::SqlitePool,
     start: Instant,
     request_body: Option<String>,
+    tracker: Option<AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
@@ -3308,7 +3552,15 @@ async fn openai_streaming_passthrough(
 
         tracing::debug!("[openai:{model}] upstream stream started (account={})", account.alias);
 
-        while let Some(chunk) = sse.next().await {
+        loop {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break; };
             match chunk {
                 Ok(c) => {
                     acc.chunks += 1;
@@ -3335,6 +3587,7 @@ async fn openai_streaming_passthrough(
                         }
                     }
                     if client_gone {
+                        report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                         return;
                     }
                 }
@@ -3369,7 +3622,10 @@ async fn openai_streaming_passthrough(
             let text = String::from_utf8_lossy(&buffer).to_string();
             let keep = observe_and_should_forward(&text, &mut acc);
             if keep {
-                let _ = tx.send(Ok(Bytes::from(buffer.clone()))).await.is_ok();
+                if tx.send(Ok(Bytes::from(buffer.clone()))).await.is_err() {
+                    report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                    return;
+                }
             }
         }
 
@@ -3408,6 +3664,17 @@ async fn openai_streaming_passthrough(
         // success. It must be booked (and logged) as itself, otherwise
         // `server_is_overloaded` looks exactly like a dead connection.
         let final_truncated = truncated || empty_content || acc.failed;
+        if acc.failed {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
+        } else if final_truncated {
+            if tx.is_closed() {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+            } else {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
+            }
+        } else {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
+        }
         let overflow = llmux_core::context::lookup_context_length(&model)
             .is_some_and(|limit| (prompt_tokens as u64) > limit);
         let latency_ms = start.elapsed().as_millis() as i64;
@@ -3511,6 +3778,19 @@ async fn openai_streaming_passthrough(
         .into_response()
 }
 
+/// Decode only complete newline-terminated SSE lines from a byte buffer.
+/// A multi-byte UTF-8 sequence split across network chunks stays buffered
+/// until its line terminator arrives, so it is never run through lossy UTF-8
+/// decoding per packet.
+fn drain_complete_utf8_lines(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = buffer.drain(..=idx).collect();
+        lines.push(String::from_utf8_lossy(&line_bytes).into_owned());
+    }
+    lines
+}
+
 /// Antigravity SSE → OpenAI Chat SSE。
 ///
 /// 只用于 `gemini-pro` 账户的 Chat 流式入口：上游每条 `data:` 都裹着
@@ -3529,6 +3809,7 @@ async fn gemini_pro_chat_streaming(
     start: Instant,
     request_body: Option<String>,
     _usage_override: Option<i64>,
+    tracker: Option<AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let usage_model = usage_model.to_string();
@@ -3541,12 +3822,24 @@ async fn gemini_pro_chat_streaming(
         let mut received = super::helpers::StreamCapture::new(131072);
         let mut sse = response.bytes_stream();
         let mut acc = StreamAccounting::default();
-        let mut buffer = String::new();
+        // Buffer bytes, not decoded strings: Gemini may split a multi-byte UTF-8
+        // character across network chunks (a per-chunk `from_utf8_lossy`
+        // permanently turns that character into U+FFFD). Decode only complete
+        // SSE lines, after their newline has arrived.
+        let mut buffer: Vec<u8> = Vec::new();
         let mut upstream_done = false;
         // Gemini 的 functionCall 与 finishReason 可能分两帧到：先看到过工具调用后，
         // 后续的 STOP 必须改写成 tool_calls，客户端才会继续跑工具。
         let mut saw_tool = false;
-        while let Some(chunk) = sse.next().await {
+        loop {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break; };
             let chunk = match chunk {
                 Ok(c) => c,
                 Err(e) => {
@@ -3555,9 +3848,8 @@ async fn gemini_pro_chat_streaming(
                     break;
                 }
             };
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(idx) = buffer.find('\n') {
-                let line: String = buffer.drain(..=idx).collect();
+            buffer.extend_from_slice(&chunk);
+            for line in drain_complete_utf8_lines(&mut buffer) {
                 let Some(payload) = line.trim().strip_prefix("data:") else {
                     continue;
                 };
@@ -3578,7 +3870,10 @@ async fn gemini_pro_chat_streaming(
                         serde_json::json!({ "error": { "message": reason } })
                     );
                     received.push(line.as_bytes());
-                    let _ = tx.send(Ok(Bytes::from(line))).await;
+                    if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                        report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                        return;
+                    }
                     break;
                 }
                 let mut chunks =
@@ -3608,6 +3903,7 @@ async fn gemini_pro_chat_streaming(
                     observe_event(&line, &mut acc);
                     received.push(line.as_bytes());
                     if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                        report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                         return;
                     }
                 }
@@ -3616,12 +3912,26 @@ async fn gemini_pro_chat_streaming(
                 break;
             }
         }
-        if !acc.failed {
+        let final_truncated = !acc.failed && !upstream_done;
+        if !acc.failed && upstream_done {
             let done = "data: [DONE]\n\n";
             received.push(done.as_bytes());
-            let _ = tx.send(Ok(Bytes::from(done))).await;
+            if tx.send(Ok(Bytes::from(done))).await.is_err() {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                return;
+            }
         }
-        let final_truncated = !acc.failed && !upstream_done;
+        if acc.failed {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
+        } else if final_truncated {
+            if tx.is_closed() {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+            } else {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
+            }
+        } else {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
+        }
         let empty_content = acc.produced_nothing();
         let (prompt_tokens, completion_tokens) = match &acc.last_usage {
             Some(u) => stream_usage_tokens(u),
@@ -4169,7 +4479,7 @@ mod tests {
     // it — e2e mocks cannot redirect it.)
     // -----------------------------------------------------------------------
 
-    use super::{anthropic_fallback_body, build_target_request, coerce_nonstreaming_sse, forward_and_back};
+    use super::{anthropic_fallback_body, build_target_request, coerce_nonstreaming_sse, drain_complete_utf8_lines, forward_and_back, AggregateStreamTracker, StreamOutcome};
     use llmux_core::adapters::Account;
     use llmux_core::protocol::{target_protocol, DownstreamMode, Protocol};
 
@@ -4346,6 +4656,90 @@ mod tests {
             .await
             .is_err());
     }
+
+    #[test]
+    fn gemini_stream_line_decoder_preserves_utf8_split_across_packets() {
+        let input = "data: {\"text\":\"你好🙂\"}\n\ndata: [DONE]\n\n";
+        let mut buffer = Vec::new();
+        let mut lines = Vec::new();
+        for chunk in input.as_bytes().chunks(2) {
+            buffer.extend_from_slice(chunk);
+            lines.extend(drain_complete_utf8_lines(&mut buffer));
+        }
+        let decoded = lines.concat();
+        assert_eq!(decoded, input);
+        assert!(!decoded.contains('\u{FFFD}'));
+        assert!(buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_stream_tracker_finish_is_idempotent() {
+        let state = crate::app::test_state().await;
+        let tracker = AggregateStreamTracker::new(
+            "dup-finish".to_string(),
+            1,
+            2,
+            true,
+            state.aggregate_router.clone(),
+            state.pool.clone(),
+        );
+
+        // The first terminal outcome wins; duplicate reports (including one
+        // that would otherwise advance three confirmations) are ignored.
+        tracker.finish(StreamOutcome::Cancelled).await;
+        for _ in 0..4 {
+            tracker.finish(StreamOutcome::Completed).await;
+        }
+        assert_eq!(
+            state.aggregate_router.lock().unwrap().get_active("dup-finish"),
+            0,
+            "finish() must settle the tracker exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn nonstreaming_sse_rejects_partial_error_and_unexpected_eof() {
+        let zen = test_account("zen");
+        let codex = test_account("codex");
+        let parse_err = serde_json::from_slice::<Value>(b"data: {...}").unwrap_err();
+        let chat_partial = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+        let chat_error = b"data: {\"error\":{\"message\":\"boom\"}}\n\n";
+        let responses_partial = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+        let responses_failed = b"data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"overloaded\"}}}\n\n";
+
+        for body in [
+            [chat_partial.as_slice(), chat_error.as_slice()].concat(),
+            chat_partial.to_vec(),
+        ] {
+            assert!(coerce_nonstreaming_sse(&zen, Protocol::Chat, &body, &json!({"model": "m"}), &parse_err)
+                .await
+                .is_err());
+        }
+        for body in [
+            [responses_partial.as_slice(), responses_failed.as_slice()].concat(),
+            responses_partial.to_vec(),
+        ] {
+            for account in [&zen, &codex] {
+                assert!(coerce_nonstreaming_sse(account, Protocol::Responses, &body, &json!({"model": "m"}), &parse_err)
+                    .await
+                    .is_err());
+            }
+        }
+
+        // Explicit terminal frames still assemble normally.
+        let chat_ok = [chat_partial.as_slice(),
+            b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"].concat();
+        assert!(coerce_nonstreaming_sse(&zen, Protocol::Chat, &chat_ok, &json!({"model": "m"}), &parse_err)
+            .await
+            .is_ok());
+        let responses_ok = [responses_partial.as_slice(),
+            b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[]}}\n\n"].concat();
+        for account in [&zen, &codex] {
+            assert!(coerce_nonstreaming_sse(account, Protocol::Responses, &responses_ok, &json!({"model": "m"}), &parse_err)
+                .await
+                .is_ok());
+        }
+    }
 }
 
 /// Retry an OpenAI chat/completions request through the account's Anthropic
@@ -4423,7 +4817,7 @@ async fn anthropic_fallback_response(
     }
 
     if streaming {
-        Some(anthropic_fallback_streaming(response, model, account, state.pool.clone(), start, Some(openai_body.to_string())).await)
+        Some(anthropic_fallback_streaming(response, model, account, state.pool.clone(), start, Some(openai_body.to_string()), None).await)
     } else {
         let bytes = match response.bytes().await {
             Ok(b) => b,
@@ -4468,6 +4862,7 @@ async fn anthropic_fallback_streaming(
     pool: sqlx::SqlitePool,
     start: Instant,
     request_body: Option<String>,
+    tracker: Option<AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
@@ -4486,8 +4881,17 @@ async fn anthropic_fallback_streaming(
         let mut sse = response.bytes_stream();
         let mut usage: Option<Value> = None;
         let mut ttft_ms: Option<i64> = None;
+        let mut failed = false;
 
-        while let Some(chunk) = sse.next().await {
+        loop {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break; };
             let chunk = match chunk {
                 Ok(c) => c,
                 Err(e) => {
@@ -4522,6 +4926,9 @@ async fn anthropic_fallback_streaming(
                             u["output_tokens"] = serde_json::json!(out);
                         }
                     }
+                    Some("error") => {
+                        failed = true;
+                    }
                     Some("message_stop") => {
                         // End of the Anthropic stream.
                         for line in converter.finish(usage.as_ref()) {
@@ -4529,8 +4936,20 @@ async fn anthropic_fallback_streaming(
                             if sent && ttft_ms.is_none() {
                                 ttft_ms = Some(start.elapsed().as_millis() as i64);
                             }
-                            if !sent { return; }
+                            if !sent {
+                                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                                return;
+                            }
                         }
+                        report_stream_outcome(
+                            tracker.as_ref(),
+                            if failed {
+                                StreamOutcome::Failed
+                            } else {
+                                StreamOutcome::Completed
+                            },
+                        )
+                        .await;
                         let (prompt, completion) = {
                             let u = usage.unwrap_or_default();
                             (
@@ -4548,8 +4967,8 @@ async fn anthropic_fallback_streaming(
                             0,
                             0,
                             start.elapsed().as_millis() as i64,
-                            true,
-                            None,
+                            !failed,
+                            if failed { Some("Upstream Anthropic SSE reported an error event".to_string()) } else { None },
                             request_body,
                             received.to_body_string(),
                             ttft_ms, true, client_ip, api_key_id, attribution.clone()
@@ -4561,7 +4980,10 @@ async fn anthropic_fallback_streaming(
                 for line in converter.feed(&parsed) {
                     let sent = tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_ok();
                     if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
-                    if !sent { return; }
+                    if !sent {
+                        report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                        return;
+                    }
                 }
             }
         }
@@ -4582,18 +5004,46 @@ async fn anthropic_fallback_streaming(
                 let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
                     continue;
                 };
+                if parsed.get("type").and_then(Value::as_str) == Some("error") {
+                    failed = true;
+                }
+                if parsed.get("type").and_then(Value::as_str) == Some("message_stop") {
+                    for line in converter.finish(usage.as_ref()) {
+                        if tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_err() {
+                            report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                            return;
+                        }
+                    }
+                    report_stream_outcome(
+                        tracker.as_ref(),
+                        if failed { StreamOutcome::Failed } else { StreamOutcome::Completed },
+                    )
+                    .await;
+                    return;
+                }
                 for line in converter.feed(&parsed) {
                     let sent = tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_ok();
                     if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
-                    if !sent { return; }
+                    if !sent {
+                        report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+                        return;
+                    }
                 }
             }
         }
         for line in converter.finish(usage.as_ref()) {
             // terminal — not counted as TTFT
             if tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_err() {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                 return;
             }
+        }
+        if failed {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
+        } else if tx.is_closed() {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+        } else {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
         }
     });
 

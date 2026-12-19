@@ -483,6 +483,7 @@ async fn messages_inner(
                     start,
                     Some(body.to_string()),
                     usage_override,
+                    None,
                 )
                 .await;
             }
@@ -495,6 +496,7 @@ async fn messages_inner(
                 start,
                 Some(body.to_string()),
                 usage_override,
+                None,
             )
             .await;
         }
@@ -954,6 +956,25 @@ fn sse_event_boundary(buf: &[u8]) -> Option<usize> {
 
 /// 转换器吐出的每个事件都是完整 SSE 帧，逐帧改写 usage 即可；不是 Anthropic
 /// 形状的帧原样返回（见 [`rewrite_usage_event`]）。
+/// OpenAI/Responses SSE event that explicitly reports an upstream failure.
+/// Covered here instead of relying only on converter state so aggregate
+/// streaming never treats a later `[DONE]` as success after an error frame.
+fn openai_sse_event_failed(parsed: &Value) -> bool {
+    if matches!(
+        parsed.get("type").and_then(Value::as_str),
+        Some("error" | "response.failed" | "response.error")
+    ) {
+        return true;
+    }
+    if parsed.get("error").is_some_and(|e| !e.is_null()) {
+        return true;
+    }
+    parsed
+        .pointer("/response/status")
+        .and_then(Value::as_str)
+        == Some("failed")
+}
+
 fn outbound_event(ev: String, prompt_tokens: Option<i64>) -> Bytes {
     match prompt_tokens {
         Some(tokens) => Bytes::from(rewrite_usage_event(ev.as_bytes(), tokens)),
@@ -1028,6 +1049,7 @@ pub(crate) async fn anthropic_streaming_passthrough(
     start: Instant,
     request_body: Option<String>,
     usage_override: Option<i64>,
+    tracker: Option<super::openai::AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
@@ -1113,6 +1135,18 @@ pub(crate) async fn anthropic_streaming_passthrough(
         }
         let usage = extract_anthropic_usage_from_sse(&resp_body);
         let done = end.stopped && !end.failed && !cancelled;
+        let outcome = if cancelled {
+            super::openai::StreamOutcome::Cancelled
+        } else if end.failed {
+            super::openai::StreamOutcome::Failed
+        } else if done {
+            super::openai::StreamOutcome::Completed
+        } else if tx.is_closed() {
+            super::openai::StreamOutcome::Cancelled
+        } else {
+            super::openai::StreamOutcome::Truncated
+        };
+        super::openai::report_stream_outcome(tracker.as_ref(), outcome).await;
         spawn_log_usage_ip(
             pool.clone(),
             account.clone(),
@@ -1163,6 +1197,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
     start: Instant,
     request_body: Option<String>,
     usage_override: Option<i64>,
+    tracker: Option<super::openai::AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
@@ -1182,12 +1217,20 @@ pub(crate) async fn anthropic_to_openai_streaming(
         let mut received = crate::routes::v1::helpers::StreamCapture::new(131072);
         let mut sse = response.bytes_stream();
         let mut done = false;
+        let mut failed = false;
         let mut chunks_received: u64 = 0;
         let mut ttft_ms: Option<i64> = None;
 
         tracing::debug!("[stream:{model}] upstream stream started");
         while !done {
-            let chunk = match sse.next().await {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let chunk = match chunk {
                 Some(Ok(c)) => c,
                 Some(Err(e)) => {
                     tracing::warn!("[stream:{model}] upstream stream read error: {e}");
@@ -1214,13 +1257,17 @@ pub(crate) async fn anthropic_to_openai_streaming(
                 let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
                     continue;
                 };
+                if openai_sse_event_failed(&parsed) {
+                    failed = true;
+                }
                 for ev in converter.feed(&parsed) {
                     let sent = tx.send(Ok(outbound_event(ev, usage_override))).await.is_ok();
                     if sent && ttft_ms.is_none() {
                         ttft_ms = Some(start.elapsed().as_millis() as i64);
                     }
                     if !sent {
-                        return; // client gone
+                        super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                        return;
                     }
                 }
             }
@@ -1250,12 +1297,16 @@ pub(crate) async fn anthropic_to_openai_streaming(
                 let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
                     continue;
                 };
+                if openai_sse_event_failed(&parsed) {
+                    failed = true;
+                }
                 for ev in converter.feed(&parsed) {
                     let sent = tx.send(Ok(outbound_event(ev, usage_override))).await.is_ok();
                     if sent && ttft_ms.is_none() {
                         ttft_ms = Some(start.elapsed().as_millis() as i64);
                     }
                     if !sent {
+                        super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                         return;
                     }
                 }
@@ -1272,12 +1323,18 @@ pub(crate) async fn anthropic_to_openai_streaming(
             if let Some(payload) = sse_data_payload(&text) {
                 if payload.trim() != "[DONE]" {
                     if let Ok(parsed) = serde_json::from_str::<Value>(payload) {
+                        if openai_sse_event_failed(&parsed) {
+                            failed = true;
+                        }
                         for ev in converter.feed(&parsed) {
                             let sent = tx.send(Ok(outbound_event(ev, usage_override))).await.is_ok();
                             if sent && ttft_ms.is_none() {
                                 ttft_ms = Some(start.elapsed().as_millis() as i64);
                             }
-                            if !sent { return; }
+                            if !sent {
+                                super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -1288,6 +1345,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
             // terminal frame (finish_reason / [DONE]) — not counted as TTFT
             if tx.send(Ok(outbound_event(ev, usage_override))).await.is_err() {
                 tracing::debug!("[stream:{model}] client gone during finish send");
+                super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                 return;
             }
         }
@@ -1325,8 +1383,17 @@ pub(crate) async fn anthropic_to_openai_streaming(
         // `output_tokens == 0 && chunks_received <= 4` proxy was wrong in both
         // directions — same fix and same rationale as `openai.rs`.
         let empty_content = done && !converter.produced_output();
-        let raw_truncated = !done;
+        let raw_truncated = !done || failed;
         let truncated = raw_truncated || empty_content;
+        if failed {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Failed).await;
+        } else if !truncated {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Completed).await;
+        } else if tx.is_closed() {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+        } else {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Truncated).await;
+        }
         let overflow = llmux_core::context::lookup_context_length(&model)
             .is_some_and(|limit| (input_tokens as u64) > limit);
         if truncated {
@@ -1375,6 +1442,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
     start: Instant,
     request_body: Option<String>,
     usage_override: Option<i64>,
+    tracker: Option<super::openai::AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let account = account.clone();
@@ -1392,7 +1460,15 @@ pub(crate) async fn responses_to_anthropic_streaming(
         let mut conv = llmux_core::proxy::responses::ResponsesToAnthropicConverter::new(&model);
         let mut sse = response.bytes_stream();
         let mut ttft_ms: Option<i64> = None;
-        while let Some(chunk) = sse.next().await {
+        loop {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break; };
             let c = match chunk { Ok(c) => c, Err(_) => break };
             buffer.extend_from_slice(&c);
             received.push(&c);
@@ -1400,7 +1476,10 @@ pub(crate) async fn responses_to_anthropic_streaming(
                 for out in conv.feed(&ev) {
                     let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
                     if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
-                    if !sent { return; }
+                    if !sent {
+                        super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                        return;
+                    }
                 }
                 if conv.is_done() { break; }
             }
@@ -1412,7 +1491,10 @@ pub(crate) async fn responses_to_anthropic_streaming(
                 for out in conv.feed(&ev) {
                     let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
                     if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
-                    if !sent { return; }
+                    if !sent {
+                        super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                        return;
+                    }
                 }
                 if conv.is_done() { break; }
             }
@@ -1420,7 +1502,15 @@ pub(crate) async fn responses_to_anthropic_streaming(
         for out in conv.finish() {
             let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
             if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
-            if !sent { return; }
+            if !sent {
+                let outcome = if conv.is_failed() {
+                    super::openai::StreamOutcome::Failed
+                } else {
+                    super::openai::StreamOutcome::Cancelled
+                };
+                super::openai::report_stream_outcome(tracker.as_ref(), outcome).await;
+                return;
+            }
         }
         let (input_tokens, output_tokens) = conv.usage_tokens();
         let (cache_read, cache_create) = conv.usage_cache();
@@ -1443,6 +1533,15 @@ pub(crate) async fn responses_to_anthropic_streaming(
             );
         }
         let complete = conv.is_done() && !conv.is_failed();
+        if complete {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Completed).await;
+        } else if conv.is_failed() {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Failed).await;
+        } else if tx.is_closed() {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+        } else {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Truncated).await;
+        }
         crate::routes::v1::helpers::spawn_log_usage_ip(pool.clone(), account.clone(), model.clone(), provider_id.clone(), input_tokens, output_tokens, cache_read, cache_create, latency_ms, complete, if complete { None } else if conv.is_failed() { Some("Upstream SSE reported a failure event".to_string()) } else { Some("Responses upstream ended without terminal event".to_string()) }, request_body, received.to_body_string(), ttft_ms, true, client_ip, api_key_id, attribution.clone())
     });
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
@@ -1492,7 +1591,9 @@ async fn feed_gemini_event(
                 }
             })
         );
-        let _ = tx.send(Ok(outbound_event(out, usage_override))).await;
+        if tx.send(Ok(outbound_event(out, usage_override))).await.is_err() {
+            return GeminiFeedOutcome::ClientGone;
+        }
         return GeminiFeedOutcome::UpstreamFailed(reason);
     }
     let inner = llmux_core::code_assist::unwrap_stream_chunk(&parsed);
@@ -1547,6 +1648,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
     start: Instant,
     request_body: Option<String>,
     usage_override: Option<i64>,
+    tracker: Option<super::openai::AggregateStreamTracker>,
 ) -> Response {
     let model = model.to_string();
     let usage_model = usage_model.to_string();
@@ -1568,7 +1670,14 @@ pub(crate) async fn gemini_to_anthropic_streaming(
         let mut failed: Option<String> = None;
 
         while !done {
-            let chunk = match sse.next().await {
+            let chunk = tokio::select! {
+                chunk = sse.next() => chunk,
+                _ = tx.closed() => {
+                    super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                    return;
+                }
+            };
+            let chunk = match chunk {
                 Some(Ok(c)) => c,
                 Some(Err(e)) => {
                     failed = Some(format!("Upstream stream read error: {e}"));
@@ -1605,7 +1714,10 @@ pub(crate) async fn gemini_to_anthropic_streaming(
                         done = true;
                         break;
                     }
-                    GeminiFeedOutcome::ClientGone => return,
+                    GeminiFeedOutcome::ClientGone => {
+                        super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                        return;
+                    }
                 }
             }
         }
@@ -1627,9 +1739,13 @@ pub(crate) async fn gemini_to_anthropic_streaming(
                 )
                 .await
                 {
-                    GeminiFeedOutcome::Continue | GeminiFeedOutcome::Done => {}
+                    GeminiFeedOutcome::Continue => {}
+                    GeminiFeedOutcome::Done => done = true,
                     GeminiFeedOutcome::UpstreamFailed(reason) => failed = Some(reason),
-                    GeminiFeedOutcome::ClientGone => return,
+                    GeminiFeedOutcome::ClientGone => {
+                        super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+                        return;
+                    }
                 }
             }
         }
@@ -1646,6 +1762,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
                     ttft_ms = Some(start.elapsed().as_millis() as i64);
                 }
                 if !sent {
+                    super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                     return;
                 }
             }
@@ -1656,6 +1773,12 @@ pub(crate) async fn gemini_to_anthropic_streaming(
                 ttft_ms = Some(start.elapsed().as_millis() as i64);
             }
             if !sent {
+                let outcome = if failed.is_some() {
+                    super::openai::StreamOutcome::Failed
+                } else {
+                    super::openai::StreamOutcome::Cancelled
+                };
+                super::openai::report_stream_outcome(tracker.as_ref(), outcome).await;
                 return;
             }
         }
@@ -1682,6 +1805,15 @@ pub(crate) async fn gemini_to_anthropic_streaming(
         }
         let empty_content = done && !converter.produced_output();
         let complete = done && failed.is_none() && !empty_content;
+        if failed.is_some() {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Failed).await;
+        } else if complete {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Completed).await;
+        } else if tx.is_closed() {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
+        } else {
+            super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Truncated).await;
+        }
         let error_message = if let Some(reason) = &failed {
             Some(format!("upstream failed: {reason}"))
         } else if !complete {

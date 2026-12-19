@@ -2686,6 +2686,16 @@ pub fn collect_chat_stream(events: &[Value]) -> Option<Value> {
     let mut seen = false;
 
     for event in events {
+        // Never synthesize a successful completion from a partial stream that
+        // carried an upstream error or ended without a real finish_reason.
+        if event.get("error").is_some_and(|e| !e.is_null())
+            || matches!(
+                event.get("type").and_then(Value::as_str),
+                Some("error" | "response.failed" | "response.error")
+            )
+        {
+            return None;
+        }
         if event.get("object").and_then(Value::as_str) != Some("chat.completion.chunk") {
             continue;
         }
@@ -2709,6 +2719,9 @@ pub fn collect_chat_stream(events: &[Value]) -> Option<Value> {
         };
         if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
             if !fr.is_empty() && fr != "null" {
+                if fr.eq_ignore_ascii_case("error") {
+                    return None;
+                }
                 finish = Some(fr.to_string());
             }
         }
@@ -2744,6 +2757,10 @@ pub fn collect_chat_stream(events: &[Value]) -> Option<Value> {
     if !seen {
         return None;
     }
+    // Unexpected EOF: partial content/tool deltas without any terminal
+    // finish_reason is not a completed chat.completion. Caller must treat the
+    // coercion as failed instead of fabricating a successful `stop` turn.
+    let finish_reason = finish?;
     let mut order: Vec<usize> = calls.keys().cloned().collect();
     order.sort_unstable();
     let mut tool_calls = Vec::new();
@@ -2766,8 +2783,6 @@ pub fn collect_chat_stream(events: &[Value]) -> Option<Value> {
     if has_tools {
         message.insert("tool_calls".to_string(), Value::Array(tool_calls));
     }
-    // finish_reason 为空时按有没有 tool_calls 兜底（上游偶尔只发 tool_calls 终片）。
-    let finish_reason = finish.unwrap_or_else(|| if has_tools { "tool_calls".to_string() } else { "stop".to_string() });
     let model_name = model.unwrap_or_default();
     json!({
         "id": resp_id.map(Value::String).unwrap_or_else(|| json!(format!("chatcmpl-{}", uuid_simple()))),
@@ -2883,6 +2898,25 @@ mod tests {
         assert_eq!(out["choices"][0]["message"]["content"], json!("hi"));
         assert!(out["choices"][0]["message"].get("tool_calls").is_none());
         assert_eq!(out["choices"][0]["finish_reason"], json!("stop"));
+    }
+
+    #[test]
+    fn collect_chat_stream_rejects_partial_stream_followed_by_error() {
+        let events = vec![
+            json!({"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                   "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}]}),
+            json!({"error": {"message": "boom"}}),
+        ];
+        assert!(collect_chat_stream(&events).is_none());
+    }
+
+    #[test]
+    fn collect_chat_stream_rejects_unexpected_eof_without_finish_reason() {
+        let events = vec![json!({
+            "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+            "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": null}]
+        })];
+        assert!(collect_chat_stream(&events).is_none());
     }
 
     #[test]
