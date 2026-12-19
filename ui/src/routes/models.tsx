@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { apiFetch } from "@/lib/api";
-import { useModelsStore, type AggregateCandidateInput } from '../stores/models';
+import { useModelsStore } from '../stores/models';
 import {
   Box,
   Search,
@@ -22,6 +22,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { isRedirect, routeReferences } from '@/components/Models/routeReferences';
+import { RouteEditor, seedFromDraft, seedFromModelAssignment, type RouteEditorSeed } from '@/components/Models/RouteEditor';
 import { AddMenu } from '@/components/Models/AddMenu';
 import { Pagination, paginate, paginationMeta } from '@/components/Models/Pagination';
 import { ModelGridCard } from '@/components/Models/ModelGridCard';
@@ -32,47 +33,6 @@ const ALIAS_PAGE_SIZE = 12;
 const AGGREGATE_PAGE_SIZE = 12;
 const MODEL_PAGE_SIZE = 20;
 
-type OrdinaryAliasPending = {
-  target: string;
-  provider: string;
-  selectedAccountIds: number[];
-  preferredAccountId: number | null;
-  downstreamMode: string;
-  firstByteTimeoutSecs: number | null;
-  id?: number;
-};
-
-type AggregateAliasPending = {
-  candidates: AggregateCandidateInput[];
-  upstreamApi: string;
-  firstByteTimeoutSecs: number | null;
-  adaptive: { split: boolean; maxSpillPct: number };
-  id?: number;
-};
-
-type OverwriteConfirm =
-  | { kind: 'ordinary'; alias: string; pending: AggregateAliasPending }
-  | { kind: 'aggregate'; alias: string; pending: OrdinaryAliasPending };
-
-// 下游模式（downstreamMode）→ 协议；default 表示尽可能透传（不过滤账户）
-const DOWNSTREAM_MODES = ['default', 'chat', 'responses', 'messages'];
-const normalizeMode = (v: any): string => (DOWNSTREAM_MODES.includes(v) ? v : 'chat');
-const downstreamLabelKey = (mode: string) => `models.downstream.${mode}`;
-const downstreamHintKey = (mode: string) => `models.downstreamHint.${mode}`;
-// 账户是否支持某协议：default 不调用（调用方已跳过）
-const supports = (acc: any, proto: string) =>
-  proto === 'chat' ? !!acc.chat_endpoint
-  : proto === 'responses' ? !!acc.responses_endpoint
-  : !!acc.messages_endpoint;
-
-/// 固定端点账户的下游协议不是可选项 —— `supports` 会照端点字段回答，而这些账户的
-/// 端点由后端钉死（codex → responses，gemini-pro / Antigravity → chat），
-/// 所以这里单独判：别让表单给出一个存不下来的选择。混合绑定时返回 null。
-const fixedProtocolFor = (acc: any): 'chat' | 'responses' | null =>
-  acc?.category === 'codex' ? 'responses'
-  : acc?.category === 'gemini-pro' ? 'chat'
-  : null;
-
 type TestScope = 'aliases' | 'aggregates' | 'models';
 type QueueStatus = { isRunning: boolean; current: number; total: number; progress: number };
 const IDLE_QUEUE: QueueStatus = { isRunning: false, current: 0, total: 0, progress: 0 };
@@ -82,30 +42,6 @@ const TEST_SCOPES: TestScope[] = ['aliases', 'aggregates', 'models'];
 /// 与 `crates/llmux-core/src/adapters/mod.rs` 的 `FIRST_BYTE_TIMEOUT_SECS` 一致；
 /// 这里只用于「显示生效值」，不参与请求构造 —— 改了后端要同步改这里。
 const DEFAULT_FIRST_BYTE_TIMEOUT_SECS = 30;
-
-/// 聚合别名的候选编辑行。两种形态：
-/// - `alias_ref` / `aggregate_ref` 非空 → 引用一条别名，不填账户/模型；后端在保存时把它
-///   完整展开（普通别名按绑定；聚合别名按它当前的候选拍平，从它的 active 起点轮转）。
-/// - 否则是手工挑的一对 (账户, 模型)；`via_alias` / `via_aggregate` 是后端已有的来源标记，
-///   编辑时原样送回才不会把 provenance 洗掉（改账户或模型即解绑）。
-type AggregateCandidateRow = {
-  account_id: number | '';
-  model: string;
-  alias_ref?: string;
-  aggregate_ref?: string;
-  via_alias?: string;
-  via_aggregate?: string;
-  upstream_api?: string;
-  first_byte_timeout_secs?: number;
-};
-const isAliasRefRow = (c: AggregateCandidateRow) => c.alias_ref != null || c.aggregate_ref != null;
-const isAggregateRefRow = (c: AggregateCandidateRow) => c.aggregate_ref != null;
-/// 引用来源已消失（那条普通别名被删/改名）—— 后端保存时会 400，运行时也会跳过该候选。
-const missingViaAlias = (c: AggregateCandidateRow, ordinaryAliases: ReadonlySet<string>) =>
-  !!c.via_alias && !ordinaryAliases.has(c.via_alias);
-/// 同上，来源是聚合别名（`missing_aggregate_sources` 的另一半）。
-const missingViaAggregate = (c: AggregateCandidateRow, aggregateAliases: ReadonlySet<string>) =>
-  !!c.via_aggregate && !aggregateAliases.has(c.via_aggregate);
 
 /// 拨测入口按钮。三个入口（别名 / 聚合 / 模型）视觉与交互完全一致，只有待测集合
 /// 不同；各自持有独立状态，所以点其中一个不会让另外两个也显示「测试中」。
@@ -213,18 +149,11 @@ export default function Models() {
 
   const [search, setSearch] = useState('');
   const [activeProvider, setActiveProvider] = useState<string>('');
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  // 目标下拉可能上百项 —— 输入筛选缩小选项，不重造组件
-  const [targetFilter, setTargetFilter] = useState('');
-  const [targetOpen, setTargetOpen] = useState(false);
-  const [aliasForm, setAliasForm] = useState({ alias: '', target: '', provider: '', selectedAccountIds: [] as number[], preferredAccountId: null as number | null, downstreamMode: 'chat' as string, firstByteTimeoutSecs: null as number | null });
-  // 选中的账户都是同一种固定端点账户 → 下游协议唯一，选择器改为只读展示。
-  const selectedFixedProtocols = aliasForm.selectedAccountIds.map(id => fixedProtocolFor(accountById.get(Number(id))));
-  const aliasFixedProtocol = selectedFixedProtocols.length > 0 && selectedFixedProtocols.every(p => p === selectedFixedProtocols[0])
-    ? selectedFixedProtocols[0] : null;
-  const aliasDownstreamMode = aliasFixedProtocol ?? (aliasForm.downstreamMode || 'default');
-  // 提交时若强制模式选中了不支持的账户，提示并高亮
-  const [aliasModeNotice, setAliasModeNotice] = useState<string | null>(null);
+  const [editor, setEditor] = useState<RouteEditorSeed | null>(null);
+  const isModalOpen = editor !== null;
+  const isAggregateModalOpen = editor?.kind === 'aggregate';
+  const editingAliasId = editor?.kind === 'ordinary' ? (editor.editingId ?? null) : null;
+  const editingAggregateId = editor?.kind === 'aggregate' ? (editor.editingId ?? null) : null;
   // 测速/健康按账户隔离：key = accountId:modelId（避免同名模型互串）
   const healthKey = (accountId: number | null | undefined, modelId: string) => `${accountId ?? 'na'}:${modelId}`;
   const modelAccountId = (owned_by: string, modelId: string): number | null => {
@@ -271,10 +200,6 @@ export default function Models() {
   };
   const [aliasToDelete, setAliasToDelete] = useState<{id: number, name: string} | null>(null);
   const [aggregateToDelete, setAggregateToDelete] = useState<{id: number, name: string} | null>(null);
-  const [overwriteConfirm, setOverwriteConfirm] = useState<OverwriteConfirm | null>(null);
-  const [editingAliasId, setEditingAliasId] = useState<number | null>(null);
-  const [isAggregateModalOpen, setIsAggregateModalOpen] = useState(false);
-  const [editingAggregateId, setEditingAggregateId] = useState<number | null>(null);
   function referenceNotice(kind: 'ordinary' | 'aggregate', id: number | null) {
     if (id == null) return '';
     const name = (kind === 'ordinary' ? aliases : aggregateAliases).find(r => r.id === id)?.alias;
@@ -283,18 +208,6 @@ export default function Models() {
     return refs.length ? t('models.referencedBy', { names: refs.join(', ') }) : '';
   }
 
-  const [aggregateForm, setAggregateForm] = useState<{ alias: string; downstreamMode: string; candidates: AggregateCandidateRow[]; firstByteTimeoutSecs: number | ''; adaptiveSplit: boolean; adaptiveMaxSpillPct: number }>({ alias: '', downstreamMode: 'chat', candidates: [{ account_id: '', model: '' }], firstByteTimeoutSecs: '', adaptiveSplit: false, adaptiveMaxSpillPct: 50 });
-  const [aggregateFormNotice, setAggregateFormNotice] = useState<string | null>(null);
-  const selectableAggregateRefs = useMemo(
-    () => aggregateAliases.filter(a => a.alias !== aggregateForm.alias.trim()),
-    [aggregateAliases, aggregateForm.alias],
-  );
-  const selectableAliasRefs = useMemo(
-    () => aliases.filter(a => a.alias !== aggregateForm.alias.trim()),
-    [aliases, aggregateForm.alias],
-  );
-  /// 保存后后端回的话：别名候选展开成了什么、丢了哪些停用账户、协议不一致。
-  /// 只有后端知道，不显示出来用户只会问「为什么没走到那个候选」。
   const [aggregateSaveNotes, setAggregateSaveNotes] = useState<string[]>([]);
 
   const handleTest = async (modelId: string, providerId: string, accountId?: number) => {
@@ -483,21 +396,7 @@ export default function Models() {
   );
 
   const handleAssignModel = (model: typeof safeModels[number]) => {
-    setEditingAliasId(null);
-    const matchingOwners = modelOwnersById.get(model.id) ?? new Set([model.owned_by]);
-    const matchingIds = activeAccounts
-      .filter(a => matchingOwners.has(a.alias))
-      .map(a => Number(a.id));
-    setAliasForm({
-      alias: '',
-      target: model.id,
-      provider: model.owned_by,
-      selectedAccountIds: matchingIds,
-      preferredAccountId: null,
-      downstreamMode: 'default',
-      firstByteTimeoutSecs: null,
-    });
-    setIsModalOpen(true);
+    setEditor(seedFromModelAssignment(model, activeAccounts, safeModels));
   };
 
   const handleTestAll = (scope: TestScope) => {
@@ -587,193 +486,12 @@ export default function Models() {
     );
   };
 
-  const handleAddAlias = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      // 改名不再先删旧别名：由 addAlias 末尾的 id 让后端原地更新，避免中途失败丢配置。
-      // 强制模式（非 default）下，选中账户必须支持该协议，否则 409 提示
-      if (aliasDownstreamMode !== 'default') {
-        const unsupported = aliasForm.selectedAccountIds.filter(id => {
-          const acc = accountById.get(Number(id));
-          return acc ? !supports(acc, aliasDownstreamMode) : true;
-        });
-        if (unsupported.length > 0) {
-          setAliasModeNotice(`有 ${unsupported.length} 个已选账户不支持「${aliasDownstreamMode}」下游模式，请取消勾选或更换模式。`);
-          return;
-        }
-      }
-      await addAlias(
-        aliasForm.alias,
-        aliasForm.target,
-        aliasForm.provider || undefined,
-        aliasForm.selectedAccountIds.length > 0 ? aliasForm.selectedAccountIds : undefined,
-        aliasForm.preferredAccountId ?? undefined,
-        undefined,
-        aliasDownstreamMode,
-        aliasForm.firstByteTimeoutSecs,
-        // 编辑态带上自身主键：否则后端把「同名」一律当创建，改自己的绑定会被判成冲突
-        editingAliasId ?? undefined
-      );
-      showBgVerifyHint();
-      setIsModalOpen(false);
-      setEditingAliasId(null);
-      setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
-    } catch (err: any) {
-      if (err?.status === 409 && err?.conflict === 'aggregate') {
-        setOverwriteConfirm({
-          kind: 'aggregate',
-          alias: aliasForm.alias,
-          pending: {
-            target: aliasForm.target,
-            provider: aliasForm.provider,
-            selectedAccountIds: [...aliasForm.selectedAccountIds],
-            preferredAccountId: aliasForm.preferredAccountId,
-            downstreamMode: aliasDownstreamMode,
-            firstByteTimeoutSecs: aliasForm.firstByteTimeoutSecs,
-            id: editingAliasId ?? undefined,
-          },
-        });
-        return;
-      }
-      // 名字被**另一条**普通别名占用：这不是「要覆盖吗」的确认场景，也没有 confirm 逃生口，
-      // 必须直说被谁占了（此前后端会静默改掉那一条的 target/绑定）。
-      if (err?.status === 409 && err?.code === 'alias_name_taken') {
-        setAliasModeNotice(`名字「${aliasForm.alias}」已被另一条别名占用${err.existingId != null ? `（#${err.existingId}）` : ''}，请换一个名字，或先删掉那一条。`);
-        return;
-      }
-      // 服务端强制模式校验返回 409（alias_protocol_unsupported）：高亮提示
-      if (err?.status === 409) {
-        setAliasModeNotice(err?.message || `所选账户不支持「${aliasForm.downstreamMode}」下游模式，请取消勾选或更换模式。`);
-        return;
-      }
-      console.error(err);
-    }
-  };
+  const closeEditor = () => setEditor(null);
 
-  const closeAliasModal = () => {
-    setIsModalOpen(false);
-    setEditingAliasId(null);
-    setAliasModeNotice(null);
-    setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
-  };
-
-  const openAggregateModal = (agg?: any, alias = '', adaptiveSplit = false) => {
-    setAggregateFormNotice(null);
-    if (agg) {
-      setEditingAggregateId(agg.id);
-      // 来源标记（via_alias / 别名自己强制的协议 / 超时）必须带进编辑态：
-      // 丢了它，重新保存等于把「这一候选来自别名 d4」洗成一对裸的 (账户, 模型)，
-      // 之后改 d4 不会再带动聚合。
-      const candidates = (agg.candidates || []).map((c: any) => ({
-        account_id: c.account_id,
-        model: c.model,
-        ...(c.via_alias ? { via_alias: c.via_alias } : {}),
-        ...(c.via_aggregate ? { via_aggregate: c.via_aggregate } : {}),
-        ...(c.upstream_api ? { upstream_api: c.upstream_api } : {}),
-        ...(c.first_byte_timeout_secs != null ? { first_byte_timeout_secs: c.first_byte_timeout_secs } : {}),
-      }));
-      setAggregateForm({ alias: agg.alias, downstreamMode: normalizeMode((agg as any).upstream_api), candidates: candidates.length ? candidates : [{ account_id: '', model: '' }], firstByteTimeoutSecs: (agg as any).first_byte_timeout_secs ?? '', adaptiveSplit: !!(agg as any).adaptive_split, adaptiveMaxSpillPct: (agg as any).adaptive_max_spill_pct ?? 50 });
-    } else {
-      setEditingAggregateId(null);
-      setAggregateForm({ alias, downstreamMode: 'default', candidates: [{ account_id: '', model: '' }], firstByteTimeoutSecs: '', adaptiveSplit, adaptiveMaxSpillPct: 50 });
-    }
-    setIsAggregateModalOpen(true);
-  };
-
-  const closeAggregateModal = () => {
-    setIsAggregateModalOpen(false);
-    setEditingAggregateId(null);
-    setAggregateFormNotice(null);
-    setAggregateForm({ alias: '', downstreamMode: 'default', candidates: [{ account_id: '', model: '' }], firstByteTimeoutSecs: '', adaptiveSplit: false, adaptiveMaxSpillPct: 50 });
-  };
-
-  /// 候选自带的协议与聚合强制的协议不一致 —— **保存会被后端 400**（2026-11-07 改，
-  /// 此前只是 notes 警告 + 运行时跳过）。在编辑器里先说出来，并把两条出路写清楚，
-  /// 否则用户只会看到「怎么没走到这个候选」。
-  const aliasModeConflict = (aliasMode?: string | null) => {
-    const aggMode = aggregateForm.downstreamMode;
-    if (aggMode === 'default' || !aliasMode || aliasMode === 'default') return null;
-    return aliasMode === aggMode ? null
-      : `候选强制 ${aliasMode}，本聚合强制 ${aggMode} —— 保存会被拒：换掉这条候选，或改本聚合的上游协议`;
-  };
-
-  const handleSaveAggregate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const rows = aggregateForm.candidates;
-    const candidates: AggregateCandidateInput[] = [];
-    for (const c of rows) {
-      if (isAliasRefRow(c)) {
-        // 引用行还没选来源
-        if (isAggregateRefRow(c) ? !c.aggregate_ref : !c.alias_ref) continue;
-        candidates.push(isAggregateRefRow(c) ? { aggregate: c.aggregate_ref! } : { alias: c.alias_ref! });
-        continue;
-      }
-      if (c.account_id === '' || c.model.trim() === '') continue;
-      candidates.push({
-        account_id: Number(c.account_id),
-        model: c.model.trim(),
-        ...(c.via_alias ? { via_alias: c.via_alias } : {}),
-        ...(c.via_aggregate ? { via_aggregate: c.via_aggregate } : {}),
-        ...(c.upstream_api ? { upstream_api: c.upstream_api } : {}),
-        ...(c.first_byte_timeout_secs != null ? { first_byte_timeout_secs: c.first_byte_timeout_secs } : {}),
-      });
-    }
-    if (!aggregateForm.alias.trim() || candidates.length === 0) return;
-    // 引用来源已被删除的候选：后端保存时会 400（不能把坏配置悄悄存成「看起来正常」）。
-    // 先在这儿说清该怎么办，比让用户点保存后吃一条英文错误串有用。
-    const broken = rows.filter(c => !isAliasRefRow(c) && (missingViaAlias(c, aliasNames) || missingViaAggregate(c, aggregateNames)));
-    if (broken.length > 0) {
-      setAggregateFormNotice(`候选来源已删除：${broken.map(c => c.via_aggregate
-        ? `账户 #${c.account_id} ← 聚合别名 ${c.via_aggregate}`
-        : `账户 #${c.account_id} ← 别名 ${c.via_alias}`).join('、')} —— 删掉这一行，或先建回同名别名再保存。`);
-      return;
-    }
-    // 协议冲突：后端保存时 400（2026-11-07 改）。这里先拦是因为同一句中文提示能落到
-    // 具体候选行上，比吃一条英文 400 有用。判据与后端一致：只看候选自己的
-    // upstream_api（引用行 = 被引用那条记录强制的 upstream_api），default 不算冲突。
-    const refMode = (c: AggregateCandidateRow) => isAggregateRefRow(c)
-      ? aggregateByName.get(c.aggregate_ref!)?.upstream_api
-      : aliasByName.get(c.alias_ref!)?.upstream_api;
-    const refLabel = (c: AggregateCandidateRow) => isAggregateRefRow(c) ? `聚合别名 ${c.aggregate_ref}` : `别名 ${c.alias_ref}`;
-    const clash = rows.filter(c => aliasModeConflict(isAliasRefRow(c) ? refMode(c) : c.upstream_api));
-    if (clash.length > 0) {
-      setAggregateFormNotice(`协议冲突：${clash.map(c => isAliasRefRow(c) ? refLabel(c) : `账户 #${c.account_id} ${c.model}`).join('、')} 与本聚合强制的上游协议不一致 —— 删掉这些候选，或把上面的「上游协议」改成 default（或与之相同的值）。`);
-      return;
-    }
-    // 改名不再先删旧聚合别名：saveAggregateAlias 末尾的 id 让后端原地更新。
-    try {
-      const timeout = aggregateForm.firstByteTimeoutSecs === '' ? null : Number(aggregateForm.firstByteTimeoutSecs);
-      const notes = await saveAggregateAlias(
-        aggregateForm.alias.trim(),
-        candidates,
-        undefined,
-        undefined,
-        aggregateForm.downstreamMode || 'default',
-        timeout,
-        { split: aggregateForm.adaptiveSplit, maxSpillPct: aggregateForm.adaptiveMaxSpillPct },
-        editingAggregateId ?? undefined,
-      );
-      setAggregateSaveNotes(notes);
-      showBgVerifyHint();
-      closeAggregateModal();
-    } catch (err: any) {
-      if (err?.status === 409 && err?.conflict === 'ordinary') {
-        setOverwriteConfirm({
-          kind: 'ordinary',
-          alias: aggregateForm.alias.trim(),
-          pending: {
-            candidates,
-            upstreamApi: aggregateForm.downstreamMode || 'default',
-            firstByteTimeoutSecs: aggregateForm.firstByteTimeoutSecs === '' ? null : Number(aggregateForm.firstByteTimeoutSecs),
-            adaptive: { split: aggregateForm.adaptiveSplit, maxSpillPct: aggregateForm.adaptiveMaxSpillPct },
-            id: editingAggregateId ?? undefined,
-          },
-        });
-        return;
-      }
-      setAggregateFormNotice(err?.message || '保存失败');
-      console.error(err);
-    }
+  const handleRouteSaved = (result: { kind: 'ordinary' | 'aggregate'; notes?: string[] }) => {
+    if (result.kind === 'aggregate') setAggregateSaveNotes(result.notes ?? []);
+    showBgVerifyHint();
+    setEditor(null);
   };
 
   return (
@@ -791,13 +509,7 @@ export default function Models() {
         </div>
         <div className="flex items-center gap-2">
           <AddMenu
-            onCreateAlias={(alias) => {
-              setEditingAliasId(null);
-              setAliasModeNotice(null);
-              setAliasForm({ alias, target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
-              setIsModalOpen(true);
-            }}
-            onCreateAggregate={(alias, adaptive) => openAggregateModal(undefined, alias, adaptive)}
+            onCreate={(draft) => setEditor(seedFromDraft(draft))}
           />
           <Button
             variant="outline"
@@ -887,23 +599,7 @@ export default function Models() {
                 return (
                   <div
                     key={a.id}
-                    onClick={() => {
-                      let selectedIds: number[] = [];
-                      if (a.account_ids) {
-                        try { selectedIds = JSON.parse(a.account_ids); } catch {}
-                      }
-                      setAliasForm({
-                        alias: a.alias,
-                        target: a.target_model,
-                        provider: a.provider_id || '',
-                        selectedAccountIds: selectedIds,
-                        preferredAccountId: a.preferred_account_id ?? null,
-                        downstreamMode: normalizeMode((a as any).upstream_api),
-                        firstByteTimeoutSecs: a.first_byte_timeout_secs ?? null,
-                      });
-                      setEditingAliasId(a.id);
-                      setIsModalOpen(true);
-                    }}
+                    onClick={() => setEditor({ kind: 'ordinary', editingId: a.id, route: a })}
                     className="p-2.5 bg-card border border-border rounded-xl flex items-center justify-between group hover:border-primary/30 transition-all cursor-pointer"
                   >
                     <div className="flex items-center gap-2 min-w-0">
@@ -1016,7 +712,7 @@ export default function Models() {
                 return (
                   <div
                     key={agg.id}
-                    onClick={() => openAggregateModal(agg)}
+                    onClick={() => setEditor({ kind: 'aggregate', editingId: agg.id, route: agg })}
                     className="p-2.5 bg-card border border-border rounded-xl flex flex-col gap-2 group hover:border-primary/30 transition-all cursor-pointer min-w-0"
                   >
                     <div className="flex items-center justify-between gap-2 min-w-0">
@@ -1198,588 +894,22 @@ export default function Models() {
         )}
       </Tabs>
 
-      {/* Add Alias Modal */}
-      <Dialog isOpen={isModalOpen} onClose={closeAliasModal} title={editingAliasId !== null ? t('models.editAlias') : t('models.createAlias')} size="lg">
-        <form onSubmit={handleAddAlias} className="space-y-4">
-          {isModalOpen && <p className="empty:hidden break-words text-sm text-muted-foreground">{referenceNotice('ordinary', editingAliasId)}</p>}
-          <div className="space-y-1.5">
-            <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.aliasName')}</label>
-            <Input
-              type="text" required value={aliasForm.alias}
-              onChange={e => setAliasForm({...aliasForm, alias: e.target.value})}
-              placeholder={t('models.aliasPlaceholder')}
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.targetModel')}</label>
-            {/* 单一可输入筛选的下拉框：别名与其他模型混排在同一列表里 */}
-            <div className="relative">
-              <Input
-                type="text"
-                value={aliasForm.target
-                  ? (aliasForm.provider
-                      ? `[${aliasForm.provider}] ${aliasForm.target}`
-                      : (aggregateNames.has(aliasForm.target) && !aliasNames.has(aliasForm.target)
-                          ? `〔聚合→${aliasForm.target}〕`
-                          : `[别名→${aliasForm.target}]`))
-                  : targetFilter}
-                onChange={e => {
-                  setAliasForm({ ...aliasForm, target: '', provider: '' });
-                  setTargetFilter(e.target.value);
-                }}
-                onFocus={() => { setTargetFilter(''); setTargetOpen(true); }}
-                onBlur={() => setTimeout(() => setTargetOpen(false), 150)}
-                placeholder={editingAliasId !== null && !aliasForm.target ? '' : t('models.targetSearchPlaceholder')}
-                className="w-full h-10 cursor-pointer"
-              />
-              {targetOpen && (
-                <div className="absolute z-50 mt-1 max-h-64 w-full overflow-auto rounded-md border border-input bg-background shadow-lg">
-                  {(() => {
-                    const q = targetFilter.toLowerCase();
-                    const aliasItems = aliases
-                      .filter(a => a.alias !== aliasForm.alias)
-                      .filter(a => !q || a.alias.toLowerCase().includes(q));
-                    const modelItems = safeModels
-                      .filter(m => !m.disabled)
-                      .filter(m => !q || (m.owned_by + ' ' + m.id).toLowerCase().includes(q));
-                    // 聚合别名也能当 target：请求按聚合路由（选候选 / 故障转移 / 拨测）。
-                    // 同名时普通别名优先（全仓口径），所以已存在的普通别名不在这里重复列。
-                    const pickedAliasNames = new Set(aliasItems.map(a => a.alias));
-                    const aggregateItems = aggregateAliases
-                      .filter(g => g.alias !== aliasForm.alias)
-                      .filter(g => !pickedAliasNames.has(g.alias))
-                      .filter(g => !q || g.alias.toLowerCase().includes(q));
-                    const pickAlias = (name: string) => {
-                      // 重定向别名：provider 留空、不绑账户，请求沿别名链解析
-                      setAliasForm({ ...aliasForm, target: name, provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default' });
-                      setTargetFilter('');
-                      setTargetOpen(false);
-                    };
-                    const pickModel = (owner: string, id: string) => {
-                      // 按模型 id 匹配所有拥有该模型的账户，不只所选 owner，避免同名模型在多账户间被隐藏
-                      const owners = modelOwnersById.get(id);
-                      const matchingAccounts = owners
-                        ? activeAccounts.filter(a => owners.has(a.alias))
-                        : [];
-                      setAliasForm({
-                        ...aliasForm,
-                        target: id,
-                        provider: owner,
-                        selectedAccountIds: matchingAccounts.map(a => a.id),
-                      });
-                      setTargetFilter('');
-                      setTargetOpen(false);
-                    };
-                    if (aliasItems.length === 0 && modelItems.length === 0 && aggregateItems.length === 0) {
-                      return <p className="px-3 py-2 text-xs text-muted-foreground">{t('models.noTargetMatch')}</p>;
-                    }
-                    return (
-                      <>
-                        {aliasItems.map(a => (
-                          <button
-                            type="button"
-                            key={`alias:${a.alias}`}
-                            onMouseDown={e => { e.preventDefault(); pickAlias(a.alias); }}
-                            className="block w-full px-3 py-1.5 text-left text-sm hover:bg-muted"
-                          >
-                            <span className="text-primary">[别名] {a.alias}</span>
-                            <span className="ml-2 text-muted-foreground text-xs">→ {a.target_model}</span>
-                          </button>
-                        ))}
-                        {aggregateItems.map(g => (
-                          <button
-                            type="button"
-                            key={`aggregate:${g.alias}`}
-                            onMouseDown={e => { e.preventDefault(); pickAlias(g.alias); }}
-                            className="block w-full px-3 py-1.5 text-left text-sm hover:bg-violet-500/10"
-                          >
-                            <span className="text-violet-600 font-bold">〔聚合〕{g.alias}</span>
-                            <span className="ml-2 text-muted-foreground text-xs">→ {g.candidates.length} 个候选 · 按聚合路由</span>
-                          </button>
-                        ))}
-                        {modelItems.map(mod => (
-                          <button
-                            type="button"
-                            key={`${mod.owned_by}:${mod.id}`}
-                            onMouseDown={e => { e.preventDefault(); pickModel(mod.owned_by, mod.id); }}
-                            className="block w-full px-3 py-1.5 text-left text-sm hover:bg-muted truncate"
-                          >
-                            [{mod.owned_by}] {mod.id}
-                          </button>
-                        ))}
-                      </>
-                    );
-                  })()}
-                </div>
-              )}
-            </div>
-          </div>
-          {(() => {
-            const owners = aliasForm.target ? modelOwnersById.get(aliasForm.target) : undefined;
-            const matchingAccounts = owners
-              ? activeAccounts.filter(a => owners.has(a.alias))
-              : [];
-            const matchingIds = new Set(matchingAccounts.map(a => Number(a.id)));
-            const otherAccounts = activeAccounts.filter(a => !matchingIds.has(Number(a.id)));
-            const filtered = matchingAccounts;
-            if (!aliasForm.target) return null;
-            // 重定向别名（provider 为空 = 目标是另一个别名）：不绑账户，沿链解析
-            if (!aliasForm.provider) {
-              const aggTarget = aggregateByName.get(aliasForm.target);
-              // 目标是聚合别名：请求按聚合路由（候选轮转 / 故障转移 / 联动拨测），
-              // 与「重定向到另一条普通别名」是两回事，提示不能混着说。
-              if (aggTarget && !aliasNames.has(aliasForm.target)) {
-                return (
-                  <div className="space-y-1.5 border-t border-border pt-3">
-                    <p className="text-xs text-violet-600 bg-violet-500/10 border border-violet-500/30 rounded px-2 py-1.5">
-                      〔聚合〕目标指向聚合别名 <span className="font-bold">{aggTarget.alias}</span>（当前 {aggTarget.candidates.length} 个候选，活跃 #{aggTarget.active + 1}）——
-                      这次请求按聚合路由：先打活跃候选，失败时按规则切换，拨测也覆盖它的全部候选。
-                      <span className="block pt-0.5 text-muted-foreground">改这条别名时不用绑账户；聚合的候选在「聚合别名」里维护。</span>
-                    </p>
-                  </div>
-                );
-              }
-              return (
-                <div className="space-y-1.5 border-t border-border pt-3">
-                  <p className="text-xs text-primary bg-primary/5 border border-primary/20 rounded px-2 py-1.5">
-                    {t('models.aliasRedirectHint')}
-                  </p>
-                </div>
-              );
-            }
-            return (
-              <div className="space-y-1.5 border-t border-border pt-3">
-                <label className="text-xs font-bold text-muted-foreground uppercase">
-                  {t('models.bindAccounts')}
-                  {filtered.length > 0 && (
-                    <span className="ml-1 text-primary font-normal">({filtered.length})</span>
-                  )}
-                </label>
-                <p className="text-xs text-muted-foreground">{t('models.bindAccountsHint')}</p>
-                {aliasForm.target && filtered.length === 0 && (
-                  <p className="text-xs text-warning">{t('models.noAccountsForModel')}</p>
-                )}
-                {aliasForm.target && otherAccounts.length > 0 && (
-                  <p className="text-xs text-muted-foreground/60">{t('models.otherAccountsHidden', { count: otherAccounts.length })}</p>
-                )}
-                {filtered.length > 0 && (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setAliasForm({...aliasForm, selectedAccountIds: filtered.map(a => a.id)})}
-                      className="text-xs font-bold text-primary hover:underline"
-                    >{t('models.selectAll')}</button>
-                    <button
-                      type="button"
-                      onClick={() => setAliasForm({...aliasForm, selectedAccountIds: []})}
-                      className="text-xs font-bold text-muted-foreground hover:underline"
-                    >{t('models.deselectAll')}</button>
-                  </div>
-                )}
-                <div className="max-h-32 overflow-y-auto space-y-1 border border-border rounded-lg p-2 bg-muted/30">
-                  {filtered.map(a => {
-                    const unsupported = aliasForm.downstreamMode !== 'default' && !supports(a, aliasForm.downstreamMode);
-                    return (
-                <label key={a.id} className={cn("flex items-center gap-2 px-2 py-1 rounded cursor-pointer", unsupported ? "bg-destructive/5 ring-1 ring-destructive/30" : "hover:bg-muted/50")}>
-                  <input
-                    type="checkbox"
-                    checked={aliasForm.selectedAccountIds.includes(a.id)}
-                    onChange={e => {
-                      if (e.target.checked) {
-                        setAliasForm({...aliasForm, selectedAccountIds: [...aliasForm.selectedAccountIds, a.id]});
-                      } else {
-                        setAliasForm({...aliasForm, selectedAccountIds: aliasForm.selectedAccountIds.filter(id => id !== a.id)});
-                      }
-                    }}
-                    className="w-3.5 h-3.5 rounded accent-primary"
-                  />
-                  <span className="text-xs">[{a.provider_id}] {a.alias}</span>
-                  {unsupported && (
-                    <span className="text-[10px] text-destructive font-medium">{t('models.downstreamUnsupportedBadge', { mode: t(downstreamLabelKey(aliasForm.downstreamMode)) })}</span>
-                  )}
-                </label>
-              )})}
-                  {filtered.length === 0 && (
-                    <p className="text-xs text-muted-foreground p-2">{t('accounts.noAccounts')}</p>
-                  )}
-                </div>
-                {aliasForm.selectedAccountIds.length > 0 && (
-                  <div className="space-y-1.5 border-t border-border pt-3">
-                    <label className="text-xs font-bold text-muted-foreground uppercase">
-                      {t('models.preferredAccount')}
-                    </label>
-                    <p className="text-xs text-muted-foreground">{t('models.preferredAccountHint')}</p>
-                    <select
-                      value={aliasForm.preferredAccountId ?? ''}
-                      onChange={e => setAliasForm({...aliasForm, preferredAccountId: e.target.value ? Number(e.target.value) : null})}
-                      className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
-                    >
-                      <option value="">{t('models.preferredAccountAuto')}</option>
-                      {filtered.filter(a => aliasForm.selectedAccountIds.includes(a.id)).map(a => (
-                        <option key={a.id} value={a.id}>[{a.provider_id}] {a.alias}</option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-          <div className="space-y-1.5 border-t border-border pt-3">
-            <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.firstByteTimeout')}</label>
-            <p className="text-xs text-muted-foreground">{t('models.firstByteTimeoutHint')}</p>
-            <Input
-              type="number" min={1} max={600} value={aliasForm.firstByteTimeoutSecs ?? ''}
-              onChange={e => setAliasForm({...aliasForm, firstByteTimeoutSecs: e.target.value ? Number(e.target.value) : null})}
-              placeholder={t('models.firstByteTimeoutPlaceholder')}
-            />
-          </div>
-          <div className="space-y-1.5 border-t border-border pt-3">
-            <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.downstreamMode')}</label>
-            {aliasFixedProtocol ? (
-              <>
-                <p className="text-xs font-mono text-muted-foreground">{aliasFixedProtocol}</p>
-                <p className="text-xs text-muted-foreground">
-                  {t('models.fixedProtocolHint', {
-                    category: t(`accounts.categoryOptions.${aliasFixedProtocol === 'chat' ? 'gemini-pro' : 'codex'}`),
-                    protocol: aliasFixedProtocol,
-                  })}
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="text-xs text-muted-foreground">{t(downstreamHintKey(aliasForm.downstreamMode))}</p>
-                <select
-                  value={aliasForm.downstreamMode}
-                  onChange={e => {
-                    const mode = e.target.value;
-                    // 切换模式时，移除不再支持该协议的已选账户
-                    const nextSelected = mode === 'default' ? aliasForm.selectedAccountIds
-                      : aliasForm.selectedAccountIds.filter(id => {
-                          const acc = accountById.get(Number(id));
-                          return acc ? supports(acc, mode) : false;
-                        });
-                    setAliasModeNotice(null);
-                    setAliasForm({ ...aliasForm, downstreamMode: mode, selectedAccountIds: nextSelected });
-                  }}
-                  className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm"
-                >
-                  {DOWNSTREAM_MODES.map(m => (
-                    <option key={m} value={m}>{t(downstreamLabelKey(m))}</option>
-                  ))}
-                </select>
-              </>
-            )}
-            {aliasModeNotice && (
-              <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1.5">{aliasModeNotice}</p>
-            )}
-          </div>
-          <div className="pt-4 flex gap-3">
-             <Button type="button" variant="outline" onClick={closeAliasModal} className="flex-1">{t('common.cancel')}</Button>
-             <Button type="submit" className="flex-1">
-               <Save size={16} /> {editingAliasId !== null ? t('common.update') : t('common.save')}
-             </Button>
-          </div>
-        </form>
-      </Dialog>
-
-      {/* Aggregate Alias Modal */}
-      <Dialog isOpen={isAggregateModalOpen} onClose={closeAggregateModal} title={editingAggregateId !== null ? t('models.editAlias') : t('models.aggregateAlias')}>
-        <form onSubmit={handleSaveAggregate} className="space-y-4">
-          {isAggregateModalOpen && <p className="empty:hidden break-words text-sm text-muted-foreground">{referenceNotice('aggregate', editingAggregateId)}</p>}
-          <div className="space-y-1.5">
-            <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.aliasName')}</label>
-            <Input type="text" required value={aggregateForm.alias} onChange={e => setAggregateForm({ ...aggregateForm, alias: e.target.value })} placeholder={t('models.aliasPlaceholder')} />
-          </div>
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-bold text-muted-foreground uppercase">候选列表（顶部为默认）</label>
-              <div className="flex items-center gap-1.5">
-                <Button type="button" variant="outline" size="sm" onClick={() => setAggregateForm({ ...aggregateForm, candidates: [...aggregateForm.candidates, { account_id: '', model: '' }] })}>+ 添加候选</Button>
-                <Button type="button" variant="outline" size="sm" title="引用一条普通别名：保存时展开成它当前绑定的账户和模型" onClick={() => setAggregateForm({ ...aggregateForm, candidates: [...aggregateForm.candidates, { account_id: '', model: '', alias_ref: '' }] })}>+ 引用别名</Button>
-                {/* 引用聚合同样是「保存时拍平」，只是来源换成另一个聚合的候选列表；
-                    视觉上用紫色和普通别名引用区分开，避免两行看起来一模一样。 */}
-                <Button type="button" variant="outline" size="sm" className="border-violet-500/50 text-violet-600 hover:bg-violet-500/10 hover:text-violet-600" title="引用一条聚合别名：保存时把它的候选整体拍平进来（从它的活跃位置开始）" onClick={() => setAggregateForm({ ...aggregateForm, candidates: [...aggregateForm.candidates, { account_id: '', model: '', aggregate_ref: '' }] })}>+ 引用聚合别名</Button>
-              </div>
-            </div>
-            {aggregateFormNotice && (
-              <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1.5">{aggregateFormNotice}</p>
-            )}
-            <div className="space-y-2 max-h-72 overflow-y-auto overflow-x-hidden border border-border rounded-lg p-2 bg-muted/30">
-              {aggregateForm.candidates.map((c, idx) => (
-                <div key={idx} className="flex items-start gap-2 p-2 bg-card border border-border rounded-lg min-w-0">
-                  <span className="text-xs font-bold w-5 shrink-0 pt-2">#{idx+1}</span>
-                  <div className="flex-1 flex flex-col gap-1.5 min-w-0">
-                    {isAggregateRefRow(c) ? (
-                      (() => {
-                        const ref = c.aggregate_ref ? aggregateByName.get(c.aggregate_ref) : undefined;
-                        return (
-                          <>
-                            <select
-                              value={c.aggregate_ref ?? ''}
-                              onChange={e => {
-                                const next = [...aggregateForm.candidates];
-                                next[idx] = { account_id: '', model: '', aggregate_ref: e.target.value };
-                                setAggregateForm({ ...aggregateForm, candidates: next });
-                              }}
-                              className="w-full min-w-0 h-8 px-2 rounded-md border border-violet-500/50 bg-violet-500/5 text-sm"
-                            >
-                              <option value="">选择聚合别名</option>
-                              {/* 不含本聚合自己：自引用会被后端 400（同名冲突那一步还会把它删掉）。
-                                  列的是**当前存的候选列表**，保存时看到的就是这份快照。 */}
-                              {selectableAggregateRefs.map(a => (
-                                <option key={a.id} value={a.alias}>〔聚合〕{a.alias} · {a.candidates.length} 个候选</option>
-                              ))}
-                            </select>
-                            {ref && (
-                              <p className="text-xs text-violet-600">
-                                保存时拍平 {ref.candidates.length} 个候选（从它的活跃位置 #{ref.active + 1} 起轮转）· 来源记作聚合别名 {ref.alias}
-                                <span className="pl-1 text-muted-foreground">（那条聚合改了候选要重新保存本聚合才会跟着变；删掉它则这些候选运行时被跳过、不计失败）</span>
-                              </p>
-                            )}
-                            {c.aggregate_ref && aliasModeConflict(ref?.upstream_api) && (
-                              <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">{aliasModeConflict(ref?.upstream_api)}</p>
-                            )}
-                            {!c.aggregate_ref && <p className="text-xs text-muted-foreground">引用聚合别名：不填账户/模型，由后端把它的候选整体拍平进来。</p>}
-                          </>
-                        );
-                      })()
-                    ) : isAliasRefRow(c) ? (
-                      (() => {
-                        const ref = c.alias_ref ? aliasByName.get(c.alias_ref) : undefined;
-                        let boundCount = 0;
-                        if (ref?.account_ids) { try { const ids = JSON.parse(ref.account_ids); if (Array.isArray(ids)) boundCount = ids.length; } catch {} }
-                        return (
-                          <>
-                            <select
-                              value={c.alias_ref ?? ''}
-                              onChange={e => {
-                                const next = [...aggregateForm.candidates];
-                                next[idx] = { account_id: '', model: '', alias_ref: e.target.value };
-                                setAggregateForm({ ...aggregateForm, candidates: next });
-                              }}
-                              className="w-full min-w-0 h-8 px-2 rounded-md border border-input bg-background text-sm"
-                            >
-                              <option value="">选择普通别名</option>
-                              {/* 只列普通别名，且不含本聚合自己：引用聚合别名要走上面那个按钮
-                                  （后端按 `via_aggregate` 记来源），引用自己则会被保存路由 400 ——
-                                  别给出存不下来的选项。 */}
-                              {selectableAliasRefs.map(a => (
-                                <option key={a.id} value={a.alias}>别名 {a.alias} → {a.target_model}</option>
-                              ))}
-                            </select>
-                            {ref && (
-                              <p className="text-xs text-muted-foreground">
-                                保存时展开为 {boundCount} 个账户 · 超时 {ref.first_byte_timeout_secs ?? DEFAULT_FIRST_BYTE_TIMEOUT_SECS}s
-                                <span className="pl-1">（这条别名改绑定后，重新保存本聚合才会跟着变）</span>
-                              </p>
-                            )}
-                            {c.alias_ref && aliasModeConflict(ref?.upstream_api) && (
-                              <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">{aliasModeConflict(ref?.upstream_api)}</p>
-                            )}
-                            {!c.alias_ref && <p className="text-xs text-muted-foreground">引用普通别名：不填账户/模型，由后端按那条别名当前的绑定展开。</p>}
-                          </>
-                        );
-                      })()
-                    ) : (
-                      <>
-                    <select
-                      value={c.account_id}
-                      onChange={e => {
-                        const next = [...aggregateForm.candidates];
-                        // 改了账户 = 这一行不再「就是那条别名的展开」，来源标记要解绑，
-                        // 否则它还会被当成 d4 的候选、继续吃 d4 的协议与超时。
-                        next[idx] = { ...next[idx], account_id: e.target.value ? Number(e.target.value) : '', via_alias: undefined, via_aggregate: undefined, upstream_api: undefined, first_byte_timeout_secs: undefined };
-                        setAggregateForm({ ...aggregateForm, candidates: next });
-                      }}
-                      className="w-full min-w-0 h-8 px-2 rounded-md border border-input bg-background text-sm"
-                    >
-                      <option value="">选择账户</option>
-                      {activeAccounts.map(a => (
-                        <option key={a.id} value={a.id}>[{a.provider_id}] {a.alias}</option>
-                      ))}
-                    </select>
-                    {(() => {
-                      const accAlias = accountById.get(Number(c.account_id))?.alias;
-                      const ownerModels = accAlias ? (modelsByOwner.get(accAlias) ?? []) : [];
-                      const modelsForAccount = c.account_id ? ownerModels.filter(m => !m.disabled) : [];
-                      const hasModels = modelsForAccount.length > 0;
-                      const inList = hasModels && modelsForAccount.some(m => m.id === c.model);
-                      return (
-                        <select
-                          value={c.model}
-                          disabled={!c.account_id}
-                          onChange={e => {
-                            const next = [...aggregateForm.candidates];
-                            next[idx] = { ...next[idx], model: e.target.value, via_alias: undefined, via_aggregate: undefined, upstream_api: undefined, first_byte_timeout_secs: undefined };
-                            setAggregateForm({ ...aggregateForm, candidates: next });
-                          }}
-                          className="w-full min-w-0 h-8 px-2 rounded-md border border-input bg-background text-sm disabled:opacity-50"
-                        >
-                          <option value="">{!c.account_id ? "请先选择账户" : hasModels ? "选择模型" : "暂无可用模型"}</option>
-                          {modelsForAccount.map(m => (
-                            <option key={`${m.owned_by}:${m.id}`} value={m.id}>{m.id}</option>
-                          ))}
-                          {!inList && c.model && <option value={c.model}>{c.model} (不在列表)</option>}
-                        </select>
-                      );
-                    })()}
-                        {c.via_alias && (
-                          <p className={cn("text-xs font-medium", missingViaAlias(c, aliasNames) ? "text-destructive" : "text-muted-foreground")}>
-                            {missingViaAlias(c, aliasNames)
-                              ? `来源别名 ${c.via_alias} 已不存在 —— 删掉这一行，或先建回同名别名`
-                              : `来自别名 ${c.via_alias}${c.first_byte_timeout_secs != null ? ` · 超时 ${c.first_byte_timeout_secs}s` : ''}`}
-                          </p>
-                        )}
-                        {c.upstream_api && aliasModeConflict(c.upstream_api) && (
-                          <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">{aliasModeConflict(c.upstream_api)}</p>
-                        )}
-                    {(() => {
-                      if (aggregateForm.downstreamMode === 'default' || c.account_id === '') return null;
-                      const acc = accountById.get(Number(c.account_id));
-                      if (acc && !supports(acc, aggregateForm.downstreamMode)) {
-                        return <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">{t('models.accountUnsupportedMode', { mode: t(downstreamLabelKey(aggregateForm.downstreamMode)) })}</p>;
-                      }
-                      return null;
-                    })()}
-                      </>
-                    )}
-                  </div>
-                  <div className="flex flex-col gap-1 shrink-0">
-                    <Button type="button" variant="ghost" size="icon" className="h-7 w-7" disabled={idx === 0} onClick={() => {
-                      const next = [...aggregateForm.candidates];
-                      const tmp = next[idx-1]; next[idx-1] = next[idx]; next[idx] = tmp;
-                      setAggregateForm({ ...aggregateForm, candidates: next });
-                    }}><ChevronUp size={12} /></Button>
-                    <Button type="button" variant="ghost" size="icon" className="h-7 w-7" disabled={idx === aggregateForm.candidates.length - 1} onClick={() => {
-                      const next = [...aggregateForm.candidates];
-                      const tmp = next[idx+1]; next[idx+1] = next[idx]; next[idx] = tmp;
-                      setAggregateForm({ ...aggregateForm, candidates: next });
-                    }}><ChevronDown size={12} /></Button>
-                    <Button type="button" variant="ghost" size="icon" className="h-7 w-7 text-destructive" disabled={aggregateForm.candidates.length <= 1} onClick={() => {
-                      setAggregateForm({ ...aggregateForm, candidates: aggregateForm.candidates.filter((_, i) => i !== idx) });
-                    }}><Trash2 size={12} /></Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <p className="text-xs text-muted-foreground">顶部候选为默认模型，排序即改默认/顺序。每行可以是一对独立账户+模型，也可以引用一条普通别名（保存时展开成它当前的绑定）。</p>
-          </div>
-          <div className="space-y-1.5 border-t border-border pt-3">
-            <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.downstreamMode')}</label>
-            <p className="text-xs text-muted-foreground">{t(downstreamHintKey(aggregateForm.downstreamMode))}{aggregateForm.downstreamMode !== 'default' && t('models.downstreamHintValidate')}</p>
-            <select
-              value={aggregateForm.downstreamMode}
-              onChange={e => setAggregateForm({...aggregateForm, downstreamMode: e.target.value})}
-              className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm"
-            >
-              {DOWNSTREAM_MODES.map(m => (
-                <option key={m} value={m}>{t(downstreamLabelKey(m))}</option>
-              ))}
-            </select>
-          </div>
-          <div className="space-y-1.5 border-t border-border pt-3">
-            <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.firstByteTimeout')}</label>
-            <p className="text-xs text-muted-foreground">{t('models.firstByteTimeoutHint')}</p>
-            <Input
-              type="number"
-              min={1}
-              max={600}
-              value={aggregateForm.firstByteTimeoutSecs}
-              onChange={e => setAggregateForm({...aggregateForm, firstByteTimeoutSecs: e.target.value === '' ? '' : Number(e.target.value)})}
-              placeholder={t('models.firstByteTimeoutPlaceholder')}
-              className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm"
-            />
-          </div>
-          <div className="space-y-1.5 border-t border-border pt-3">
-            <label className="flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={aggregateForm.adaptiveSplit}
-                onChange={e => setAggregateForm({ ...aggregateForm, adaptiveSplit: e.target.checked })}
-                className="w-4 h-4 rounded accent-primary shrink-0"
-              />
-              <span className="text-xs font-bold text-muted-foreground uppercase">性能自适应分流</span>
-            </label>
-            <p className="text-xs text-muted-foreground">
-              主候选比自身历史基线明显变慢（TTFT 升高 / tokens/s 下降）时，按比例把部分请求分流到后面的候选；健康时仍全走主候选。默认关闭，只影响本聚合。
-            </p>
-            {aggregateForm.adaptiveSplit && (
-              <div className="flex items-center gap-2 pt-1">
-                <span className="text-xs text-muted-foreground shrink-0">最大分流比例</span>
-                <input
-                  type="range"
-                  min={10}
-                  max={90}
-                  step={5}
-                  value={aggregateForm.adaptiveMaxSpillPct}
-                  onChange={e => setAggregateForm({ ...aggregateForm, adaptiveMaxSpillPct: Number(e.target.value) })}
-                  className="flex-1 accent-primary"
-                />
-                <span className="text-xs font-mono w-10 text-right">{aggregateForm.adaptiveMaxSpillPct}%</span>
-              </div>
-            )}
-          </div>
-          <div className="pt-4 flex gap-3">
-            <Button type="button" variant="outline" onClick={closeAggregateModal} className="flex-1">{t('common.cancel')}</Button>
-            <Button type="submit" className="flex-1"><Save size={16} /> {t('common.save')}</Button>
-          </div>
-        </form>
-      </Dialog>
-
-      <ConfirmDialog
-        isOpen={!!overwriteConfirm}
-        onClose={() => setOverwriteConfirm(null)}
-        onConfirm={async () => {
-          if (!overwriteConfirm) return;
-          try {
-            if (overwriteConfirm.kind === 'ordinary') {
-              // 覆盖重存要带**表单里选的上游协议**，不是写死的 'chat'：写死会在
-              // 「聚合本来强制 responses」这种情形下当场造出一条协议冲突的候选，
-              // 而现在协议冲突是保存时 400（2026-11-07），这条路径会直接失败。
-              const pd = overwriteConfirm.pending;
-              const notes = await saveAggregateAlias(
-                overwriteConfirm.alias,
-                pd.candidates,
-                undefined,
-                true,
-                pd.upstreamApi,
-                pd.firstByteTimeoutSecs,
-                pd.adaptive,
-                pd.id,
-              );
-              setAggregateSaveNotes(notes);
-              showBgVerifyHint();
-              closeAggregateModal();
-            } else {
-              const pd = overwriteConfirm.pending;
-              await addAlias(
-                overwriteConfirm.alias,
-                pd.target,
-                pd.provider || undefined,
-                pd.selectedAccountIds.length ? pd.selectedAccountIds : undefined,
-                pd.preferredAccountId ?? undefined,
-                true,
-                pd.downstreamMode || 'default',
-                pd.firstByteTimeoutSecs,
-                pd.id,
-              );
-              showBgVerifyHint();
-              setIsModalOpen(false);
-              setEditingAliasId(null);
-              setAliasForm({ alias: '', target: '', provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default', firstByteTimeoutSecs: null });
-            }
-          } catch (err) {
-            console.error('Failed to overwrite conflicting alias', err);
-          } finally {
-            setOverwriteConfirm(null);
-          }
-        }}
-        title={overwriteConfirm?.kind === 'ordinary' ? '覆盖普通别名？' : '覆盖聚合别名？'}
-        description={overwriteConfirm?.kind === 'ordinary' ? `别名 "${overwriteConfirm?.alias}" 已是普通别名，确认用聚合别名覆盖？普通别名将被删除，密钥授权予以保留。` : `别名 "${overwriteConfirm?.alias}" 已是聚合别名，确认用普通别名覆盖？聚合别名将被删除，密钥授权予以保留。`}
-        confirmText="确认覆盖"
-        variant="warning"
-      />
+      {editor && (
+        <RouteEditor
+          key={`${editor.kind}-${editor.editingId ?? editor.route?.id ?? 'new'}-${editor.strategy ?? ''}`}
+          seed={editor}
+          aliases={aliases || []}
+          aggregateAliases={aggregateAliases || []}
+          accounts={safeAccounts}
+          models={safeModels}
+          editingAliasId={editingAliasId ?? undefined}
+          editingAggregateId={editingAggregateId ?? undefined}
+          onClose={closeEditor}
+          onSaved={handleRouteSaved}
+          addAlias={addAlias}
+          saveAggregateAlias={saveAggregateAlias}
+        />
+      )}
 
       <ConfirmDialog
         isOpen={testAllConfirm}

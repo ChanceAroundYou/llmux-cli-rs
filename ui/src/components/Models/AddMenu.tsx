@@ -4,11 +4,10 @@ import { Plus } from 'lucide-react';
 import { Dialog } from '@/components/Modal';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { routeDraft, strategies, type Strategy } from './routeStrategy';
+import { routeDraft, strategies, type RouteDraft, type Strategy } from './routeStrategy';
 
-export function AddMenu({ onCreateAlias, onCreateAggregate }: {
-  onCreateAlias: (alias: string) => void;
-  onCreateAggregate: (alias: string, adaptive: boolean) => void;
+export function AddMenu({ onCreate }: {
+  onCreate: (draft: RouteDraft) => void;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -28,8 +27,7 @@ export function AddMenu({ onCreateAlias, onCreateAggregate }: {
         event.preventDefault();
         if (!draft) return;
         setOpen(false);
-        if (draft.kind === 'ordinary') onCreateAlias(draft.alias);
-        else onCreateAggregate(draft.alias, draft.adaptiveSplit);
+        onCreate(draft);
       }}>
         <label className="block text-sm font-medium">
           {t('models.aliasName')}
