@@ -403,6 +403,10 @@
       "catalog": "模型目录",
       "health": "健康"
     },
+    "allAccounts": "全部账户",
+    "selectProbeAccount": "选择一个账户后可批量拨测",
+    "testModelsDesc": "仅拨测该账户中符合筛选的可用模型",
+    "testModels": "拨测模型",
     "addMenu": {
       "label": "新增路由",
       "strategy": "路由策略",

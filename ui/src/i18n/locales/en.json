@@ -401,6 +401,10 @@
       "catalog": "Model catalog",
       "health": "Health"
     },
+    "allAccounts": "All accounts",
+    "selectProbeAccount": "Select one account for batch tests",
+    "testModelsDesc": "Test matching enabled models on this account",
+    "testModels": "Test models",
     "addMenu": {
       "label": "Add route",
       "strategy": "Routing strategy",
