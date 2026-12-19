@@ -1443,7 +1443,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     let mut cooled_skips = 0usize;
     let mut failed_candidates = 0usize;
     let mut stale_skips = 0usize;
-    let mut retired_skips = 0usize;
+    let mut unavailable_skips = 0usize;
+    let mut last_attempt = None;
     // 推进 3-confirm 的唯一证据形态：这一轮**真的尝试了锚点**（active）且它真的失败了。
     // 被跳过不算证据 —— 冷却 / 装不下 / max_tokens 不合规都是「没试过」，不是「坏了」。
     // 此前只要最终落到下游就推进计数，所以一次 30 分钟的限流休息就能把主候选挤下线。
@@ -1556,9 +1557,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         // A guard from a failed previous candidate ends before any skip checks or
         // waits for the next candidate; the stream handoff moves it into tracker.
         drop(in_flight_guard.take());
-        // 归属跟着“本次真正尝试的候选”走：usage 行的 aggregate_alias/candidate_idx
-        // 由此填写；失败的候选不落 usage 行，下一次尝试会覆盖这里。
-        UsageAttribution::note_aggregate_candidate(&alias, i);
         let cand = &agg.candidates[i];
         // 来源普通别名已被删除 → 配置失效，跳过且不计失败（见 helpers::stale_candidate_reason）。
         if let Some(reason) = crate::routes::v1::helpers::stale_candidate_reason(cand) {
@@ -1567,28 +1565,24 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             stale_skips += 1;
             continue;
         }
+        let mut account = match get_account_by_id(&state.pool, cand.account_id, &state.master_key).await {
+            Ok(Some(account)) if !adapters::retired_model(&account, &cand.model) => account,
+            result => {
+                let reason = match result {
+                    Ok(Some(_)) => "retired model",
+                    Ok(None) => "missing, inactive, retired or unusable account",
+                    Err(_) => "account lookup failed",
+                };
+                super::helpers::note_skip_reason(&mut last_error, format!("Candidate {i} account {}: {reason}", cand.account_id));
+                unavailable_skips += 1;
+                continue;
+            }
+        };
         // 配额/限流冷却中的候选跳过，见 670 行同处注释。
         if crate::routes::v1::helpers::rate_limit_suspended(&state.pool, cand.account_id, &cand.model).await {
             tracing::debug!("⏸️  [agg:{}] 跳过 {} | 账户 {}：冷却中", alias, cand.model, cand.account_id);
             crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Candidate {} ({}) rate limited, cooling down", i, cand.model));
             cooled_skips += 1;
-            continue;
-        }
-        let mut account = match get_account_by_id(&state.pool, cand.account_id, &state.master_key).await {
-            Ok(Some(a)) => a,
-            Ok(None) if sqlx::query_scalar::<_, i64>(
-                "SELECT 1 FROM accounts WHERE id = ? AND category IN ('dots','zen_free','zen-free')"
-            ).bind(cand.account_id).fetch_optional(&state.pool).await.ok().flatten().is_some() => {
-                retired_skips += 1;
-                super::helpers::note_skip_reason(&mut last_error, "Retired account".to_string());
-                continue;
-            }
-            Ok(None) => { state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len); crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Candidate {} account {} not found or inactive", i, cand.account_id)); failed_candidates += 1; continue; }
-            Err(e) => { state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len); crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Failed to load account {}: {e}", cand.account_id)); failed_candidates += 1; continue; }
-        };
-        if llmux_core::adapters::retired_model(&account, &cand.model) {
-            retired_skips += 1;
-            super::helpers::note_skip_reason(&mut last_error, "Retired model".to_string());
             continue;
         }
         // codex 原生账户：JWT 过期就先 refresh（与 dispatch_with_conversion 主循环同逻辑）。
@@ -1663,7 +1657,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 Ok(req) => req,
                 Err(e) => {
                     last_error = Some(format!("Gemini Pro request build failed: {e}"));
-                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                     failed_candidates += 1;
                     continue;
                 }
@@ -1712,6 +1705,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             None
         };
         // 走到这里说明前面那些「没试过」的分支都没触发 —— 锚点被真的尝试了。
+        UsageAttribution::note_aggregate_candidate(&alias, i);
+        last_attempt = Some(i);
         if i == active { anchor_attempted = true; }
         // Track bounded in-flight concurrency through this upstream call and,
         // for streaming hits, until the streaming task finishes (outer guard).
@@ -2072,20 +2067,17 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     let error_msg = last_error.clone().unwrap_or_else(|| "All aggregate candidates exhausted".to_string());
     // 同上：耗尽也落库，否则聚合链路的失败在前端不可见。
     let latency_ms = start.elapsed().as_millis() as i64;
-    if let Some(cand) = agg.candidates.first() {
-        if let Some(acc) = get_account_by_id(&state.pool, cand.account_id, &state.master_key).await.ok().flatten()
-            .filter(|acc| !adapters::retired_model(acc, &cand.model)) {
-            // 全候选耗尽时记的是第一个候选（它没有“命中”），下标明确写 0。
-            UsageAttribution::note_aggregate_candidate(&alias, 0);
-            spawn_log_usage(state.pool.clone(), acc, cand.model.clone(), String::new(), 0, 0, 0, 0, latency_ms, false, Some(error_msg.clone()), Some(latency_ms), false, UsageAttribution::current());
-        }
+    // A skipped configuration never owns an upstream failure.
+    if let Some(i) = last_attempt {
+        let cand = &agg.candidates[i];
+        super::helpers::record_exhausted(&state.pool, cand.account_id, &cand.model, latency_ms, streaming, error_msg.clone());
     }
     let exhausted_status = crate::routes::v1::helpers::exhausted_status(
         cooled_skips,
         // 配置失效的候选进分母不进分子：全冷却才回 429（明确该等），掺着「来源别名
         // 已删」时回 502 + 那条诊断串，而不是让客户端按 Retry-After 干等一个不会
         // 自愈的配置问题。
-        cooled_skips + failed_candidates + stale_skips + retired_skips,
+        cooled_skips + failed_candidates + stale_skips + unavailable_skips,
         last_status,
     );
     if stale_skips > 0 {

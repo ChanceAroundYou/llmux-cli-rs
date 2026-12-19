@@ -95,7 +95,7 @@ async fn call(app: axum::Router, cookie: &str, method: Method, path: &str, body:
 }
 
 /// 建账户 + 一条普通别名，返回 (app, cookie, account_id)。
-async fn setup_ordinary(upstream: &str) -> (axum::Router, String, i64) {
+async fn setup_ordinary(upstream: &str) -> (axum::Router, String, i64, sqlx::SqlitePool) {
     let state = llmux_server::test_state().await;
     let app = llmux_server::app(state.clone());
     sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
@@ -145,11 +145,11 @@ async fn setup_ordinary(upstream: &str) -> (axum::Router, String, i64) {
     .await
     .unwrap();
 
-    (app, cookie, id)
+    (app, cookie, id, state.pool)
 }
 
-async fn setup_aggregate(upstream: &str) -> (axum::Router, String) {
-    let (app, cookie, id) = setup_ordinary(upstream).await;
+async fn setup_aggregate(upstream: &str) -> (axum::Router, String, sqlx::SqlitePool, i64) {
+    let (app, cookie, id, pool) = setup_ordinary(upstream).await;
     // 直接走管理 API 建聚合别名（与生产同一条校验路径）。
     let req = Request::builder()
         .method(Method::POST)
@@ -161,7 +161,7 @@ async fn setup_aggregate(upstream: &str) -> (axum::Router, String) {
                 "alias": "astra-agg",
                 "upstream_api": "responses",
                 "interval_secs": 300,
-                "candidates": [{"account_id": id, "model": "gpt-6.2-astra"}],
+                "candidates": [{"account_id": id, "model": "first"}, {"account_id": id, "model": "gpt-6.2-astra"}],
             })
             .to_string(),
         ))
@@ -174,7 +174,7 @@ async fn setup_aggregate(upstream: &str) -> (axum::Router, String) {
         "create aggregate alias failed: {status}\n{}",
         String::from_utf8_lossy(&raw)
     );
-    (app, cookie)
+    (app, cookie, pool, id)
 }
 
 fn assert_failure_passthrough(label: &str, status: StatusCode, raw: &str) {
@@ -193,7 +193,7 @@ fn assert_failure_passthrough(label: &str, status: StatusCode, raw: &str) {
 #[tokio::test]
 async fn failed_body_from_responses_upstream_is_an_error_not_an_empty_success() {
     let upstream = spawn_failed_body_upstream().await;
-    let (app, cookie, _) = setup_ordinary(&upstream).await;
+    let (app, cookie, _, _) = setup_ordinary(&upstream).await;
 
     for (path, body) in [
         (
@@ -218,7 +218,7 @@ async fn failed_body_from_responses_upstream_is_an_error_not_an_empty_success() 
 #[tokio::test]
 async fn aggregate_candidate_with_failed_body_is_marked_failed() {
     let upstream = spawn_failed_body_upstream().await;
-    let (app, cookie) = setup_aggregate(&upstream).await;
+    let (app, cookie, pool, id) = setup_aggregate(&upstream).await;
 
     for (path, body) in [
         (
@@ -233,4 +233,15 @@ async fn aggregate_candidate_with_failed_body_is_marked_failed() {
         let (status, raw) = call(app.clone(), &cookie, Method::POST, path, body).await;
         assert_failure_passthrough(path, status, &raw);
     }
+
+    let rows = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let rows = sqlx::query_as::<_, (i64, String, i64)>(
+                "SELECT account_id, model, candidate_idx FROM usage_logs WHERE aggregate_alias='astra-agg' AND success=0"
+            ).fetch_all(&pool).await.unwrap();
+            if rows.len() >= 2 { break rows; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(rows, vec![(id, "gpt-6.2-astra".to_owned(), 1); 2]);
 }

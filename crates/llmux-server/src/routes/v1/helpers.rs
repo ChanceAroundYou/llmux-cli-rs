@@ -1220,10 +1220,6 @@ pub fn spawn_log_usage_ip(
     api_key_id: Option<i64>,
     attribution: UsageAttribution,
 ) {
-    // DB 不再存 body：完整 body 仅在文件日志 (LLMUX_BODY_DUMP=1 时 dump)。
-    // 详情页按需从本地日志读取。
-    let request_body: Option<String> = None;
-    let response_body: Option<String> = None;
     // 性能自适应分流的样本：只收**流式成功**请求（真实 TTFT + 解码吞吐）。
     // 非流式下 ttft 等于总耗时，与流式不可比，不纳入基线。
     if success && is_stream {
@@ -1278,18 +1274,47 @@ pub fn spawn_log_usage_ip(
             );
         }
     }
+    persist_usage(pool, account.id, model, provider_id, input_tokens, output_tokens,
+        cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success,
+        error_message, ttft_ms, is_stream, client_ip, api_key_id, attribution);
+}
+
+pub(super) fn record_exhausted(pool: &sqlx::SqlitePool, account_id: i64, model: &str,
+    latency_ms: i64, streaming: bool, error: String) {
+    persist_usage(pool.clone(), account_id, model.to_owned(), String::new(), 0, 0, 0, 0,
+        latency_ms, false, Some(error), None, streaming, current_client_ip(), current_api_key_id(), UsageAttribution::current());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_usage(
+    pool: sqlx::SqlitePool,
+    account_id: i64,
+    model: String,
+    provider_id: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_input_tokens: i64,
+    cache_creation_input_tokens: i64,
+    latency_ms: i64,
+    success: bool,
+    error_message: Option<String>,
+    ttft_ms: Option<i64>,
+    is_stream: bool,
+    client_ip: Option<String>,
+    api_key_id: Option<i64>,
+    attribution: UsageAttribution,
+) {
     tokio::spawn(async move {
         let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
         // 真实调用成功 → 解除「连续失败暂停自动拨测」。模型恢复后不必等冷却
         // 到期由自动探活去发现，用户跑通一次就恢复了。
         if success {
-            llmux_core::probe::clear_suspension(&pool, account.id, &model).await;
+            llmux_core::probe::clear_suspension(&pool, account_id, &model).await;
         }
-        let res = sqlx::query("INSERT INTO usage_logs (timestamp, account_id, provider_id, model, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success, error_message, request_body, response_body, ttft_ms, is_stream, client_ip, is_test, api_key_id, requested_model, aggregate_alias, candidate_idx) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(timestamp).bind(account.id).bind(&provider_id).bind(&model)
+        let res = sqlx::query("INSERT INTO usage_logs (timestamp, account_id, provider_id, model, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success, error_message, request_body, response_body, ttft_ms, is_stream, client_ip, is_test, api_key_id, requested_model, aggregate_alias, candidate_idx) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(timestamp).bind(account_id).bind(&provider_id).bind(&model)
             .bind(input_tokens).bind(output_tokens).bind(cache_read_input_tokens).bind(cache_creation_input_tokens)
             .bind(latency_ms).bind(if success {1} else {0}).bind(error_message.as_deref())
-            .bind(request_body.as_deref()).bind(response_body.as_deref())
             .bind(ttft_ms).bind(if is_stream {1} else {0}).bind(client_ip.as_deref()).bind(0)
             .bind(api_key_id)
             .bind(attribution.requested_model.as_deref())
@@ -1299,80 +1324,6 @@ pub fn spawn_log_usage_ip(
         if let Err(e) = res { tracing::error!("📊 Failed to insert usage log: {e}"); }
         prune_old_bodies(&pool).await;
     });
-}
-
-// ---------------------------------------------------------------------------
-// Sync variant (used by background tasks)
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
-pub async fn log_usage(
-    pool: &sqlx::SqlitePool,
-    account: &adapters::Account,
-    model: &str,
-    provider_id: &str,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_input_tokens: i64,
-    cache_creation_input_tokens: i64,
-    latency_ms: i64,
-    success: bool,
-    error_message: &Option<String>,
-    request_body: Option<String>,
-    response_body: Option<String>,
-    ttft_ms: Option<i64>,
-    is_stream: bool,
-) -> anyhow::Result<()> {
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-
-    // DB 不再存 body：完整 body 仅在文件日志 (LLMUX_BODY_DUMP=1 时 dump)。
-    let request_body: Option<String> = None;
-    let response_body: Option<String> = None;
-
-    // 真实调用成功 → 解除「连续失败暂停自动拨测」（同 spawn_log_usage_ip）。
-    if success {
-        llmux_core::probe::clear_suspension(pool, account.id, model).await;
-    }
-
-    let result = sqlx::query(
-        "INSERT INTO usage_logs (
-            timestamp, account_id, provider_id, model,
-            input_tokens, output_tokens,
-            cache_read_input_tokens, cache_creation_input_tokens,
-            latency_ms, success, error_message, request_body, response_body,
-            ttft_ms, is_stream, client_ip, is_test
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(timestamp)
-    .bind(account.id)
-    .bind(provider_id)
-    .bind(model)
-    .bind(input_tokens)
-    .bind(output_tokens)
-    .bind(cache_read_input_tokens)
-    .bind(cache_creation_input_tokens)
-    .bind(latency_ms)
-    .bind(if success { 1 } else { 0 })
-    .bind(error_message.as_deref())
-    .bind(Option::<&str>::None)
-    .bind(Option::<&str>::None)
-    .bind(ttft_ms)
-    .bind(if is_stream { 1 } else { 0 })
-    .bind(current_client_ip().as_deref())
-    .bind(0)
-    .execute(pool)
-    .await;
-
-    match &result {
-        Err(e) => {
-            tracing::error!("📊 Failed to insert usage log: {e}");
-            Err(anyhow::anyhow!("{e}"))
-        }
-        Ok(_) => Ok(()),
-    }
 }
 
 #[cfg(test)]
