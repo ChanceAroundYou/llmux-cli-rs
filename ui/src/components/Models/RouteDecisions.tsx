@@ -35,6 +35,20 @@ export interface RouteDecisionCandidate {
   missing_samples?: string[];
 }
 
+export type RouteDecisionGate =
+  | 'same_target'
+  | 'insufficient_samples'
+  | 'low_gain'
+  | 'qualified';
+
+export interface RouteDecisionShadowStats {
+  spills?: number | null;
+  compared?: number | null;
+  different?: number | null;
+  qualified?: number | null;
+  estimated_saved_ms?: number | null;
+}
+
 export interface RouteDecision {
   alias: string;
   strategy: RouteDecisionStrategy;
@@ -47,6 +61,11 @@ export interface RouteDecision {
   candidates: RouteDecisionCandidate[];
   samples?: number | null;
   missing_samples?: string[];
+  /** Cumulative shadow comparison counters since server start / config change. */
+  shadow_stats?: RouteDecisionShadowStats | null;
+  gate?: RouteDecisionGate | string | null;
+  estimated_gain_ms?: number | null;
+  original_index?: number | null;
   /** Epoch milliseconds. */
   observed_at?: number | null;
 }
@@ -81,6 +100,14 @@ type Copy = {
   account: (id: number) => string;
   lowerIsBetter: string;
   higherIsBetter: string;
+  shadowStats: string;
+  shadowStatsHint: string;
+  shadowStat: Record<'spills' | 'compared' | 'different' | 'qualified' | 'estimated_saved_ms', string>;
+  gate: string;
+  gates: Record<RouteDecisionGate, string>;
+  gateThreshold: string;
+  estimatedGain: string;
+  originalPlan: (n: number) => string;
 };
 
 const COPY: Record<'zh' | 'en', Copy> = {
@@ -130,6 +157,25 @@ const COPY: Record<'zh' | 'en', Copy> = {
     account: id => `账户 #${id}`,
     lowerIsBetter: '越低越好',
     higherIsBetter: '越高越好',
+    shadowStats: '影子累计对照',
+    shadowStatsHint: '内存统计，重启或改配置重置；估算基于 512 tokens，非实测。',
+    shadowStat: {
+      spills: '累计溢出',
+      compared: '可对照',
+      different: '建议不同',
+      qualified: '符合条件',
+      estimated_saved_ms: '累计估算节省',
+    },
+    gate: '当前门槛结论',
+    gates: {
+      same_target: '建议与原计划相同',
+      insufficient_samples: '双侧样本不足',
+      low_gain: '收益不足',
+      qualified: '符合切换条件',
+    },
+    gateThreshold: '双侧近 10 分钟各至少 5 个完整样本，且估算节省 ≥ 10% 且 ≥ 250 ms。',
+    estimatedGain: '本次估算节省',
+    originalPlan: n => `原计划 #${n}`,
   },
   en: {
     title: 'Route decisions',
@@ -177,6 +223,25 @@ const COPY: Record<'zh' | 'en', Copy> = {
     account: id => `Account #${id}`,
     lowerIsBetter: 'lower is better',
     higherIsBetter: 'higher is better',
+    shadowStats: 'Cumulative shadow comparison',
+    shadowStatsHint: 'In-memory counters, reset on restart or config change; estimate assumes 512 tokens, not measured.',
+    shadowStat: {
+      spills: 'Spills',
+      compared: 'Comparable',
+      different: 'Different',
+      qualified: 'Qualified',
+      estimated_saved_ms: 'Est. saved',
+    },
+    gate: 'Current gate',
+    gates: {
+      same_target: 'Same as planned target',
+      insufficient_samples: 'Insufficient samples on both sides',
+      low_gain: 'Gain below threshold',
+      qualified: 'Meets switch criteria',
+    },
+    gateThreshold: 'At least 5 complete samples per side in the last 10 minutes, and estimated savings ≥10% and ≥250 ms.',
+    estimatedGain: 'Estimated gain',
+    originalPlan: n => `Original plan #${n}`,
   },
 };
 
@@ -196,6 +261,15 @@ const formatSuccessRate = (rate: number): string =>
   `${Math.round(rate * 1000) / 10}%`;
 
 const formatCount = (value: number): string => String(Math.round(value));
+
+const formatDuration = (ms: number): string =>
+  Math.abs(ms) < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+
+const gateLabel = (gate: string, copy: Copy): string =>
+  copy.gates[gate as RouteDecisionGate] ?? gate;
+
+const finiteOr = (value: unknown, fallback = 0): number =>
+  isFiniteNumber(value) ? value : fallback;
 
 const metricKeyLabel = (key: string, copy: Copy): string => copy.metric[key] ?? key;
 
@@ -411,6 +485,34 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
               decisionSamples === 0 ||
               (decisionSamples === null && noMetrics);
 
+            const shadowStats =
+              decision.shadow_stats && typeof decision.shadow_stats === 'object'
+                ? decision.shadow_stats
+                : null;
+            const hasShadowStats =
+              shadowStats !== null &&
+              (
+                [
+                  'spills',
+                  'compared',
+                  'different',
+                  'qualified',
+                  'estimated_saved_ms',
+                ] as const
+              ).some(key => isFiniteNumber(shadowStats[key]));
+            const gateText =
+              typeof decision.gate === 'string' && decision.gate.length > 0
+                ? gateLabel(decision.gate, copy)
+                : null;
+            const estimatedGain = isFiniteNumber(decision.estimated_gain_ms)
+              ? decision.estimated_gain_ms
+              : null;
+            const originalIndex = isFiniteNumber(decision.original_index)
+              ? decision.original_index
+              : null;
+            const hasGate =
+              gateText !== null || estimatedGain !== null || originalIndex !== null;
+
             const selectedCandidate = candidates.find(candidate =>
               candidate.selected === true ||
               (selectedIndex !== null && candidate.index === selectedIndex),
@@ -505,6 +607,83 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
                         </span>
                       )}
                     </div>
+
+                    {(hasShadowStats || hasGate) && (
+                      <div
+                        data-testid="route-decision-shadow-summary"
+                        className="min-w-0 space-y-1 rounded-md border border-border bg-muted/20 px-2.5 py-2 text-xs"
+                      >
+                        {hasGate && (
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span className="font-medium">{copy.gate}:</span>
+                            {gateText && (
+                              <span
+                                className={cn(
+                                  'font-medium',
+                                  decision.gate === 'qualified'
+                                    ? 'text-primary'
+                                    : 'text-foreground',
+                                )}
+                              >
+                                {gateText}
+                              </span>
+                            )}
+                            {estimatedGain !== null && (
+                              <span className="text-muted-foreground">
+                                {copy.estimatedGain}:{' '}
+                                <span className="tabular-nums text-foreground">
+                                  {formatDuration(estimatedGain)}
+                                </span>
+                              </span>
+                            )}
+                            {originalIndex !== null && (
+                              <span className="text-muted-foreground">
+                                {copy.originalPlan(originalIndex + 1)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {hasGate && <p className="text-[11px] text-muted-foreground">{copy.gateThreshold}</p>}
+                        {hasShadowStats && shadowStats && (
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span className="font-medium">{copy.shadowStats}:</span>
+                            <span className="text-muted-foreground">
+                              {copy.shadowStat.spills}{' '}
+                              <span className="tabular-nums text-foreground">
+                                {formatCount(finiteOr(shadowStats.spills))}
+                              </span>
+                            </span>
+                            <span className="text-muted-foreground">
+                              {copy.shadowStat.compared}{' '}
+                              <span className="tabular-nums text-foreground">
+                                {formatCount(finiteOr(shadowStats.compared))}
+                              </span>
+                            </span>
+                            <span className="text-muted-foreground">
+                              {copy.shadowStat.different}{' '}
+                              <span className="tabular-nums text-foreground">
+                                {formatCount(finiteOr(shadowStats.different))}
+                              </span>
+                            </span>
+                            <span className="text-muted-foreground">
+                              {copy.shadowStat.qualified}{' '}
+                              <span className="tabular-nums text-foreground">
+                                {formatCount(finiteOr(shadowStats.qualified))}
+                              </span>
+                            </span>
+                            <span className="text-muted-foreground">
+                              {copy.shadowStat.estimated_saved_ms}{' '}
+                              <span className="tabular-nums text-foreground">
+                                {formatDuration(finiteOr(shadowStats.estimated_saved_ms))}
+                              </span>
+                            </span>
+                            <span className="text-[11px] text-muted-foreground">
+                              {copy.shadowStatsHint}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {decision.reason_text && (
                       <div className="rounded-md border border-border bg-muted/20 px-2.5 py-2 text-xs">

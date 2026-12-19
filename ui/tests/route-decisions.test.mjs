@@ -327,3 +327,114 @@ test('shadow pick is distinguished from the planned dispatch', async () => {
   const html = render([baseDecision({mode:'shadow', planned_index:1, selected_index:2})]);
   assert.ok(html.includes('Planned #2 · Shadow pick #3'));
 });
+
+test('cumulative shadow comparison and gate render as compact text, including when no spill is active', async () => {
+  await i18n.changeLanguage('en');
+  const html = render([
+    baseDecision({
+      alias: 'steady-route',
+      reason: 'primary',
+      selected_index: 0,
+      planned_index: 0,
+      shadow_stats: {
+        spills: 18,
+        compared: 7,
+        different: 4,
+        qualified: 2,
+        estimated_saved_ms: 1460,
+      },
+      gate: 'qualified',
+      estimated_gain_ms: 820,
+      original_index: 1,
+    }),
+  ]);
+  assert.ok(html.includes('data-testid="route-decision-shadow-summary"'));
+  assert.ok(html.includes('Cumulative shadow comparison:'));
+  assert.ok(html.includes('Spills'));
+  assert.ok(html.includes('>18<'));
+  assert.ok(html.includes('Comparable'));
+  assert.ok(html.includes('>7<'));
+  assert.ok(html.includes('Different'));
+  assert.ok(html.includes('>4<'));
+  assert.ok(html.includes('Qualified'));
+  assert.ok(html.includes('>2<'));
+  assert.ok(html.includes('Est. saved'));
+  assert.ok(html.includes('1.5 s'));
+  assert.ok(html.includes('In-memory counters, reset on restart or config change; estimate assumes 512 tokens, not measured.'));
+  assert.ok(html.includes('Current gate:'));
+  assert.ok(html.includes('Meets switch criteria'));
+  assert.ok(html.includes('Estimated gain:'));
+  assert.ok(html.includes('820 ms'));
+  assert.ok(html.includes('Original plan #2'));
+  assert.ok(html.includes('At least 5 complete samples per side in the last 10 minutes, and estimated savings ≥10% and ≥250 ms.'));
+  assert.ok(!html.includes('NaN'));
+  assert.ok(!html.includes('undefined'));
+  assertNoExternalResources(html);
+});
+
+test('gate labels cover low gain and insufficient samples in English and Chinese', async () => {
+  await i18n.changeLanguage('en');
+  const en = render([
+    baseDecision({ alias: 'low-gain', reason: 'primary', gate: 'low_gain', estimated_gain_ms: 120 }),
+    baseDecision({ alias: 'few-samples', reason: 'no_sample', gate: 'insufficient_samples', estimated_gain_ms: 900 }),
+    baseDecision({ alias: 'same', reason: 'primary', gate: 'same_target', estimated_gain_ms: 0 }),
+    baseDecision({ alias: 'legacy', reason: 'primary' }),
+  ]);
+  assert.ok(en.includes('Gain below threshold'));
+  assert.ok(en.includes('120 ms'));
+  assert.ok(en.includes('Insufficient samples on both sides'));
+  assert.ok(en.includes('900 ms'));
+  assert.ok(en.includes('Same as planned target'));
+  assert.equal((en.match(/data-testid="route-decision-shadow-summary"/g) ?? []).length, 3, 'legacy decision without new fields renders no summary');
+  assert.ok(!en.includes('NaN'));
+  assert.ok(!en.includes('undefined'));
+  assertNoExternalResources(en);
+
+  await i18n.changeLanguage('zh');
+  try {
+    const zh = render([
+      baseDecision({
+        alias: '中文累计',
+        reason: 'primary',
+        shadow_stats: {
+          spills: 5,
+          compared: 2,
+          different: 1,
+          qualified: 1,
+          estimated_saved_ms: 420,
+        },
+        gate: 'qualified',
+        estimated_gain_ms: 320,
+        original_index: 0,
+      }),
+      baseDecision({ alias: '中文不足', reason: 'no_sample', gate: 'insufficient_samples', estimated_gain_ms: 80 }),
+      baseDecision({ alias: '中文低收益', reason: 'primary', gate: 'low_gain' }),
+      baseDecision({ alias: '中文同目标', reason: 'primary', gate: 'same_target' }),
+      baseDecision({ alias: '旧响应', reason: 'primary' }),
+    ]);
+    assert.ok(zh.includes('当前门槛结论'));
+    assert.ok(zh.includes('符合切换条件'));
+    assert.ok(zh.includes('本次估算节省'));
+    assert.ok(zh.includes('320 ms'));
+    assert.ok(zh.includes('原计划 #1'));
+    assert.ok(zh.includes('双侧近 10 分钟各至少 5 个完整样本，且估算节省 ≥ 10% 且 ≥ 250 ms。'));
+    assert.ok(zh.includes('影子累计对照'));
+    assert.ok(zh.includes('累计溢出'));
+    assert.ok(zh.includes('可对照'));
+    assert.ok(zh.includes('建议不同'));
+    assert.ok(zh.includes('符合条件'));
+    assert.ok(zh.includes('累计估算节省'));
+    assert.ok(zh.includes('420 ms'));
+    assert.ok(zh.includes('内存统计，重启或改配置重置；估算基于 512 tokens，非实测。'));
+    assert.ok(zh.includes('双侧样本不足'));
+    assert.ok(zh.includes('收益不足'));
+    assert.ok(zh.includes('建议与原计划相同'));
+    assert.ok(zh.includes('80 ms'));
+    assert.equal((zh.match(/data-testid="route-decision-shadow-summary"/g) ?? []).length, 4);
+    assert.ok(!zh.includes('NaN'));
+    assert.ok(!zh.includes('undefined'));
+    assertNoExternalResources(zh);
+  } finally {
+    await i18n.changeLanguage('en');
+  }
+});
