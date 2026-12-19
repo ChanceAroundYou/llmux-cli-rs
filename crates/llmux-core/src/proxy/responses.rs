@@ -83,7 +83,19 @@ fn function_call_item(call_id: &str, name: &str, arguments: Value) -> Value {
 
 fn function_call_output_item(call_id: &str, output: Value) -> Value {
     let output = match output {
-        Value::Array(ref parts) if parts.iter().any(|p| p["type"] == "image") => to_responses_content(&output),
+        // A tool result can carry bytes, not just text — an Anthropic
+        // `tool_result` with a screenshot, or a Chat tool message holding
+        // `image_url` parts. Testing for `type == "image"` alone matched only
+        // the Anthropic spelling; the Chat one fell through to
+        // `other.to_string()` and reached the model as a blob of JSON markup.
+        // Anything the conversion cannot resolve stays as text.
+        Value::Array(ref parts) if parts.iter().any(is_media_part) => {
+            let converted = to_responses_content(&output);
+            match converted {
+                Value::Array(ref converted) if !converted.is_empty() => Value::Array(converted.clone()),
+                _ => Value::String(tool_output_text(output.clone())),
+            }
+        }
         Value::String(_) => output,
         other => Value::String(other.to_string()),
     };
@@ -159,6 +171,19 @@ fn to_responses_content(content: &Value) -> Value {
                             Some(input)
                         }
                         Some("input_image") | Some("input_file") => Some(part.clone()),
+                        // A Messages `document` block. Left unhandled it fell to
+                        // the catch-all below and arrived as an `input_text`
+                        // holding a serialized base64 blob — the model was told
+                        // about the file's encoding instead of reading it.
+                        Some("document") | Some("file") => {
+                            let url = responses_media_url(part)?;
+                            let filename = part
+                                .get("filename")
+                                .and_then(Value::as_str)
+                                .or_else(|| part.get("title").and_then(Value::as_str))
+                                .unwrap_or("file");
+                            Some(json!({"type": "input_file", "filename": filename, "file_data": url}))
+                        }
                         _ => serde_json::to_string(part)
                             .ok()
                             .map(|text| json!({"type": "input_text", "text": text})),
@@ -314,6 +339,9 @@ pub fn anthropic_to_responses(anth_body: &Value, resolved_model: &str) -> Value 
                             }
                         }
                         Some("image") => content_parts.push(block.clone()),
+                        // `to_responses_content` maps it to `input_file`; dropping
+                        // it here meant the upstream never saw the attachment.
+                        Some("document") => content_parts.push(block.clone()),
                         _ => {}
                     }
                 }
@@ -551,6 +579,150 @@ fn flatten_content(v: Value) -> Value {
     Value::String(s)
 }
 
+/// A part that carries bytes rather than text — the kinds `flatten_content`
+/// throws away, which is why image turns arrived at the upstream as an empty
+/// message instead of a picture.
+fn is_media_part(part: &Value) -> bool {
+    matches!(
+        part.get("type").and_then(Value::as_str),
+        Some("input_image") | Some("image") | Some("image_url") | Some("input_file")
+            | Some("document") | Some("file")
+    )
+}
+
+/// True when a content array holds at least one byte-carrying part. Text-only
+/// arrays keep the plain-string shape both protocols accept, so an ordinary
+/// transcript converts to exactly what it converted to before.
+fn has_media_parts(content: &Value) -> bool {
+    content.as_array().map(|parts| parts.iter().any(is_media_part)).unwrap_or(false)
+}
+
+/// Split a `data:<media_type>;base64,<payload>` URL. `None` when the string is
+/// not a base64 data URL (a plain http(s) URL, a stored file id, …).
+fn split_data_url(url: &str) -> Option<(String, String)> {
+    let (header, payload) = url.strip_prefix("data:")?.split_once(',')?;
+    let mut media_type = header.split(';').next()?.trim().to_string();
+    if media_type.is_empty() {
+        media_type = "application/octet-stream".to_string();
+    }
+    Some((media_type, payload.to_string()))
+}
+
+/// The URL a part carries, across the three spellings: a bare string in the
+/// Responses vocabulary (`input_image.image_url`), an object on the Chat side
+/// (`image_url.url`), or a split `source` block on the Messages side.
+fn responses_media_url(part: &Value) -> Option<String> {
+    if let Some(url) = part.get("image_url").or_else(|| part.get("file_url")) {
+        if let Some(s) = url.as_str() {
+            return Some(s.to_string());
+        }
+        if let Some(u) = url.get("url").and_then(Value::as_str) {
+            return Some(u.to_string());
+        }
+    }
+    if let Some(source) = part.get("source").filter(|s| s.is_object()) {
+        match source.get("type").and_then(Value::as_str) {
+            Some("url") => return source.get("url").and_then(Value::as_str).map(str::to_string),
+            Some("base64") => {
+                let media_type = source.get("media_type").and_then(Value::as_str)?;
+                let data = source.get("data").and_then(Value::as_str)?;
+                return Some(format!("data:{};base64,{}", media_type, data));
+            }
+            _ => {}
+        }
+    }
+    part.get("file_data").and_then(Value::as_str).map(str::to_string)
+}
+
+/// Messages `source` for a URL or data URL. `None` for references we cannot
+/// resolve in-band (a stored `file_id`), so the caller drops the part rather
+/// than emitting an empty source block the API rejects.
+fn anthropic_source(url: &str) -> Option<Value> {
+    if let Some((media_type, data)) = split_data_url(url) {
+        return Some(json!({"type": "base64", "media_type": media_type, "data": data}));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Some(json!({"type": "url", "url": url}));
+    }
+    None
+}
+
+/// Responses content parts → Messages content blocks. `None` when the array is
+/// not one, or carries nothing but text.
+fn responses_content_to_anthropic(content: &Value) -> Option<Vec<Value>> {
+    let parts = content.as_array()?;
+    if !has_media_parts(content) {
+        return None;
+    }
+    let mut blocks: Vec<Value> = Vec::new();
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") | Some("input_text") | Some("output_text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                }
+            }
+            Some("input_image") | Some("image") | Some("image_url") => {
+                let Some(url) = responses_media_url(part) else { continue };
+                if let Some(source) = anthropic_source(&url) {
+                    blocks.push(json!({"type": "image", "source": source}));
+                }
+            }
+            Some("input_file") | Some("document") | Some("file") => {
+                let Some(url) = responses_media_url(part) else { continue };
+                let Some(source) = anthropic_source(&url) else { continue };
+                let mut block = json!({"type": "document", "source": source});
+                let name = part
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.get("title").and_then(Value::as_str));
+                if let Some(name) = name {
+                    block["title"] = json!(name);
+                }
+                blocks.push(block);
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() { None } else { Some(blocks) }
+}
+
+/// Responses content parts → Chat Completions content parts. `None` when the
+/// array is not one, or carries nothing but text.
+fn responses_content_to_chat(content: &Value) -> Option<Value> {
+    let parts = content.as_array()?;
+    if !has_media_parts(content) {
+        return None;
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") | Some("input_text") | Some("output_text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push(json!({"type": "text", "text": text}));
+                }
+            }
+            Some("input_image") | Some("image") | Some("image_url") => {
+                let Some(url) = responses_media_url(part) else { continue };
+                let mut image = json!({"url": url});
+                if let Some(detail) = part.get("detail") {
+                    image["detail"] = detail.clone();
+                }
+                out.push(json!({"type": "image_url", "image_url": image}));
+            }
+            Some("input_file") | Some("file") => {
+                let Some(url) = responses_media_url(part) else { continue };
+                let filename = part.get("filename").and_then(Value::as_str).unwrap_or("file");
+                out.push(json!({"type": "file", "file": {"filename": filename, "file_data": url}}));
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() { None } else { Some(Value::Array(out)) }
+}
+
 /// Tool definitions flattened out of a Responses request for a chat-style
 /// upstream, plus the names declared `type:"custom"`.
 struct FlattenedTools {
@@ -748,13 +920,18 @@ pub fn responses_req_to_chat_req(v: &Value) -> Value {
                     }
                     Some("message") | None => {
                         let Some(role) = item.get("role").and_then(Value::as_str) else { continue; };
-                        let content = flatten_content(item.get("content").cloned().unwrap_or(Value::Null));
-                        let text = content.as_str().unwrap_or_default();
+                        let content = item.get("content").cloned().unwrap_or(Value::Null);
+                        // Byte-carrying parts survive as content parts; a text-only
+                        // turn keeps the plain string. `flatten_content` alone
+                        // dropped an image turn whole, so the upstream got an
+                        // empty message and answered without ever seeing the file.
+                        let content = responses_content_to_chat(&content)
+                            .unwrap_or_else(|| flatten_content(content));
                         // Empty turns carry nothing forward; emitting
                         // `content: null` makes strict validators reject the
                         // whole request (the original Codex 502).
-                        if text.is_empty() { continue; }
-                        messages.push(json!({"role": chat_role_for(role), "content": text}));
+                        if content.as_str().map(str::is_empty).unwrap_or(false) { continue; }
+                        messages.push(json!({"role": chat_role_for(role), "content": content}));
                     }
                     // `reasoning` is encrypted and unforwardable; `additional_tools`
                     // became `tools` above; other Codex-only items (`compaction`,
@@ -918,8 +1095,15 @@ pub fn responses_req_to_anthropic_req(v: &Value, resolved_model: &str) -> Value 
                     }
                     Some("function_call_output") | Some("custom_tool_call_output") => {
                         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
-                        let output = tool_output_text(item.get("output").cloned().unwrap_or(Value::Null));
-                        let block = json!({"type": "tool_result", "tool_use_id": call_id, "content": output});
+                        let output = item.get("output").cloned().unwrap_or(Value::Null);
+                        // A tool result carrying bytes becomes a block array —
+                        // Messages `tool_result` content accepts images, and
+                        // flattening threw them away.
+                        let content = match responses_content_to_anthropic(&output) {
+                            Some(blocks) => Value::Array(blocks),
+                            None => Value::String(tool_output_text(output)),
+                        };
+                        let block = json!({"type": "tool_result", "tool_use_id": call_id, "content": content});
                         push_anthropic_message(&mut messages, "user", vec![block]);
                     }
                     Some("message") | None => {
@@ -927,8 +1111,13 @@ pub fn responses_req_to_anthropic_req(v: &Value, resolved_model: &str) -> Value 
                         // `developer` is a user-visible instruction block; the
                         // Messages API only knows user/assistant.
                         let role = if role == "assistant" { "assistant" } else { "user" };
-                        let content = flatten_content(item.get("content").cloned().unwrap_or(Value::Null));
-                        let text = content.as_str().unwrap_or_default();
+                        let content = item.get("content").cloned().unwrap_or(Value::Null);
+                        if let Some(blocks) = responses_content_to_anthropic(&content) {
+                            push_anthropic_message(&mut messages, role, blocks);
+                            continue;
+                        }
+                        let text = flatten_content(content);
+                        let text = text.as_str().unwrap_or_default();
                         if text.is_empty() { continue; }
                         push_anthropic_message(&mut messages, role, vec![json!({"type": "text", "text": text})]);
                     }
@@ -1087,11 +1276,28 @@ struct StreamFunctionCall {
     index: usize,
     arguments: String,
     arguments_seen: bool,
+    /// The tool was declared `type:"custom"`, so `arguments` holds the tool's
+    /// **raw input text** rather than a JSON object.
+    custom: bool,
+}
+
+/// A `custom_tool_call` carries its payload in `input`, a raw string, not in
+/// `arguments`. Reading only `arguments` made every custom call look empty.
+fn call_arguments_field(item: &Value) -> Option<&str> {
+    item.get("arguments")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("input").and_then(Value::as_str))
 }
 
 fn response_function_call(item: &Value) -> Option<(&str, &str, &str, &str)> {
-    if item.get("type").and_then(Value::as_str) != Some("function_call") {
-        return None;
+    // `custom_tool_call` is the same shape with a different type tag and an
+    // `input` field instead of `arguments`. Filtering on `function_call` alone
+    // dropped every custom call — Codex's `exec` — so the downstream Chat or
+    // Messages client saw a completion with no tool call at all. With several
+    // custom calls in one turn the reply came back entirely empty.
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call") | Some("custom_tool_call") => {}
+        _ => return None,
     }
     let item_id = item.get("id").and_then(Value::as_str)?;
     let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or(item_id);
@@ -1110,8 +1316,13 @@ fn response_function_call(item: &Value) -> Option<(&str, &str, &str, &str)> {
         );
         return None;
     }
-    let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or_default();
+    let arguments = call_arguments_field(item).unwrap_or_default();
     Some((item_id, call_id, name, arguments))
+}
+
+/// Whether an output item declares a `type:"custom"` tool.
+fn is_custom_call_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("custom_tool_call")
 }
 
 /// Message from a Responses failure event, accepting both the nested
@@ -1195,6 +1406,7 @@ impl ResponsesToChatConverter {
         self.send_role(out);
         self.function_calls.insert(item_id.to_string(), StreamFunctionCall {
             index, arguments: String::new(), arguments_seen: false,
+            custom: is_custom_call_item(item),
         });
         out.push(self.chunk(json!({"tool_calls":[{
             "index":index, "id":call_id, "type":"function", "function":{"name":name,"arguments":""}
@@ -1272,6 +1484,17 @@ impl ResponsesToChatConverter {
         } else if etype == "response.function_call_arguments.done" {
             if let (Some(item_id), Some(arguments)) = (data.get("item_id").and_then(Value::as_str), data.get("arguments").and_then(Value::as_str)) {
                 self.emit_call_arguments(item_id, arguments, &mut out);
+            }
+        } else if etype == "response.custom_tool_call_input.delta" || etype == "response.custom_tool_call_input.done" {
+            // A custom tool streams its raw input through these events instead of
+            // the `arguments` pair above. Without this branch the input never
+            // reached the client, and the tool call arrived with no payload.
+            let chunk = data
+                .get("delta")
+                .and_then(Value::as_str)
+                .or_else(|| data.get("input").and_then(Value::as_str));
+            if let (Some(item_id), Some(chunk)) = (data.get("item_id").and_then(Value::as_str), chunk) {
+                self.emit_call_arguments(item_id, &format!("{}{}", self.function_calls.get(item_id).map(|call| call.arguments.as_str()).unwrap_or_default(), chunk), &mut out);
             }
         } else if etype == "response.output_item.done" {
             self.open_call(&data["item"], &mut out);
@@ -1365,7 +1588,7 @@ impl ResponsesToAnthropicConverter {
         self.start_message(out);
         let index = self.next_content_index;
         self.next_content_index += 1;
-        self.function_calls.insert(item_id.to_string(), StreamFunctionCall { index, arguments: String::new(), arguments_seen: false });
+        self.function_calls.insert(item_id.to_string(), StreamFunctionCall { index, arguments: String::new(), arguments_seen: false, custom: is_custom_call_item(item) });
         out.push(sse_event("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":call_id,"name":name,"input":{}}})));
         self.emit_call_arguments(item_id, arguments, out);
     }
@@ -1376,7 +1599,28 @@ impl ResponsesToAnthropicConverter {
         if suffix.is_empty() { return; }
         call.arguments.push_str(suffix);
         call.arguments_seen = true;
+        // A custom call's payload is raw text, and a Messages `tool_use.input`
+        // must be an object. `partial_json` only appends, so the wrapper cannot
+        // be streamed piece by piece — accumulate and flush once at close.
+        if call.custom { return; }
         out.push(sse_event("content_block_delta", json!({"type":"content_block_delta","index":call.index,"delta":{"type":"input_json_delta","partial_json":suffix}})));
+    }
+
+    /// Emit the buffered raw input of every custom call as one wrapped object.
+    /// Runs before the `content_block_stop` frames so each block still closes
+    /// with its input complete.
+    fn flush_custom_calls(&mut self, out: &mut Vec<String>) {
+        let mut custom = self
+            .function_calls
+            .iter_mut()
+            .filter(|(_, call)| call.custom && !call.arguments.is_empty())
+            .collect::<Vec<_>>();
+        custom.sort_by_key(|(_, call)| call.index);
+        for (_, call) in custom {
+            let payload = json!({"input": call.arguments}).to_string();
+            call.arguments_seen = true;
+            out.push(sse_event("content_block_delta", json!({"type":"content_block_delta","index":call.index,"delta":{"type":"input_json_delta","partial_json":payload}})));
+        }
     }
 
     fn emit_text(&mut self, text: &str, out: &mut Vec<String>) {
@@ -1442,6 +1686,18 @@ impl ResponsesToAnthropicConverter {
             if let (Some(item_id), Some(arguments)) = (data.get("item_id").and_then(Value::as_str), data.get("arguments").and_then(Value::as_str)) {
                 self.emit_call_arguments(item_id, arguments, &mut out);
             }
+        } else if etype == "response.custom_tool_call_input.delta" || etype == "response.custom_tool_call_input.done" {
+            // A custom tool streams its raw input through these events instead of
+            // the `arguments` pair above. `emit_call_arguments` buffers them and
+            // `finish` flushes the wrapped object, so a parallel batch still gets
+            // one complete `input` per block.
+            let chunk = data
+                .get("delta")
+                .and_then(Value::as_str)
+                .or_else(|| data.get("input").and_then(Value::as_str));
+            if let (Some(item_id), Some(chunk)) = (data.get("item_id").and_then(Value::as_str), chunk) {
+                self.emit_call_arguments(item_id, &format!("{}{}", self.function_calls.get(item_id).map(|call| call.arguments.as_str()).unwrap_or_default(), chunk), &mut out);
+            }
         } else if etype == "response.output_item.done" {
             self.open_call(&data["item"], &mut out);
             if let Some((item_id, _, _, arguments)) = response_function_call(&data["item"]) {
@@ -1475,6 +1731,7 @@ impl ResponsesToAnthropicConverter {
         let mut out = Vec::new();
         self.start_message(&mut out);
         if let Some(index) = self.text_index { out.push(sse_event("content_block_stop", json!({"type":"content_block_stop","index":index}))); }
+        self.flush_custom_calls(&mut out);
         let mut calls = self.function_calls.values().collect::<Vec<_>>();
         calls.sort_by_key(|call| call.index);
         for call in calls { out.push(sse_event("content_block_stop", json!({"type":"content_block_stop","index":call.index}))); }
