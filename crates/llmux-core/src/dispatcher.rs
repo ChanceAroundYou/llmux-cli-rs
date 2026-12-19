@@ -434,6 +434,21 @@ pub fn is_retryable_status(status: u16) -> bool {
     matches!(status, 401 | 403 | 429)
 }
 
+/// 读侧归一：`category=codex` 的原生账户一律按 `provider_id=codex` 对待。
+///
+/// UI 建账户固定发 `provider_id=custom`（保存侧已归一，但历史行仍是混合态，
+/// 如 2026-12-19 的 Codex Zhihao），而模型加载/拨测/codex_update 全按
+/// `provider_id` 解析协议 —— 混合态会被当 custom 打 `{base_url}/models`，
+/// chatgpt.com 回 401，表现为「账户一个模型都加载不出来」。转发路径认
+/// `category`，所以只有这些按 provider_id 选路的路径会错。
+pub fn normalize_account_provider_id(provider_id: String, category: &str) -> String {
+    if category == "codex" {
+        "codex".to_string()
+    } else {
+        provider_id
+    }
+}
+
 /// Load accounts by explicit IDs (for cross-provider alias binding).
 pub async fn get_accounts_by_ids(
     pool: &SqlitePool,
@@ -460,10 +475,11 @@ pub async fn get_accounts_by_ids(
     for row in rows {
         let encrypted_key: String = row.try_get("api_key")?;
         if let Ok(api_key) = decrypt_api_key(&encrypted_key, encryption_secret) {
+            let category = row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default();
             accounts.push(Account {
                 id: row.try_get("id")?,
                 alias: row.try_get("alias")?,
-                provider_id: row.try_get("provider_id")?,
+                provider_id: normalize_account_provider_id(row.try_get("provider_id")?, &category),
                 api_key,
                 base_url: row.try_get("base_url").ok(),
                 anthropic_base_url: row.try_get("anthropic_base_url").ok(),
@@ -478,7 +494,7 @@ pub async fn get_accounts_by_ids(
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
                 dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
-                category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
+                category,
             });
         } else {
             let alias: String = row.try_get("alias").unwrap_or_default();
@@ -522,10 +538,11 @@ pub async fn get_active_accounts(
     for row in rows {
         let encrypted_key: String = row.try_get("api_key")?;
         if let Ok(api_key) = decrypt_api_key(&encrypted_key, encryption_secret) {
+            let category = row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default();
             accounts.push(Account {
                 id: row.try_get("id")?,
                 alias: row.try_get("alias")?,
-                provider_id: row.try_get("provider_id")?,
+                provider_id: normalize_account_provider_id(row.try_get("provider_id")?, &category),
                 api_key,
                 base_url: row.try_get("base_url").ok(),
                 anthropic_base_url: row.try_get("anthropic_base_url").ok(),
@@ -540,7 +557,7 @@ pub async fn get_active_accounts(
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
                 dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
-                category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
+                category,
             });
         } else {
             let alias: String = row.try_get("alias").unwrap_or_default();
@@ -566,4 +583,22 @@ pub fn estimate_stream_usage_from_chunks(messages: &[Value], chunk_count: i64) -
         0
     };
     (prompt_tokens, completion_tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// category=codex 的混合态行（provider_id=custom）读侧必须归一为 codex：
+    /// 模型加载/拨测/codex_update 全按 provider_id 解析协议，不归一则
+    /// category=codex 账户被当 custom 打 {base_url}/models，上游回 401。
+    #[test]
+    fn codex_category_normalizes_mixed_provider_rows_on_read() {
+        assert_eq!(normalize_account_provider_id("custom".into(), "codex"), "codex");
+        assert_eq!(normalize_account_provider_id("codex".into(), "codex"), "codex");
+        // 其它 category 一律不动 —— 归一只认 codex。
+        assert_eq!(normalize_account_provider_id("custom".into(), "custom"), "custom");
+        assert_eq!(normalize_account_provider_id("gemini-pro".into(), "gemini-pro"), "gemini-pro");
+        assert_eq!(normalize_account_provider_id("custom".into(), ""), "custom");
+    }
 }

@@ -706,10 +706,15 @@ pub async fn start_test_queue(
                     Ok(Some(row)) => {
                         let enc: String = row.try_get("api_key").unwrap_or_default();
                         match decrypt_api_key(&enc, &master_key) {
-                            Ok(api_key) => Some(vec![llmux_core::adapters::Account {
+                            Ok(api_key) => {
+                                let category = row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default();
+                                Some(vec![llmux_core::adapters::Account {
                                 id: row.try_get("id").unwrap_or_default(),
                                 alias: row.try_get("alias").unwrap_or_default(),
-                                provider_id: row.try_get("provider_id").unwrap_or_default(),
+                                provider_id: llmux_core::dispatcher::normalize_account_provider_id(
+                                    row.try_get("provider_id").unwrap_or_default(),
+                                    &category,
+                                ),
                                 api_key,
                                 base_url: row.try_get("base_url").ok(),
                                 anthropic_base_url: row.try_get("anthropic_base_url").ok(),
@@ -725,7 +730,8 @@ pub async fn start_test_queue(
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
                 dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
                 category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
-                            }]),
+                            }])
+                            }
                             Err(_) => Some(vec![]),
                         }
                     }
@@ -933,10 +939,15 @@ pub async fn test_model(
             Ok(Some(row)) => {
                 let encrypted: String = row.try_get("api_key").unwrap_or_default();
                 match decrypt_api_key(&encrypted, &state.master_key) {
-                    Ok(api_key) => vec![llmux_core::adapters::Account {
+                    Ok(api_key) => {
+                        let category = row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default();
+                        vec![llmux_core::adapters::Account {
                         id: row.try_get("id").unwrap_or_default(),
                         alias: row.try_get("alias").unwrap_or_default(),
-                        provider_id: row.try_get("provider_id").unwrap_or_default(),
+                        provider_id: llmux_core::dispatcher::normalize_account_provider_id(
+                            row.try_get("provider_id").unwrap_or_default(),
+                            &category,
+                        ),
                         api_key,
                         base_url: row.try_get("base_url").ok(),
                         anthropic_base_url: row.try_get("anthropic_base_url").ok(),
@@ -954,7 +965,8 @@ pub async fn test_model(
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
                 dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
                 category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
-                    }],
+                    }]
+                    }
                     Err(_) => vec![],
                 }
             }

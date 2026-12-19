@@ -494,6 +494,14 @@ pub async fn create_account(
     if category == "gemini-pro" {
         provider_id = "gemini-pro".to_string();
     }
+    // codex 同理（2026-12-19 生产实例：Codex Zhihao 建好后一个模型都加载不出来）。
+    // UI 建账户固定发 provider_id=custom，而模型加载/拨测/codex_update 全按
+    // provider_id 解析协议 —— 不归一则 category=codex 账户被当 custom 打
+    // {base_url}/models，chatgpt.com 回 401。转发路径认 category，所以只有
+    // 这些「按 provider_id 选路」的路径会错，混合态最难排查。
+    if category == "codex" {
+        provider_id = "codex".to_string();
+    }
     let anthropic_base_url = body["anthropic_base_url"].as_str().map(|s| s.to_string());
     let is_active = body["is_active"].as_i64().unwrap_or(1);
     let weight = body["weight"].as_i64().unwrap_or(1);

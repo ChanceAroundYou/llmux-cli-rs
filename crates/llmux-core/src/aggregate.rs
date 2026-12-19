@@ -1268,10 +1268,14 @@ pub async fn get_account_by_id(
             return Ok(None);
         }
     };
+    let category = row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default();
     Ok(Some(crate::adapters::Account {
         id: row.try_get("id")?,
         alias: row.try_get("alias")?,
-        provider_id: row.try_get("provider_id")?,
+        provider_id: crate::dispatcher::normalize_account_provider_id(
+            row.try_get("provider_id")?,
+            &category,
+        ),
         api_key,
         base_url: row.try_get("base_url").ok(),
         anthropic_base_url: row.try_get("anthropic_base_url").ok(),
@@ -1286,7 +1290,7 @@ pub async fn get_account_by_id(
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
                 dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
-        category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
+        category,
     }))
 }
 
