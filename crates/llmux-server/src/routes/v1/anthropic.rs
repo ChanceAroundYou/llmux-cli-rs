@@ -215,6 +215,7 @@ async fn messages_inner(
     let mut failed_candidates = 0usize;
 
     for account in &ordered_accounts {
+        if llmux_core::adapters::retired_model(account, &model_resolution.target_model) { continue; }
         // 配额/限流冷却中的账户跳过，见 openai.rs 183 行同处注释。
         if super::helpers::rate_limit_suspended(&state.pool, account.id, &model_resolution.target_model).await {
             tracing::debug!("⏸️  跳过 {} | 账户 {}：冷却中", model_resolution.target_model, account.alias);
@@ -250,66 +251,47 @@ async fn messages_inner(
             )
         } else if let Some(openai_base) = openai_base {
             // Anthropic → OpenAI protocol translation.
-            // zen 原生走同一条转换路：build_passthrough 包了 UA+ses_ 与
-            // stream/tools 改写，手拼就会漏（`of` 别名的 Messages 入口就挂
-            // 在这个账户上，漏一次就是一次生产 403）。
-            if llmux_core::adapters::is_zen_native(account) {
-                let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-                match anthropic_to_openai_request_with(&body, &model_resolution.target_model, add_bp) {
-                    Ok(openai_body) => (
-                        Ok(llmux_core::adapters::build_passthrough_with_beta(
-                            account,
-                            llmux_core::protocol::Protocol::Chat,
-                            &openai_body,
-                            None,
-                        )),
+            let add_bp = state.cache_breakpoint_ok(&account.provider_id);
+            match anthropic_to_openai_request_with(&body, &model_resolution.target_model, add_bp) {
+                Ok(mut openai_body) => {
+                    let mut req_headers = BTreeMap::new();
+                    req_headers.insert(
+                        "content-type".to_string(),
+                        "application/json".to_string(),
+                    );
+                    req_headers.insert(
+                        "authorization".to_string(),
+                        format!("Bearer {}", account.api_key),
+                    );
+                    let effort = llmux_core::reasoning_effort::apply_reasoning_effort(
+                        &mut openai_body,
+                        &account.provider_id,
+                        &model_resolution.target_model,
+                        llmux_core::protocol::Protocol::Chat,
+                    );
+                    let max_tokens = llmux_core::max_tokens::clamp_max_tokens(
+                        &mut openai_body,
+                        &account.provider_id,
+                        &model_resolution.target_model,
+                    );
+                    (
+                        Ok(ProviderRequest {
+                            method: "POST".to_string(),
+                            url: format!(
+                                "{}/chat/completions",
+                                openai_base.trim_end_matches('/')
+                            ),
+                            headers: req_headers,
+                            body: openai_body,
+                            effort,
+                            max_tokens,
+                            first_byte_timeout_secs: None,
+                            upstream_model: None,
+                        }),
                         true,
-                    ),
-                    Err(e) => (Err(anyhow::anyhow!(e)), true),
+                    )
                 }
-            } else {
-                let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-                match anthropic_to_openai_request_with(&body, &model_resolution.target_model, add_bp) {
-                    Ok(mut openai_body) => {
-                        let mut req_headers = BTreeMap::new();
-                        req_headers.insert(
-                            "content-type".to_string(),
-                            "application/json".to_string(),
-                        );
-                        req_headers.insert(
-                            "authorization".to_string(),
-                            format!("Bearer {}", account.api_key),
-                        );
-                        let effort = llmux_core::reasoning_effort::apply_reasoning_effort(
-                            &mut openai_body,
-                            &account.provider_id,
-                            &model_resolution.target_model,
-                            llmux_core::protocol::Protocol::Chat,
-                        );
-                        let max_tokens = llmux_core::max_tokens::clamp_max_tokens(
-                            &mut openai_body,
-                            &account.provider_id,
-                            &model_resolution.target_model,
-                        );
-                        (
-                            Ok(ProviderRequest {
-                                method: "POST".to_string(),
-                                url: format!(
-                                    "{}/chat/completions",
-                                    openai_base.trim_end_matches('/')
-                                ),
-                                headers: req_headers,
-                                body: openai_body,
-                                effort,
-                                max_tokens,
-                                first_byte_timeout_secs: None,
-                                upstream_model: None,
-                            }),
-                            true,
-                        )
-                    }
-                    Err(e) => (Err(e), true),
-                }
+                Err(e) => (Err(e), true),
             }
         } else {
             (
@@ -682,7 +664,8 @@ async fn forward_count_tokens(
     };
     let account = accounts
         .into_iter()
-        .find(|a| llmux_core::protocol::supports(a, llmux_core::protocol::Protocol::Messages))?;
+        .find(|a| !llmux_core::adapters::retired_model(a, &res.target_model)
+            && llmux_core::protocol::supports(a, llmux_core::protocol::Protocol::Messages))?;
 
     let anthropic_beta = headers
         .get("anthropic-beta")

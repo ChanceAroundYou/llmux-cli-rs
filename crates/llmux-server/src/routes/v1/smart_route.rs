@@ -198,6 +198,9 @@ fn availability_for(
                 messages_endpoint: row.messages_endpoint.as_deref(),
                 default_protocol: row.default_protocol.as_deref(),
             };
+            if llmux_core::adapters::Retirement::classify(profile.category, [profile.base_url,
+                profile.chat_endpoint, profile.responses_endpoint, profile.messages_endpoint, profile.anthropic_base_url])
+                .rejects(&candidate.model) { return false; }
             let target = protocol::target_protocol_profile(ingress, mode, &profile);
             protocol::supports_profile(&profile, target)
         })

@@ -2038,62 +2038,6 @@ async fn e2e_aggregate_default_responses_only_all_ingresses() {
     }
 }
 
-/// zen free tier forces `stream:true` upstream even for a non-streaming
-/// downstream. The aggregate dispatcher must assemble the SSE by TARGET
-/// protocol (chat vs responses) — the old codex-only coercion 502'd here.
-#[tokio::test]
-async fn e2e_aggregate_zen_nonstreaming_sse_coercion() {
-    let (upstream_a, _upstream_b) = spawn_mock_upstreams().await;
-
-    let state = llmux_server::test_state().await;
-    let app = llmux_server::app(state.clone());
-    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
-        .bind("e2e-zen-agg").bind("sk-zen-agg").bind("*")
-        .execute(&state.pool).await.unwrap();
-    let cookie = login(app.clone()).await;
-
-    let account = create_test_account(app.clone(), &cookie, json!({
-        "alias": "mock-zen",
-        "provider_id": "zen",
-        "category": "zen",
-        "api_key": "sk-mock",
-        "base_url": upstream_a,
-        "chat_endpoint": upstream_a,
-        "responses_endpoint": upstream_a,
-        "skip_validation": true,
-    })).await;
-    create_aggregate(app.clone(), &cookie, "zen-chat", account, "chat").await;
-    create_aggregate(app.clone(), &cookie, "zen-resp", account, "responses").await;
-
-    // Chat target: upstream answers chat SSE, downstream gets one JSON object.
-    let (status, resp, raw) = v1_post(app.clone(), "sk-zen-agg", "/v1/chat/completions",
-        ingress_request("chat", "zen-chat")).await;
-    assert_eq!(status, StatusCode::OK, "{status:?}\nraw={raw}");
-    assert_eq!(resp["object"], json!("chat.completion"), "{raw}");
-    assert!(raw.contains("A-chat-stream"), "{raw}");
-
-    // Responses target: upstream answers responses SSE, downstream gets JSON.
-    let (status, resp, raw) = v1_post(app.clone(), "sk-zen-agg", "/v1/responses",
-        ingress_request("responses", "zen-resp")).await;
-    assert_eq!(status, StatusCode::OK, "{status:?}\nraw={raw}");
-    assert_eq!(resp["object"], json!("response"), "{raw}");
-    assert!(raw.contains("A-resp-stream"), "{raw}");
-
-    // Cross-protocol: Chat ingress → Responses target.
-    let (status, resp, raw) = v1_post(app.clone(), "sk-zen-agg", "/v1/chat/completions",
-        ingress_request("chat", "zen-resp")).await;
-    assert_eq!(status, StatusCode::OK, "{status:?}\nraw={raw}");
-    assert_eq!(resp["object"], json!("chat.completion"), "{raw}");
-    assert!(raw.contains("A-resp-stream"), "{raw}");
-
-    // Cross-protocol: Responses ingress → Chat target.
-    let (status, resp, raw) = v1_post(app.clone(), "sk-zen-agg", "/v1/responses",
-        ingress_request("responses", "zen-chat")).await;
-    assert_eq!(status, StatusCode::OK, "{status:?}\nraw={raw}");
-    assert_eq!(resp["object"], json!("response"), "{raw}");
-    assert!(raw.contains("A-chat-stream"), "{raw}");
-}
-
 /// Mock that rejects `/chat/completions` with GitHub Copilot's
 /// `unsupported_api_for_model` and serves the same model on `/v1/messages`.
 async fn spawn_unsupported_chat_upstream() -> String {
@@ -2288,5 +2232,43 @@ async fn codex_custom_exec_via_default_qwen_aggregate() {
             if stream { assert!(raw.contains("response.failed"), "{raw}"); }
             else { assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}"); }
         }
+    }
+}
+
+#[tokio::test]
+async fn retired_routes_are_hidden_and_mixed_routes_use_paid_backup() {
+    let (base, _) = spawn_mock_upstreams().await;
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    let cookie = login(app.clone()).await;
+    let (status, _) = api_post(app.clone(), &cookie, "/api/accounts", json!({
+        "alias":"obsolete", "provider_id":"openai", "category":"dots", "skip_validation":true
+    })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    sqlx::query("INSERT INTO api_keys (name,key,allowed_models) VALUES ('test','test-retired','*')")
+        .execute(&state.pool).await.unwrap();
+    let id = create_test_account(app.clone(), &cookie, json!({
+        "alias":"zen-test", "provider_id":"openai", "category":"zen", "api_key":"mock",
+        "base_url":base, "chat_endpoint":base, "default_protocol":"chat", "skip_validation":true
+    })).await;
+    sqlx::query("INSERT INTO model_aliases (alias,target_model,account_ids) VALUES ('old','old-free',?), ('redirect','gone',NULL)")
+        .bind(json!([id]).to_string()).execute(&state.pool).await.unwrap();
+    let mut candidates = vec![json!({"account_id":id, "model":"old-free"})];
+    for alias in ["gone", "mixed"] {
+        sqlx::query("INSERT INTO aggregate_aliases (alias,candidates) VALUES (?,?)")
+            .bind(alias).bind(json!(candidates).to_string()).execute(&state.pool).await.unwrap();
+        candidates.push(json!({"account_id":id, "model":"paid"}));
+    }
+    let req = Request::builder().uri("/v1/models").header(header::AUTHORIZATION, "Bearer test-retired")
+        .body(Body::empty()).unwrap();
+    let resp = llmux_server::test_request(app.clone(), req).await;
+    let list: Value = serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let ids: Vec<_> = list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["mixed"]);
+    for alias in ["old", "gone", "redirect", "mixed"] {
+        let (status, _, raw) = v1_post(app.clone(), "test-retired", "/v1/chat/completions",
+            json!({"model":alias,"messages":[{"role":"user","content":"test"}]})).await;
+        assert_eq!(status.is_success(), alias == "mixed", "{alias}: {status} {raw}");
+        if alias == "mixed" { assert!(raw.contains("A-chat"), "{raw}"); }
     }
 }

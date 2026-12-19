@@ -335,9 +335,8 @@
     "categoryOptions": {
       "custom": "自定义",
       "codex": "Codex",
-      "zen": "Zen",
-      "gemini-pro": "Antigravity",
-      "dots": "Dot"
+      "zen": "Zen（仅付费）",
+      "gemini-pro": "Antigravity"
     },
     "codexConfigured": "已登录",
     "codexNotConfigured": "Codex 还没登录",

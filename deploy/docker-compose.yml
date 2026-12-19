@@ -4,10 +4,6 @@
 # deploy.sh 只管 llmux 主服务。
 #
 # 生产 .env（路由器，不入仓）：ADMIN_USERNAME / ADMIN_PASSWORD / BASE_PATH。
-#
-# 注：2026-10-14 起 zen-free sidecar 已退役 —— 免费档的门是两个纯 HTTP 头
-# （UA + ses_），llmux 原生直连 opencode.ai/zen/v1（category=zen），不再旁挂。
-# 旧 sidecar 源码见 git 历史 deploy/zen-free/（已删除）。
 
 services:
   llmux:

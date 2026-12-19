@@ -449,6 +449,10 @@ pub(crate) async fn dispatch_with_conversion(
     let mut failed_candidates = 0usize;
 
     for account in &ordered_accounts {
+        if llmux_core::adapters::retired_model(account, &model_name) {
+            last_error = Some("This account or model is retired".into());
+            continue;
+        }
         let usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id));
         // 配额/限流冷却中的账户跳过。裸模型名走的就是这条路径 —— Ling
         // 每日 100 次配额耗尽后，不跳的话每次请求都原样吃一个 429。
@@ -524,10 +528,6 @@ pub(crate) async fn dispatch_with_conversion(
             // Google AI Pro：请求前按 expiry_date 刷新（空闲账户到期后不会自我锁死）。
             refreshed_owned = llmux_core::gemini_auth::ensure_fresh(&state.pool, account, &state.master_key).await;
             &refreshed_owned
-        } else if llmux_core::adapters::is_dots_native(account) {
-            // Dot：JWT exp 已过就先 refresh（与聚合 loop、拨测同逻辑，三路预刷新）。
-            refreshed_owned = llmux_core::subsystems::dots_auth::ensure_fresh(&state.pool, account, &state.master_key).await;
-            &refreshed_owned
         } else {
             account
         };
@@ -570,47 +570,14 @@ pub(crate) async fn dispatch_with_conversion(
             });
         }
 
-        let mut response = match execute_provider_request(&provider_request).await {
+        let response = match execute_provider_request(&provider_request).await {
             Ok(r) => r,
             Err(e) => {
-                // Dot 401：execute 把 HTTP 401 折进 anyhow 文案（非 status 路径），
-                // 这里按文案判据刷新一次并重建重试。与 codex 的 status-401 门同职责，
-                // 路径不同是因为 dots 的错误面在 Err 而非 Response。
-                let is_dots_401 = llmux_core::adapters::is_dots_native(account) && e.to_string().contains("HTTP 401");
-                if is_dots_401 {
-                    match llmux_core::subsystems::dots_auth::refresh_and_save(&state.pool, account.id, &account.dots_auth_json, &state.master_key).await {
-                        Ok(new_json) => {
-                            tracing::info!("🔑 dots 401 → refreshed token for account {}, retrying once", account.alias);
-                            let mut refreshed = account.clone();
-                            refreshed.dots_auth_json = new_json;
-                            let mut retry_req = build_target_request(&refreshed, target, &forward_body, &anthropic_beta);
-                            retry_req.first_byte_timeout_secs = res.first_byte_timeout_secs;
-                            match execute_provider_request(&retry_req).await {
-                                Ok(r) => r,
-                                Err(e2) => {
-                                    tracing::error!("🔀 Account {} (id={}) dots retry failed: {e2}", account.alias, account.id);
-                                    last_error = Some(format!("Provider request failed: {e2}"));
-                                    if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
-                                    failed_candidates += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(re) => {
-                            tracing::error!("🔀 Account {} (id={}) dots token refresh failed: {re}", account.alias, account.id);
-                            last_error = Some(format!("Provider request failed: {e}"));
-                            if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
-                            failed_candidates += 1;
-                            continue;
-                        }
-                    }
-                } else {
-                    tracing::error!("🔀 Account {} (id={}) request failed: {e}", account.alias, account.id);
+                    tracing::error!("Account {} request failed: {e}", account.id);
                     last_error = Some(format!("Provider request failed: {e}"));
                     if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
                     failed_candidates += 1;
                     continue;
-                }
             }
         };
         let mut status = response.status();
@@ -920,7 +887,7 @@ pub(crate) async fn dispatch_with_conversion(
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        match coerce_nonstreaming_sse(account, target, &body_bytes, &provider_request.body, &e).await {
+                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
                             Ok(assembled) => assembled,
                             Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
                         }
@@ -960,7 +927,7 @@ pub(crate) async fn dispatch_with_conversion(
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        match coerce_nonstreaming_sse(account, target, &body_bytes, &provider_request.body, &e).await {
+                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
                             Ok(assembled) => assembled,
                             Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
                         }
@@ -995,7 +962,7 @@ pub(crate) async fn dispatch_with_conversion(
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        match coerce_nonstreaming_sse(account, target, &body_bytes, &provider_request.body, &e).await {
+                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
                             Ok(assembled) => assembled,
                             Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
                         }
@@ -1029,7 +996,7 @@ pub(crate) async fn dispatch_with_conversion(
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        match coerce_nonstreaming_sse(account, target, &body_bytes, &provider_request.body, &e).await {
+                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
                             Ok(assembled) => assembled,
                             Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
                         }
@@ -1056,9 +1023,7 @@ pub(crate) async fn dispatch_with_conversion(
                     Ok(v) => v,
                     Err(e) => {
                         // codex 原生非流式：后端回的是 SSE 不是 JSON，走流组装。
-                        // zen 侧 target=Messages 是普通 Anthropic passthrough，不会被
-                        // 强制改写成 SSE，所以 coerce 对它返回 None（保持原错误）。
-                        match coerce_nonstreaming_sse(account, target, &body_bytes, &provider_request.body, &e).await {
+                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
                             Ok(assembled) => assembled,
                             Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
                         }
@@ -1085,7 +1050,7 @@ pub(crate) async fn dispatch_with_conversion(
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        match coerce_nonstreaming_sse(account, target, &body_bytes, &provider_request.body, &e).await {
+                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
                             Ok(assembled) => assembled,
                             Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
                         }
@@ -1121,7 +1086,7 @@ pub(crate) async fn dispatch_with_conversion(
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        match coerce_nonstreaming_sse(account, target, &body_bytes, &provider_request.body, &e).await {
+                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
                             Ok(assembled) => assembled,
                             Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
                         }
@@ -1482,6 +1447,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     let mut cooled_skips = 0usize;
     let mut failed_candidates = 0usize;
     let mut stale_skips = 0usize;
+    let mut retired_skips = 0usize;
     // 推进 3-confirm 的唯一证据形态：这一轮**真的尝试了锚点**（active）且它真的失败了。
     // 被跳过不算证据 —— 冷却 / 装不下 / max_tokens 不合规都是「没试过」，不是「坏了」。
     // 此前只要最终落到下游就推进计数，所以一次 30 分钟的限流休息就能把主候选挤下线。
@@ -1614,15 +1580,24 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         }
         let mut account = match get_account_by_id(&state.pool, cand.account_id, &state.master_key).await {
             Ok(Some(a)) => a,
+            Ok(None) if sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM accounts WHERE id = ? AND category IN ('dots','zen_free','zen-free')"
+            ).bind(cand.account_id).fetch_optional(&state.pool).await.ok().flatten().is_some() => {
+                retired_skips += 1;
+                super::helpers::note_skip_reason(&mut last_error, "Retired account".to_string());
+                continue;
+            }
             Ok(None) => { state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len); crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Candidate {} account {} not found or inactive", i, cand.account_id)); failed_candidates += 1; continue; }
             Err(e) => { state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len); crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Failed to load account {}: {e}", cand.account_id)); failed_candidates += 1; continue; }
         };
+        if llmux_core::adapters::retired_model(&account, &cand.model) {
+            retired_skips += 1;
+            super::helpers::note_skip_reason(&mut last_error, "Retired model".to_string());
+            continue;
+        }
         // codex 原生账户：JWT 过期就先 refresh（与 dispatch_with_conversion 主循环同逻辑）。
         if llmux_core::adapters::is_gemini_pro(&account) {
             account = llmux_core::gemini_auth::ensure_fresh(&state.pool, &account, &state.master_key).await;
-        }
-        if llmux_core::adapters::is_dots_native(&account) {
-            account = llmux_core::subsystems::dots_auth::ensure_fresh(&state.pool, &account, &state.master_key).await;
         }
         if llmux_core::adapters::is_codex_native(&account) {
             match llmux_core::codex_auth::load_creds(&account) {
@@ -1756,33 +1731,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 if let Some(capture) = request_capture.take() {
                     capture.finish(None, None, Some(e.to_string())).await;
                 }
-                // Dot 401 与普通 loop 同判据：execute 把 HTTP 401 折进 Err 文案。
-                let is_dots_401 = llmux_core::adapters::is_dots_native(&account) && e.to_string().contains("HTTP 401");
-                if is_dots_401 {
-                    match llmux_core::subsystems::dots_auth::refresh_and_save(&state.pool, account.id, &account.dots_auth_json, &state.master_key).await {
-                        Ok(new_json) => {
-                            tracing::info!("🔑 dots 401 → refreshed token for account {}, retrying once", account.alias);
-                            account = llmux_core::adapters::Account { dots_auth_json: new_json, ..account.clone() };
-                            let mut retry = build_target_request(&account, target, &forward_body, &anthropic_beta);
-                            retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
-                            match execute_provider_request(&retry).await {
-                                Ok(r) => { provider_request = retry; r }
-                                Err(e2) => {
-                                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                                    last_error = Some(format!("Dots retry request failed: {e2}"));
-                                    failed_candidates += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(re) => {
-                            state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                            last_error = Some(format!("Dots token refresh failed for {}: {re}（凭据失效，请重新登录）", account.alias));
-                            failed_candidates += 1;
-                            continue;
-                        }
-                    }
-                } else {
                     state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                     last_error = Some(format!("Provider request failed: {e}"));
                     if let Some(tx) = &state.tui_tx {
@@ -1790,7 +1738,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                     }
                     failed_candidates += 1;
                     continue;
-                }
             }
         });
         let mut status = response.as_ref().expect("response just built").status();
@@ -1988,12 +1935,11 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             Ok(b) => b,
             Err(e) => { last_error = Some(format!("Failed to read response: {e}")); state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len); failed_candidates += 1; continue; }
         };
-        // codex/zen 原生非流式：后端回的不是标准 JSON 而是 SSE（`collect` 语义）。
-        // 按 target 选组装器（见 coerce_nonstreaming_sse），不是按 ingress。
+        // codex 原生非流式：后端回的不是标准 JSON 而是 SSE（`collect` 语义）。
         let mut data: Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(e) => {
-                match coerce_nonstreaming_sse(&account, target, &body_bytes, &provider_request.body, &e).await {
+                match coerce_nonstreaming_sse(&account, &body_bytes, &provider_request.body, &e).await {
                     Ok(assembled) => assembled,
                     Err(msg) => {
                         last_error = Some(msg);
@@ -2131,7 +2077,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     // 同上：耗尽也落库，否则聚合链路的失败在前端不可见。
     let latency_ms = start.elapsed().as_millis() as i64;
     if let Some(cand) = agg.candidates.first() {
-        if let Ok(Some(acc)) = get_account_by_id(&state.pool, cand.account_id, &state.master_key).await {
+        if let Some(acc) = get_account_by_id(&state.pool, cand.account_id, &state.master_key).await.ok().flatten()
+            .filter(|acc| !adapters::retired_model(acc, &cand.model)) {
             // 全候选耗尽时记的是第一个候选（它没有“命中”），下标明确写 0。
             UsageAttribution::note_aggregate_candidate(&alias, 0);
             spawn_log_usage(state.pool.clone(), acc, cand.model.clone(), String::new(), 0, 0, 0, 0, latency_ms, false, Some(error_msg.clone()), Some(body.to_string()), None, Some(latency_ms), false, UsageAttribution::current());
@@ -2142,7 +2089,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         // 配置失效的候选进分母不进分子：全冷却才回 429（明确该等），掺着「来源别名
         // 已删」时回 502 + 那条诊断串，而不是让客户端按 Retry-After 干等一个不会
         // 自愈的配置问题。
-        cooled_skips + failed_candidates + stale_skips,
+        cooled_skips + failed_candidates + stale_skips + retired_skips,
         last_status,
     );
     if stale_skips > 0 {
@@ -2231,14 +2178,9 @@ async fn collect_codex_response(body: &[u8], request: &Value) -> Option<Value> {
     Some(llmux_core::codex_compat::collect_stream(&events, request))
 }
 
-/// Non-streaming request whose upstream still answered with SSE. Some providers
-/// force streaming upstream even when the downstream asked for one JSON object
-/// (codex backend, zen free tier). Select the assembler by the TARGET protocol
-/// — the shape the upstream was actually asked to speak — not by ingress/`Back`.
-/// `parse_err` only feeds the same diagnostics the callers used to build inline.
+/// Only native Codex forces SSE for a downstream JSON request.
 async fn coerce_nonstreaming_sse(
     account: &adapters::Account,
-    target: Protocol,
     body_bytes: &[u8],
     request_body: &Value,
     parse_err: &serde_json::Error,
@@ -2251,103 +2193,7 @@ async fn coerce_nonstreaming_sse(
             .await
             .ok_or_else(|| format!("Failed to assemble codex stream: {parse_err}"));
     }
-    if llmux_core::adapters::is_zen_native(account) {
-        let assembled = match target {
-            Protocol::Responses => collect_zen_responses_response(body_bytes, request_body).await,
-            Protocol::Chat => collect_zen_chat_response(body_bytes).await,
-            // zen free tier only forces upstream streaming for Chat/Responses
-            // targets; a Messages target is a plain Anthropic passthrough. Do
-            // NOT fall back to the chat assembler — it would emit the wrong
-            // protocol shape downstream.
-            Protocol::Messages => None,
-        };
-        return assembled.ok_or_else(|| format!("Failed to assemble zen stream: {parse_err}"));
-    }
     Err(format!("Failed to parse response: {parse_err}"))
-}
-
-/// zen 免费档 chat SSE body → 完整 chat.completion JSON。zen 强制上游 `stream:true`
-///（缺了 403），非流式下游在这里收成 JSON —— 与 collect_codex_response 同形，
-/// 只是组装器是 chat 形的（`collect_chat_stream`），不用 normalize（标准 OpenAI
-/// 形状）。空流返回 None（调用方记失败换候选）。
-async fn collect_zen_chat_response(body: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(body);
-    let mut events: Vec<Value> = Vec::new();
-    let mut current = String::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            if !current.is_empty() {
-                if let Some(payload) = sse_data_payload(&current) {
-                    if payload != "[DONE]" {
-                        if let Ok(v) = serde_json::from_str::<Value>(payload) {
-                            events.push(v);
-                        }
-                    }
-                }
-                current.clear();
-            }
-            continue;
-        }
-        current.push_str(t);
-        current.push('\n');
-    }
-    if !current.is_empty() {
-        if let Some(payload) = sse_data_payload(&current) {
-            if payload != "[DONE]" {
-                if let Ok(v) = serde_json::from_str::<Value>(payload) {
-                    events.push(v);
-                }
-            }
-        }
-    }
-    if events.is_empty() {
-        return None;
-    }
-    llmux_core::proxy::responses::collect_chat_stream(&events)
-}
-
-/// zen 免费档 responses SSE body → 完整 Responses JSON。Messages 入口经
-/// Responses 上游（muse 系）时，非流式下游在这里收成 JSON —— 与
-/// collect_codex_response 同形（`normalize_backend_event` + `collect_stream`，
-/// 空流 None）。chat 形走上面的 `collect_zen_chat_response`，两者各管一形。
-async fn collect_zen_responses_response(body: &[u8], request: &Value) -> Option<Value> {
-    let text = String::from_utf8_lossy(body);
-    let mut events: Vec<Value> = Vec::new();
-    let mut current = String::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            if !current.is_empty() {
-                if let Some(payload) = sse_data_payload(&current) {
-                    if payload != "[DONE]" {
-                        if let Ok(mut v) = serde_json::from_str::<Value>(payload) {
-                            llmux_core::codex_compat::normalize_backend_event(&mut v);
-                            events.push(v);
-                        }
-                    }
-                }
-                current.clear();
-            }
-            continue;
-        }
-        current.push_str(t);
-        current.push('\n');
-    }
-    if !current.is_empty() {
-        if let Some(payload) = sse_data_payload(&current) {
-            if payload != "[DONE]" {
-                if let Ok(mut v) = serde_json::from_str::<Value>(payload) {
-                    llmux_core::codex_compat::normalize_backend_event(&mut v);
-                    events.push(v);
-                }
-            }
-        }
-    }
-    if events.is_empty() || !responses_sse_events_completed(&events) {
-        return None;
-    }
-    Some(llmux_core::codex_compat::collect_stream(&events, request))
 }
 
 async fn responses_to_chat_streaming(
@@ -2909,6 +2755,10 @@ async fn openai_dispatch(
     let mut failed_candidates = 0usize;
 
     for account in &ordered_accounts {
+        if llmux_core::adapters::retired_model(account, &model_resolution.target_model) {
+            last_error = Some("This account or model is retired".into());
+            continue;
+        }
         // 配额/限流冷却中的账户跳过，见 183 行同处注释。
         if super::helpers::rate_limit_suspended(&state.pool, account.id, &model_resolution.target_model).await {
             tracing::debug!("⏸️  跳过 {} | 账户 {}：冷却中", model_resolution.target_model, account.alias);
@@ -4616,7 +4466,6 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
-            dots_auth_json: String::new(),
             category: category.to_string(),
         }
     }
@@ -4753,44 +4602,6 @@ mod tests {
         assert!(converted["tools"][0].get("function").is_none(), "{converted}");
     }
 
-    /// Non-streaming requests whose upstream still answers with SSE are
-    /// assembled by the TARGET protocol, not by the ingress/`Back` pair.
-    #[tokio::test]
-    async fn zen_nonstreaming_sse_is_assembled_by_target_protocol() {
-        let account = test_account("zen");
-        let chat_sse = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
-        let responses_sse = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_abc\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_abc\",\"model\":\"m\",\"output\":[],\"status\":\"completed\"}}\n\n";
-        let parse_err = serde_json::from_slice::<Value>(b"data: {...}").unwrap_err();
-
-        let chat = coerce_nonstreaming_sse(&account, Protocol::Chat, chat_sse, &json!({"model": "m"}), &parse_err)
-            .await
-            .expect("chat target assembles chat SSE");
-        assert_eq!(chat["object"], json!("chat.completion"));
-
-        let responses = coerce_nonstreaming_sse(&account, Protocol::Responses, responses_sse, &json!({"model": "m"}), &parse_err)
-            .await
-            .expect("Responses target assembles Responses SSE");
-        assert_eq!(responses["object"], json!("response"));
-        assert_eq!(responses["id"], json!("resp_abc"));
-
-        // zen only forces upstream streaming for Chat/Responses targets; a
-        // Messages target is a plain passthrough and must NOT be coerced into
-        // the wrong protocol shape.
-        assert!(coerce_nonstreaming_sse(&account, Protocol::Messages, chat_sse, &json!({}), &parse_err)
-            .await
-            .is_err());
-
-        // Plain JSON failure (no SSE frames) stays an error for every target.
-        assert!(coerce_nonstreaming_sse(&account, Protocol::Chat, b"{\"error\":\"nope\"}", &json!({}), &parse_err)
-            .await
-            .is_err());
-
-        // Non-zen/non-codex accounts are never coerced.
-        let custom = test_account("custom");
-        assert!(coerce_nonstreaming_sse(&custom, Protocol::Chat, chat_sse, &json!({}), &parse_err)
-            .await
-            .is_err());
-    }
 
     #[test]
     fn gemini_stream_line_decoder_preserves_utf8_split_across_packets() {
@@ -4846,7 +4657,7 @@ mod tests {
             [chat_partial.as_slice(), chat_error.as_slice()].concat(),
             chat_partial.to_vec(),
         ] {
-            assert!(coerce_nonstreaming_sse(&zen, Protocol::Chat, &body, &json!({"model": "m"}), &parse_err)
+            assert!(coerce_nonstreaming_sse(&zen, &body, &json!({"model": "m"}), &parse_err)
                 .await
                 .is_err());
         }
@@ -4854,26 +4665,17 @@ mod tests {
             [responses_partial.as_slice(), responses_failed.as_slice()].concat(),
             responses_partial.to_vec(),
         ] {
-            for account in [&zen, &codex] {
-                assert!(coerce_nonstreaming_sse(account, Protocol::Responses, &body, &json!({"model": "m"}), &parse_err)
-                    .await
-                    .is_err());
-            }
+            assert!(coerce_nonstreaming_sse(&codex, &body, &json!({"model": "m"}), &parse_err)
+                .await
+                .is_err());
         }
 
         // Explicit terminal frames still assemble normally.
-        let chat_ok = [chat_partial.as_slice(),
-            b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"].concat();
-        assert!(coerce_nonstreaming_sse(&zen, Protocol::Chat, &chat_ok, &json!({"model": "m"}), &parse_err)
-            .await
-            .is_ok());
         let responses_ok = [responses_partial.as_slice(),
             b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[]}}\n\n"].concat();
-        for account in [&zen, &codex] {
-            assert!(coerce_nonstreaming_sse(account, Protocol::Responses, &responses_ok, &json!({"model": "m"}), &parse_err)
-                .await
-                .is_ok());
-        }
+        assert!(coerce_nonstreaming_sse(&codex, &responses_ok, &json!({"model": "m"}), &parse_err)
+            .await
+            .is_ok());
     }
 }
 

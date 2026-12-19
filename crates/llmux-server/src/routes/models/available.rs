@@ -355,8 +355,9 @@ pub(crate) fn placeholder_id(alias: &str) -> String {
 /// 不能改成「`provider_id` 为空就跳过」：`provider_id` 为空但 `account_ids` 非空
 /// 是**合法绑定**（UI 里勾选账户保存就是这个形状）。
 pub(super) async fn alias_model_rows(pool: &sqlx::SqlitePool) -> Vec<(String, String)> {
+    let Ok(targets) = super::RetiredTargets::load(pool).await else { return Vec::new() };
     sqlx::query(
-        "SELECT DISTINCT target_model, provider_id FROM model_aliases \
+        "SELECT DISTINCT target_model, provider_id, account_ids FROM model_aliases \
          WHERE target_model IS NOT NULL AND target_model != '' \
            AND (COALESCE(provider_id, '') != '' OR COALESCE(account_ids, '') NOT IN ('', '[]'))",
     )
@@ -364,17 +365,20 @@ pub(super) async fn alias_model_rows(pool: &sqlx::SqlitePool) -> Vec<(String, St
     .await
     .unwrap_or_default()
     .into_iter()
-    .map(|r| {
-        (
-            r.try_get::<String, _>("target_model").unwrap_or_default(),
-            r.try_get::<String, _>("provider_id").unwrap_or_default(),
-        )
+    .filter_map(|r| {
+        let model: String = r.try_get("target_model").ok()?;
+        let ids: Vec<i64> = r.try_get::<String, _>("account_ids").ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+        if !ids.is_empty() && ids.iter().all(|id| targets.contains(*id, &model)) { return None; }
+        let provider = r.try_get::<String, _>("provider_id").unwrap_or_default();
+        if ids.is_empty() && targets.provider_retired(&provider, &model) { return None; }
+        Some((model, provider))
     })
-    .collect()
+    .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
 }
 
 async fn load_persistent_snapshot(pool: &sqlx::SqlitePool) -> Option<(Vec<Value>, Vec<Value>, i64, bool)> {
-    let rows = sqlx::query("SELECT c.account_id, c.alias, c.models_json, c.error, c.updated_at, a.category FROM account_model_cache c JOIN accounts a ON a.id = c.account_id AND a.is_active = 1 ORDER BY c.updated_at DESC")
+    let rows = sqlx::query("SELECT c.account_id, c.alias, c.models_json, c.error, c.updated_at, a.category, a.base_url, a.chat_endpoint, a.responses_endpoint, a.messages_endpoint, a.anthropic_base_url FROM account_model_cache c JOIN accounts a ON a.id = c.account_id AND a.is_active = 1 AND COALESCE(a.category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY c.updated_at DESC")
         .fetch_all(pool).await.ok()?;
     if rows.is_empty() { return None; }
     let mut all: Vec<Value> = Vec::new();
@@ -391,6 +395,8 @@ async fn load_persistent_snapshot(pool: &sqlx::SqlitePool) -> Option<(Vec<Value>
         let account_id: i64 = r.try_get("account_id").unwrap_or(0);
         max_ts = max_ts.max(updated_at);
         let mut models: Vec<Value> = serde_json::from_str(&j).unwrap_or_default();
+        let policy = super::retirement(&r);
+        models.retain(|m| !policy.rejects(m["id"].as_str().unwrap_or_default()));
         for m in &mut models { normalize_model(m); }
         if category == "gemini-pro" {
             models = llmux_core::gemini_catalog::collapse_family_rows(&models);
@@ -612,7 +618,6 @@ pub async fn fetch_provider_models_with_version(
         };
     }
     let account = llmux_core::codex_auth::ensure_fresh(pool, account).await;
-    let account = llmux_core::subsystems::dots_auth::ensure_fresh(pool, &account, secret).await;
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -666,27 +671,7 @@ pub async fn fetch_provider_models_with_version(
             }
             (url, headers)
         }
-        "dots" => {
-            let version = client_version;
-            let url = format!(
-                "{}/models?client_version={}",
-                crate::codex_update::codex_backend_base().trim_end_matches('/'),
-                version
-            );
-            let mut headers = std::collections::BTreeMap::new();
-            let (token, account_id) = llmux_core::subsystems::dots_auth::load_creds(&account)
-                .map(|c| (c.access_token, c.account_id))
-                .unwrap_or_default();
-            headers.insert("authorization".to_string(), format!("Bearer {}", token));
-            headers.insert(
-                "originator".to_string(),
-                llmux_core::codex_compat::CODEX_ORIGINATOR.to_string(),
-            );
-            if !account_id.is_empty() {
-                headers.insert("ChatGPT-Account-ID".to_string(), account_id);
-            }
-            (url, headers)
-        }
+
         "openai" => {
             let base = base_from(account.base_url.as_ref())
                 .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
@@ -827,6 +812,8 @@ pub async fn fetch_provider_models_with_version(
     for m in &mut models {
         normalize_model(m);
     }
+
+    models.retain(|m| !llmux_core::adapters::retired_model(&account, m["id"].as_str().unwrap_or_default()));
 
     // codex 的私有后端按 `client_version` 过滤模型：旧版本会回 200 + `models: []`。
     // 以前空清单被当成成功写进 account_model_cache，再冻 24h —— 面板只剩空列表，

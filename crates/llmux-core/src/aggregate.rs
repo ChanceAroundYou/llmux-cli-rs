@@ -224,7 +224,7 @@ pub async fn expand_alias_candidate(
         let ids = &resolution.account_ids;
         let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
         let sql = format!(
-            "SELECT id FROM accounts WHERE id IN ({}) AND is_active = 1 ORDER BY weight DESC, id ASC",
+            "SELECT id FROM accounts WHERE id IN ({}) AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY weight DESC, id ASC",
             placeholders.join(",")
         );
         let mut query = sqlx::query(&sql);
@@ -239,7 +239,7 @@ pub async fn expand_alias_candidate(
         declared = ids.clone();
     } else if !resolution.provider_id.is_empty() {
         let rows = sqlx::query(
-            "SELECT id FROM accounts WHERE provider_id = ? AND is_active = 1 ORDER BY weight DESC, id ASC",
+            "SELECT id FROM accounts WHERE provider_id = ? AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY weight DESC, id ASC",
         )
         .bind(&resolution.provider_id)
         .fetch_all(pool)
@@ -1334,7 +1334,7 @@ pub async fn get_account_by_id(
     encryption_secret: &str,
 ) -> anyhow::Result<Option<crate::adapters::Account>> {
     let row = sqlx::query(
-        "SELECT id, alias, provider_id, api_key, base_url, anthropic_base_url, is_active, weight, openai_compatible, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, balance_auth, codex_auth_json, dots_auth_json, category FROM accounts WHERE id = ? AND is_active = 1",
+        "SELECT id, alias, provider_id, api_key, base_url, anthropic_base_url, is_active, weight, openai_compatible, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, balance_auth, codex_auth_json, category FROM accounts WHERE id = ? AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free')",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1372,7 +1372,6 @@ pub async fn get_account_by_id(
         balance_provider: row.try_get::<Option<String>, _>("balance_provider").ok().flatten().unwrap_or_default(),
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
-                dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
         category,
     }))
 }

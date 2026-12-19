@@ -333,9 +333,8 @@
     "categoryOptions": {
       "custom": "Custom",
       "codex": "Codex",
-      "zen": "Zen",
-      "gemini-pro": "Antigravity",
-      "dots": "Dot"
+      "zen": "Zen (paid only)",
+      "gemini-pro": "Antigravity"
     },
     "codexConfigured": "signed in",
     "codexNotConfigured": "Codex sign-in required",

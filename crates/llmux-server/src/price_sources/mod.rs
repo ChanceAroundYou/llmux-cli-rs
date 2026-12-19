@@ -194,8 +194,8 @@ pub fn is_known_free(model_id: &str) -> bool {
 
 /// 全量刷新：按账号判定来源 → 每来源抓一次 → 匹配本地模型名 → 写 `upstream_prices`。
 pub async fn refresh_all(pool: &SqlitePool) -> Result<RefreshReport> {
-    let accounts: Vec<(i64, String, Option<String>)> =
-        sqlx::query_as("SELECT id, alias, base_url FROM accounts")
+    let accounts: Vec<(i64, String, Option<String>, String)> =
+        sqlx::query_as("SELECT id, alias, base_url, COALESCE(category,'') FROM accounts WHERE COALESCE(category,'') NOT IN ('dots','zen_free','zen-free')")
             .fetch_all(pool)
             .await
             .context("列出账号")?;
@@ -207,9 +207,9 @@ pub async fn refresh_all(pool: &SqlitePool) -> Result<RefreshReport> {
     let mut cache: HashMap<Source, Vec<FetchedPrice>> = HashMap::new();
     let mut last_row_count: HashMap<Source, usize> = HashMap::new();
 
-    for (id, alias, base_url) in accounts {
+    for (id, alias, base_url, category) in accounts {
         let src = source_for(base_url.as_deref().unwrap_or(""), &alias);
-        let locals: Vec<String> = sqlx::query_scalar(
+        let mut locals: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT model FROM usage_logs
              WHERE account_id = ? AND is_test = 0 AND model IS NOT NULL AND model != ''",
         )
@@ -217,6 +217,8 @@ pub async fn refresh_all(pool: &SqlitePool) -> Result<RefreshReport> {
         .fetch_all(pool)
         .await
         .context("列出账号下的模型")?;
+        let policy = llmux_core::adapters::Retirement::classify(&category, [base_url.as_deref()]);
+        locals.retain(|model| !policy.rejects(model));
         if locals.is_empty() {
             continue;
         }

@@ -48,8 +48,8 @@ async fn models_inner(state: AppState, headers: HeaderMap, prefix_ids: bool) -> 
     let is_anthropic =
         headers.contains_key("x-api-key") || headers.contains_key("anthropic-version");
 
-    let alias_rows: Vec<(String, Option<String>)> = match sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT alias, target_model FROM model_aliases",
+    let alias_rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = match sqlx::query_as(
+        "SELECT alias, target_model, provider_id, account_ids FROM model_aliases",
     )
     .fetch_all(&state.pool)
     .await
@@ -84,15 +84,34 @@ async fn models_inner(state: AppState, headers: HeaderMap, prefix_ids: bool) -> 
                 .unwrap_or_default();
         rows.into_iter().collect()
     };
-    let account_alias_ids: Vec<(i64, String)> = sqlx::query_as("SELECT id, alias FROM accounts")
-        .fetch_all(&state.pool)
-        .await
-        .unwrap_or_default();
-    let alias_account_ids: std::collections::HashMap<String, i64> = account_alias_ids
-        .iter()
-        .map(|(id, a)| (a.clone(), *id))
-        .collect();
-    let mut alias_rows_with_agg = alias_rows;    // `context_length` 报**配置的主候选**（candidates[0]）的窗口，而不是运行时
+    let Ok(targets) = crate::routes::models::RetiredTargets::load(&state.pool).await else {
+        return middleware::send_error("Cannot check account categories", "server_error",
+            StatusCode::INTERNAL_SERVER_ERROR, is_anthropic);
+    };
+    let mut hidden = std::collections::HashSet::new();
+    let mut redirects = std::collections::HashMap::<String, Vec<String>>::new();
+    let mut alias_rows_with_agg = Vec::new();
+    for (alias, target, provider, raw) in alias_rows {
+        let model = target.as_deref().unwrap_or_default();
+        let ids: Vec<i64> = raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let provider = provider.as_deref().unwrap_or_default();
+        if ids.is_empty() && provider.is_empty() {
+            redirects.entry(model.to_owned()).or_default().push(alias.clone());
+        }
+        let retired = if ids.is_empty() {
+            targets.provider_retired(provider, model)
+        } else {
+            ids.iter().all(|id| targets.contains(*id, model))
+        };
+        if retired { hidden.insert(alias.clone()); }
+        let disabled_here = if ids.is_empty() {
+            targets.aliases.get(&alias).is_some_and(|id| disabled.contains(&(*id, model.to_owned())))
+        } else {
+            ids.iter().any(|id| disabled.contains(&(*id, model.to_owned())))
+        };
+        if !disabled_here { alias_rows_with_agg.push((alias, target)); }
+    }
+    // `context_length` 报**配置的主候选**（candidates[0]）的窗口，而不是运行时
     // 临时迁移到的那个。
     //
     // 为什么不用 `active_map`（曾经如此）：激活下标是**健康度驱动的临时切换**。
@@ -105,28 +124,20 @@ async fn models_inner(state: AppState, headers: HeaderMap, prefix_ids: bool) -> 
     // 临时故障转移而跳变。消费方（hermes 等按 OpenRouter 约定读该字段的客户端）
     // 据此压缩，压到主候选装得下的尺寸，主候选就能持续服务。
     for (alias, candidates) in agg_rows {
-        let target = llmux_core::aggregate::parse_candidates(&candidates)
-            .ok()
-            .and_then(|v| v.first().map(|c| c.model.clone()))
-            .unwrap_or_default();
-        alias_rows_with_agg.push((alias, Some(target)));
+        let Ok(candidates) = llmux_core::aggregate::parse_candidates(&candidates) else { continue };
+        if let Some(c) = candidates.into_iter().find(|c| !targets.contains(c.account_id, &c.model)) {
+            alias_rows_with_agg.push((alias, Some(c.model)));
+        } else {
+            hidden.insert(alias);
+        }
     }
-
-    // 原生别名（上面只取了 alias + target_model）再补一份 account_ids JSON
-    let alias_account_ids_map: std::collections::HashMap<String, Vec<i64>> =
-        sqlx::query_as::<_, (String, Option<String>)>("SELECT alias, account_ids FROM model_aliases")
-            .fetch_all(&state.pool)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(a, ids)| {
-                let parsed: Vec<i64> = ids
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
-                (a, parsed)
-            })
-            .collect();
+    // Propagate retirement only through pure redirects; each edge is visited once.
+    let mut pending: Vec<_> = hidden.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        for alias in redirects.remove(&name).unwrap_or_default() {
+            if hidden.insert(alias.clone()) { pending.push(alias); }
+        }
+    }
 
     // Serve a single envelope that satisfies both the Anthropic and the OpenAI
     // model-list contracts. Request headers are not a reliable discriminator:
@@ -142,20 +153,7 @@ async fn models_inner(state: AppState, headers: HeaderMap, prefix_ids: bool) -> 
         .as_secs();
     let data: Vec<Value> = alias_rows_with_agg
         .iter()
-        .filter(|(alias, target)| {
-            let ids = alias_account_ids_map.get(alias.as_str());
-            let target = target.as_deref().unwrap_or("");
-            if target.is_empty() {
-                return true;
-            }
-            let Some(ids) = ids else { return true };
-            if ids.is_empty() {
-                // provider_id 别名对准的账户只有一个
-                let Some(a) = alias_account_ids.get(alias.as_str()) else { return true };
-                return !disabled.contains(&(*a, target.to_string()));
-            }
-            !ids.iter().any(|id| disabled.contains(&(*id, target.to_string())))
-        })
+        .filter(|(alias, _)| !hidden.contains(alias))
         .map(|(alias, target)| {
             let id = if prefix_ids {
                 advertised_id(alias)

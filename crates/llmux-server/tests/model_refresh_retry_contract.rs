@@ -226,3 +226,25 @@ async fn disabled_toggle_updates_fresh_snapshot_without_upstream_fetch() {
         assert_eq!(body.contains("\"disabled\":true"), disabled, "{body}");
     }
 }
+
+#[tokio::test]
+async fn retired_accounts_and_zen_free_are_not_refreshed_or_replayed() {
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    let cookie = login(&app).await;
+    let id = create_account(&app, &cookie, "legacy").await;
+    seed_cache(&state, id, "legacy", now_secs() - 3600, Some("old error")).await;
+    for category in ["dots", "zen_free", "zen-free"] {
+        sqlx::query("UPDATE accounts SET category=? WHERE id=?").bind(category).bind(id)
+            .execute(&state.pool).await.unwrap();
+        let body = read_stream(&app, &cookie, id).await;
+        assert!(!body.contains("legacy") && !body.contains("event: account"), "{body}");
+    }
+    sqlx::query("UPDATE accounts SET category='zen' WHERE id=?").bind(id)
+        .execute(&state.pool).await.unwrap();
+    sqlx::query("UPDATE account_model_cache SET error=NULL, updated_at=?, models_json=? WHERE account_id=?")
+        .bind(now_secs()).bind(json!([{"id":"example-free"},{"id":"example-paid"}]).to_string()).bind(id)
+        .execute(&state.pool).await.unwrap();
+    let body = read_stream(&app, &cookie, id).await;
+    assert!(body.contains("example-paid") && !body.contains("example-free"), "{body}");
+}

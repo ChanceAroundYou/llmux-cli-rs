@@ -654,7 +654,6 @@ mod tests {
             balance_provider: "codex".into(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
-            dots_auth_json: String::new(),
             category: category.into(),
         }
     }

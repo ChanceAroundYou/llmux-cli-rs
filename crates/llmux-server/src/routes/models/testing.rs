@@ -167,7 +167,6 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
-            dots_auth_json: String::new(),
             category: "custom".into(),
         }
     }
@@ -696,7 +695,7 @@ pub async fn start_test_queue(
             // 若前端已指定 accountId，直接定向到该账户，避免同名模型串到 provider 的首账户
             let targeted_accounts: Option<Vec<llmux_core::adapters::Account>> = if let Some(acc_id) = account_id_override {
                 match sqlx::query(&format!(
-                    "SELECT {} FROM accounts WHERE id = ? AND is_active = 1",
+                    "SELECT {} FROM accounts WHERE id = ? AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free')",
                     llmux_core::adapters::ACCOUNT_COLUMNS
                 ))
                 .bind(acc_id)
@@ -728,7 +727,6 @@ pub async fn start_test_queue(
                                 balance_provider: row.try_get::<Option<String>, _>("balance_provider").ok().flatten().unwrap_or_default(),
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
-                dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
                 category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
                             }])
                             }
@@ -768,7 +766,7 @@ pub async fn start_test_queue(
             } else if let Ok(acs) = get_active_accounts(&pool, Some(effective_provider), &master_key).await {
                 acs
             } else { vec![] };
-            if let Some(account) = accounts_for_test.first() {
+            if let Some(account) = accounts_for_test.iter().find(|a| !llmux_core::adapters::retired_model(a, model_name)) {
                         // 未定向条目在这里才解析出账户 —— 补一次冷却判断
                         // （定向的那批已在循环开头拦过）。
                         if account_id_override.is_none()
@@ -929,7 +927,7 @@ pub async fn test_model(
     let accounts = if let Some(acc_id) = account_id_override {
         // Directly fetch the specified account
         match sqlx::query(&format!(
-            "SELECT {} FROM accounts WHERE id = ? AND is_active = 1",
+            "SELECT {} FROM accounts WHERE id = ? AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free')",
             llmux_core::adapters::ACCOUNT_COLUMNS
         ))
         .bind(acc_id)
@@ -963,7 +961,6 @@ pub async fn test_model(
                                 balance_provider: row.try_get::<Option<String>, _>("balance_provider").ok().flatten().unwrap_or_default(),
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
-                dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
                 category: row.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_default(),
                     }]
                     }
@@ -991,7 +988,7 @@ pub async fn test_model(
         }
     };
 
-    let Some(account) = accounts.first() else {
+    let Some(account) = accounts.iter().find(|a| !llmux_core::adapters::retired_model(a, model_name)) else {
         return Json(json!({
             "success": false,
             "error": format!("No active account found for provider {}", effective_provider)

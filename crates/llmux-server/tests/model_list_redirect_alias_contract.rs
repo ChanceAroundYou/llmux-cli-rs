@@ -155,3 +155,24 @@ async fn an_alias_bound_by_account_ids_is_still_listed() {
         "按 account_ids 绑定的别名是真实模型，不能消失: {body}"
     );
 }
+
+#[tokio::test]
+async fn legacy_aliases_cannot_reintroduce_retired_models_into_persistent_catalog() {
+    let state = llmux_server::test_state().await;
+    for (id, category, model) in [(9001, "dots", "legacy-dot"), (9002, "zen", "legacy-free"),
+                                   (9003, "custom", "local-free"), (9004, "zen", "paid")] {
+        seed_account_with_cache(&state, id, model, model).await;
+        sqlx::query("UPDATE accounts SET category=? WHERE id=?").bind(category).bind(id)
+            .execute(&state.pool).await.unwrap();
+        sqlx::query("INSERT INTO model_aliases (alias, target_model, account_ids) VALUES (?, ?, ?)")
+            .bind(model).bind(model).bind(json!([id]).to_string()).execute(&state.pool).await.unwrap();
+    }
+    let app = llmux_server::app(state);
+    let cookie = login(&app).await;
+    let body = get_available(&app, &cookie).await;
+    let models = body["data"].as_array().unwrap();
+    for (model, expected) in [("legacy-dot", false), ("legacy-free", false),
+                              ("local-free", true), ("paid", true)] {
+        assert_eq!(models.iter().any(|m| m["id"] == model), expected, "{body}");
+    }
+}
