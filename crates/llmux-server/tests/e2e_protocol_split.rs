@@ -2272,3 +2272,61 @@ async fn retired_routes_are_hidden_and_mixed_routes_use_paid_backup() {
         if alias == "mixed" { assert!(raw.contains("A-chat"), "{raw}"); }
     }
 }
+
+#[tokio::test]
+async fn boundary_restricted_key_discovery_and_execution() {
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name,key,allowed_models) VALUES ('test','limited',?)")
+        .bind(json!(["visible"]).to_string()).execute(&state.pool).await.unwrap();
+    sqlx::query("INSERT INTO model_aliases (alias,target_model,provider_id) VALUES ('visible','m','local'),('private','m','local')")
+        .execute(&state.pool).await.unwrap();
+    let mut failures = Vec::new();
+    for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/v1beta/models/private:generateContent"] {
+        let (code, _, _) = v1_post(app.clone(), "limited", path,
+            json!({"model":"private","messages":[{"role":"user","content":"test"}],"input":"test","max_tokens":8})).await;
+        if code != StatusCode::UNAUTHORIZED { failures.push((path,code)); }
+    }
+    let req = Request::builder().uri("/v1/models").header(header::AUTHORIZATION, "Bearer limited").body(Body::empty()).unwrap();
+    let res = llmux_server::test_request(app, req).await;
+    let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let ids: Vec<_> = body["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!((failures,ids), (vec![],vec!["visible"]));
+}
+
+#[tokio::test]
+async fn boundary_mock_receives_only_authorized_live_requests() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let mock = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        // Account creation refreshes the model list independently of inference.
+        if uri.path() != "/models" { count.fetch_add(1, Ordering::SeqCst); }
+        async { axum::Json(chat_completion_body("sent")) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    let cookie = login(app.clone()).await;
+    let id = create_test_account(app.clone(), &cookie, json!({"alias":"mock-zen", "provider_id":"openai",
+        "category":"zen", "api_key":"mock", "base_url":base, "chat_endpoint":base,
+        "messages_endpoint":base, "default_protocol":"chat", "skip_validation":true})).await;
+    sqlx::query("INSERT INTO api_keys (name,key,allowed_models) VALUES ('test','limited',?)")
+        .bind(json!(["visible","old"]).to_string()).execute(&state.pool).await.unwrap();
+    for (alias, model) in [("private","paid"),("visible","paid"),("old","test-free")] {
+        sqlx::query("INSERT INTO model_aliases (alias,target_model,account_ids) VALUES (?,?,?)")
+            .bind(alias).bind(model).bind(json!([id]).to_string()).execute(&state.pool).await.unwrap();
+    }
+    for path in ["/v1/chat/completions","/v1/responses","/v1/messages","/v1/messages/count_tokens","/v1beta/models/private:generateContent"] {
+        let (code,_,_) = v1_post(app.clone(), "limited", path, json!({"model":"private","messages":[],"input":"test"})).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (code,_,_) = v1_post(app.clone(), "limited", "/v1beta/models/old:generateContent", json!({"contents":[]})).await;
+    assert!(!code.is_success());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let (code,_,_) = v1_post(app, "limited", "/v1/chat/completions", json!({"model":"visible","messages":[{"role":"user","content":"ok"}]})).await;
+    assert_eq!(code,StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

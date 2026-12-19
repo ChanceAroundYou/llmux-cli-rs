@@ -14,3 +14,5 @@ pub use gemini::gemini;
 pub use models::models;
 pub use models::models_for_desktop;
 pub use openai::{chat_completions, responses};
+
+mod eligibility;

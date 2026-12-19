@@ -1225,18 +1225,6 @@ pub fn spawn_log_usage_ip(
     attribution: UsageAttribution,
 ) {
     let account = account.clone();
-    if !success {
-        if let Some(ref b) = request_body {
-            let snippet: String = b.chars().take(2000).collect();
-            tracing::warn!(
-                "📦 failed request snippet model={} account={} body_len={} snippet={}",
-                model,
-                account.alias,
-                b.len(),
-                snippet.chars().take(2000).collect::<String>()
-            );
-        }
-    }
     // DB 不再存 body：完整 body 仅在文件日志 (LLMUX_BODY_DUMP=1 时 dump)。
     // 详情页按需从本地日志读取。
     let request_body: Option<String> = None;

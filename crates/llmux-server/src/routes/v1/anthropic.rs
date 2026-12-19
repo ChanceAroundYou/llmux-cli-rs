@@ -47,26 +47,6 @@ pub async fn messages(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
-    let parsed = serde_json::from_slice::<Value>(&raw_body).ok();
-    let requested_model = parsed
-        .as_ref()
-        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
-    let prefix_hashes = parsed.as_ref().map(super::cache_attr::hashes);
-    super::helpers::with_usage_attribution(
-        requested_model.as_deref(),
-        prefix_hashes,
-        messages_inner(Extension(state), Extension(auth), axum::extract::OriginalUri(uri), headers, raw_body),
-    )
-    .await
-}
-
-async fn messages_inner(
-    Extension(state): Extension<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    headers: HeaderMap,
-    raw_body: Bytes,
-) -> Response {
     let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(body) => body,
         Err(error) => {
@@ -78,6 +58,28 @@ async fn messages_inner(
             );
         }
     };
+    let requested_model = body.get("model").and_then(Value::as_str);
+    if let Some(error) = super::eligibility::deny(&state.pool, &auth, requested_model.unwrap_or_default(), true).await {
+        return error;
+    }
+    let prefix_hashes = Some(super::cache_attr::hashes(&body));
+    let requested_model = requested_model.map(str::to_owned);
+    super::helpers::with_usage_attribution(
+        requested_model.as_deref(),
+        prefix_hashes,
+        messages_inner(Extension(state), Extension(auth), axum::extract::OriginalUri(uri), headers, raw_body, body),
+    )
+    .await
+}
+
+async fn messages_inner(
+    Extension(state): Extension<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: HeaderMap,
+    raw_body: Bytes,
+    body: Value,
+) -> Response {
     let mut body = super::media::prepare(body).await;
     // Messages ingress 同样可能带畸形 `tool_calls: []` / 字符串化的
     // `reasoning_details`（ingress==target 时走 Passthrough 原样转发）。
@@ -134,17 +136,6 @@ async fn messages_inner(
         .get("anthropic-beta")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-
-    // Check allowed_models
-    if !middleware::is_model_allowed(&auth.allowed_models, &model_name)
-    {
-        return middleware::send_error(
-            &format!("Model '{}' is not allowed for this API key", model_name),
-            "permission_error",
-            StatusCode::UNAUTHORIZED,
-            is_anthropic,
-        );
-    }
 
     let streaming = body["stream"].as_bool().unwrap_or(false);
 
@@ -623,9 +614,13 @@ async fn messages_inner(
 /// display and compaction thresholds, and the request must never hard-fail.
 pub async fn count_tokens(
     Extension(state): Extension<AppState>,
+    Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(error) = super::eligibility::deny(&state.pool, &auth, body["model"].as_str().unwrap_or_default(), true).await {
+        return error;
+    }
     let body = super::media::prepare(body).await;
     let raw_model = body["model"].as_str().unwrap_or_default();
     let model_name = dispatcher::sanitize_model_name(raw_model);

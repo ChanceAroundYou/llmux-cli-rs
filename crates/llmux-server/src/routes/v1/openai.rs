@@ -233,6 +233,9 @@ pub async fn chat_completions(
     Json(body): Json<Value>,
 ) -> Response {
     let requested_model = body.get("model").and_then(Value::as_str).map(str::to_string);
+    if let Some(error) = super::eligibility::deny(&state.pool, &auth, requested_model.as_deref().unwrap_or_default(), false).await {
+        return error;
+    }
     super::helpers::with_usage_attribution(
         requested_model.as_deref(),
         None,
@@ -285,6 +288,9 @@ pub async fn responses(
     Json(body): Json<Value>,
 ) -> Response {
     let requested_model = body.get("model").and_then(Value::as_str).map(str::to_string);
+    if let Some(error) = super::eligibility::deny(&state.pool, &auth, requested_model.as_deref().unwrap_or_default(), false).await {
+        return error;
+    }
     super::helpers::with_usage_attribution(
         requested_model.as_deref(),
         None,
@@ -1409,14 +1415,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let len = agg.candidates.len();
     let alias = agg.alias.clone();
-    if !middleware::is_model_allowed(&auth.allowed_models, &alias) {
-        return middleware::send_error(
-            &format!("Model '{}' is not allowed for this API key", alias),
-            "permission_error",
-            StatusCode::UNAUTHORIZED,
-            is_anthropic,
-        );
-    }
+
     if len == 0 {
         return middleware::send_error("Aggregate alias has no candidates", "server_error", StatusCode::INTERNAL_SERVER_ERROR, is_anthropic);
     }
@@ -2659,14 +2658,7 @@ async fn openai_dispatch(
         }
     };
 
-    if !middleware::is_model_allowed(&auth.allowed_models, &model_name) {
-        return middleware::send_error(
-            &format!("Model '{}' is not allowed for this API key", model_name),
-            "permission_error",
-            StatusCode::UNAUTHORIZED,
-            is_anthropic,
-        );
-    }
+
 
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 

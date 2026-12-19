@@ -17,8 +17,8 @@ use super::helpers::iso8601_now;
 // /v1/models
 // ---------------------------------------------------------------------------
 
-pub async fn models(Extension(state): Extension<AppState>, headers: HeaderMap) -> Response {
-    models_inner(state, headers, false).await
+pub async fn models(Extension(state): Extension<AppState>, Extension(auth): Extension<crate::middleware::AuthContext>, headers: HeaderMap) -> Response {
+    models_inner(state, auth, headers, false).await
 }
 
 /// Claude Desktop / Claude Code 的 gateway discovery 把 `/v1/models` 拼在它自己的
@@ -27,13 +27,13 @@ pub async fn models(Extension(state): Extension<AppState>, headers: HeaderMap) -
 /// `claude-<alias>`(display_name 仍是原名);其余入口的 `/v1/models` 保持裸别名。
 /// 见 `crate::app::desktop_router` 与 `llmux_core::dispatcher::find_alias`。
 pub async fn models_for_desktop(
-    Extension(state): Extension<AppState>,
+    Extension(state): Extension<AppState>, Extension(auth): Extension<crate::middleware::AuthContext>,
     headers: HeaderMap,
 ) -> Response {
-    models_inner(state, headers, true).await
+    models_inner(state, auth, headers, true).await
 }
 
-async fn models_inner(state: AppState, headers: HeaderMap, prefix_ids: bool) -> Response {
+async fn models_inner(state: AppState, auth: crate::middleware::AuthContext, headers: HeaderMap, prefix_ids: bool) -> Response {
     // One line per discovery call: clients disagree about which headers they
     // send, so record what we actually saw when a picker shows no models.
     tracing::info!(
@@ -151,9 +151,11 @@ async fn models_inner(state: AppState, headers: HeaderMap, prefix_ids: bool) -> 
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let unrestricted = matches!(auth.allowed_models.as_str(), "*" | "\"*\"");
+    let grants = serde_json::from_str::<std::collections::HashSet<String>>(&auth.allowed_models).unwrap_or_default();
     let data: Vec<Value> = alias_rows_with_agg
         .iter()
-        .filter(|(alias, _)| !hidden.contains(alias))
+        .filter(|(alias, _)| !hidden.contains(alias) && (unrestricted || grants.contains(alias)))
         .map(|(alias, target)| {
             let id = if prefix_ids {
                 advertised_id(alias)

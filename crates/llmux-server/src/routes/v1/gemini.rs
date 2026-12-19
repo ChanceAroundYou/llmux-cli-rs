@@ -77,14 +77,8 @@ async fn gemini_inner(
         );
     }
 
-    // Check allowed_models
-    if !middleware::is_model_allowed(&auth.allowed_models, &model_name) {
-        return middleware::send_error(
-            &format!("Model '{}' is not allowed for this API key", model_name),
-            "permission_error",
-            StatusCode::UNAUTHORIZED,
-            false,
-        );
+    if let Some(error) = super::eligibility::deny(&state.pool, &auth, &model_name, false).await {
+        return error;
     }
 
     // Resolve model alias
@@ -152,6 +146,7 @@ async fn gemini_inner(
     let mut failed_candidates = 0usize;
 
     for account_ref in &ordered_accounts {
+        if llmux_core::adapters::retired_model(account_ref, &model_resolution.target_model) { continue; }
         let mut account = if llmux_core::adapters::is_gemini_pro(account_ref) {
             // 空闲账户 token 到期不能自我锁死：每次真实请求前刷新一次。
             llmux_core::gemini_auth::ensure_fresh(&state.pool, account_ref, &state.master_key).await
