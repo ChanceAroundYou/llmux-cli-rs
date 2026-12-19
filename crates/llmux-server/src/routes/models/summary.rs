@@ -61,7 +61,7 @@ async fn fetch_aggregate_aliases(state: &AppState) -> anyhow::Result<Value> {
 
 async fn fetch_accounts_light(state: &AppState) -> anyhow::Result<Value> {
     let rows = sqlx::query(
-        "SELECT id, alias, provider_id, base_url, anthropic_base_url, is_active, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol FROM accounts ORDER BY id DESC",
+        "SELECT id, alias, provider_id, category, base_url, anthropic_base_url, is_active, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol FROM accounts ORDER BY id DESC",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -72,6 +72,7 @@ async fn fetch_accounts_light(state: &AppState) -> anyhow::Result<Value> {
                 "id": r.try_get::<i64, _>("id").unwrap_or_default(),
                 "alias": r.try_get::<String, _>("alias").unwrap_or_default(),
                 "provider_id": r.try_get::<String, _>("provider_id").unwrap_or_default(),
+                "category": r.try_get::<String, _>("category").unwrap_or_default(),
                 "base_url": r.try_get::<Option<String>, _>("base_url").unwrap_or_default(),
                 "anthropic_base_url": r.try_get::<Option<String>, _>("anthropic_base_url").unwrap_or_default(),
                 "is_active": r.try_get::<i64, _>("is_active").unwrap_or_default(),
@@ -86,20 +87,22 @@ async fn fetch_accounts_light(state: &AppState) -> anyhow::Result<Value> {
 }
 
 async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
-    // 流量侧模型名经 `TRAFFIC_CTE` 折回展示名（gemini-pro 的 effort 变体 → 家族名），
-    // 与 models/health 同一口径。
+    // 流量侧模型名折回展示名（gemini-pro 的 effort 变体 → 家族名），
+    // 与 models/health 同一口径；只聚合最新 id，不物化全历史。
     let query = format!(
-        "WITH {TRAFFIC_CTE} \
+        "WITH {LATEST_TRAFFIC_CTE} \
          SELECT k.account_id, a.provider_id, k.model, a.limits_cache, a.limits_cache_updated_at, a.alias AS account_name, \
                 t.timestamp AS traffic_at, t.success AS traffic_ok, t.latency_ms AS traffic_latency, t.error_message AS traffic_err \
          FROM ( \
-           SELECT account_id, model FROM traffic \
+           SELECT account_id, model FROM latest_traffic \
            UNION \
            SELECT account_id, model FROM model_test_results \
          ) k \
          JOIN accounts a ON a.id = k.account_id \
-         LEFT JOIN traffic t ON t.id = (SELECT id FROM traffic WHERE account_id = k.account_id AND model = k.model ORDER BY id DESC LIMIT 1)",
-        TRAFFIC_CTE = super::TRAFFIC_CTE,
+         LEFT JOIN latest_traffic lt ON lt.account_id = k.account_id AND lt.model = k.model \
+         LEFT JOIN usage_logs t ON t.id = lt.id \
+         ORDER BY k.account_id, k.model",
+        LATEST_TRAFFIC_CTE = super::LATEST_TRAFFIC_CTE,
     );
     let rows = sqlx::query(&query)
         .fetch_all(&state.pool)

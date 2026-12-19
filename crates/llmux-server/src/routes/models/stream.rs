@@ -10,7 +10,7 @@ use sqlx::Row;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use llmux_core::dispatcher::{get_active_accounts, resolve_provider_type};
+use llmux_core::dispatcher::{get_accounts_by_ids, resolve_provider_type};
 
 use crate::app::AppState;
 use super::available::fetch_provider_models;
@@ -39,7 +39,54 @@ pub async fn stream_available_models(
         let _ = tx.send(Ok(format!("event: snapshot\ndata: {}\n\n", snap_payload))).await;
 
         // 2) resolve accounts to refresh
-        let accounts = match get_active_accounts(&state_task.pool, None, &state_task.master_key).await {
+        // 先只读 active id（不解密 API key），把 ?accounts= 过滤和缓存新鲜度都算完，
+        // 再用 get_accounts_by_ids 加载真正要刷新的那几个账户。
+        let active_ids: Vec<i64> = match sqlx::query(
+            "SELECT id FROM accounts WHERE is_active = 1 ORDER BY weight DESC, id ASC",
+        )
+        .fetch_all(&state_task.pool)
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|r| r.try_get::<i64, _>("id").ok())
+                .collect(),
+            Err(e) => {
+                tracing::error!("stream: list accounts failed: {e}");
+                let _ = tx.send(Ok(format!("event: error\ndata: {}\n\n", json!({"error": e.to_string()})))).await;
+                let _ = tx.send(Ok("event: done\ndata: {\"total\":0}\n\n".to_string())).await;
+                return;
+            }
+        };
+        let now = now_secs();
+        let cached_map: std::collections::HashMap<i64, (i64, Option<String>)> = if force {
+            std::collections::HashMap::new()
+        } else {
+            let rows = sqlx::query("SELECT account_id, updated_at, error FROM account_model_cache")
+                .fetch_all(&state_task.pool)
+                .await
+                .unwrap_or_default();
+            rows.into_iter()
+                .map(|r| {
+                    let id: i64 = r.try_get("account_id").unwrap_or(0);
+                    let ts: i64 = r.try_get("updated_at").unwrap_or(0);
+                    let err: Option<String> = r.try_get("error").unwrap_or(None);
+                    (id, (ts, err))
+                })
+                .collect()
+        };
+        let target_ids = select_refresh_target_ids(
+            &active_ids,
+            filter_ids.as_ref(),
+            &cached_map,
+            force,
+            now,
+        );
+        if !force && target_ids.is_empty() {
+            let _ = tx.send(Ok(format!("event: done\ndata: {}\n\n", json!({"total": 0, "skipped": true})))).await;
+            return;
+        }
+        let accounts = match get_accounts_by_ids(&state_task.pool, &target_ids, &state_task.master_key).await {
             Ok(a) => a,
             Err(e) => {
                 tracing::error!("stream: list accounts failed: {e}");
@@ -48,97 +95,13 @@ pub async fn stream_available_models(
                 return;
             }
         };
-        let mut targets: Vec<_> = accounts.into_iter().filter(|a| {
-            if let Some(ref set) = filter_ids { set.contains(&(a.id as i64)) } else { true }
-        }).collect();
-
-        if !force {
-            // only refresh stale/missing entries (TTL 24h; 失败的行按 5 分钟短退避)
-            let now = now_secs();
-            // build map of cached updated_at + error
-            let cached_map: std::collections::HashMap<i64, (i64, Option<String>)> = {
-                let rows = sqlx::query("SELECT account_id, updated_at, error FROM account_model_cache")
-                    .fetch_all(&state_task.pool).await.unwrap_or_default();
-                rows.into_iter().map(|r| {
-                    let id: i64 = r.try_get("account_id").unwrap_or(0);
-                    let ts: i64 = r.try_get("updated_at").unwrap_or(0);
-                    let err: Option<String> = r.try_get("error").unwrap_or(None);
-                    (id, (ts, err))
-                }).collect()
-            };
-            targets.retain(|a| {
-                let (ts, err) = cached_map.get(&(a.id as i64)).cloned().unwrap_or((0, None));
-                // 失败也写了 updated_at=now，只看时间戳会把「刚失败」当成「刚成功」，
-                // 于是账户被自己的占位卡锁住 24 小时。判据收在 `cache_needs_refresh`。
-                super::available::cache_needs_refresh(ts, err.as_deref(), now)
-            });
-            if targets.is_empty() {
-                let _ = tx.send(Ok(format!("event: done\ndata: {}\n\n", json!({"total": 0, "skipped": true})))).await;
-                return;
-            }
+        if !force && accounts.is_empty() {
+            let _ = tx.send(Ok(format!("event: done\ndata: {}\n\n", json!({"total": 0, "skipped": true})))).await;
+            return;
         }
 
-        // 3) fetch per account with limited concurrency (4)
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-        let mut pending: futures_util::stream::FuturesUnordered<_> = futures_util::stream::FuturesUnordered::new();
-        for account in targets {
-            let state_c = state_task.clone();
-            let tx_c = tx.clone();
-            let sem_c = sem.clone();
-            pending.push(async move {
-                let _permit = sem_c.acquire().await.unwrap();
-                let provider_type = resolve_provider_type(None, &account.provider_id);
-                let (mut models, fetch_error) =
-                    fetch_provider_models(&state_c.pool, &account, &provider_type, &state_c.master_key).await;
-                let now = now_secs();
-                // ensure owned_by and handle empty -> placeholder
-                let payload_models: Vec<Value>;
-                if models.is_empty() {
-                    let mut ph = json!({
-                        "id": super::available::placeholder_id(&account.alias),
-                        "name": account.alias,
-                        "object": "model",
-                        "created": 0,
-                        "owned_by": account.alias,
-                    });
-                    if let Some(ref e) = fetch_error { ph["error"] = json!(e); }
-                    payload_models = vec![ph.clone()];
-                    // persist placeholder as single-item array so snapshot can reconstruct
-                    let j = serde_json::to_string(&payload_models).unwrap_or_else(|_| "[]".into());
-                    let _ = sqlx::query("INSERT OR REPLACE INTO account_model_cache (account_id, alias, models_json, error, updated_at) VALUES (?, ?, ?, ?, ?)")
-                        .bind(account.id as i64).bind(&account.alias).bind(&j).bind(&fetch_error).bind(now)
-                        .execute(&state_c.pool).await;
-                } else {
-                    for m in &mut models {
-                        if let Value::Object(obj) = m { obj.insert("owned_by".to_string(), json!(account.alias)); }
-                    }
-                    // 禁用的模型留在列表里（前端灰卡显示），但打上 disabled 标记
-                    super::available::mark_disabled(&mut models, account.id as i64, &state_c.pool).await;
-                    payload_models = models.clone();
-                    let j = serde_json::to_string(&payload_models).unwrap_or_else(|_| "[]".into());
-                    let _ = sqlx::query("INSERT OR REPLACE INTO account_model_cache (account_id, alias, models_json, error, updated_at) VALUES (?, ?, ?, ?, ?)")
-                        .bind(account.id as i64).bind(&account.alias).bind(&j).bind(&fetch_error).bind(now)
-                        .execute(&state_c.pool).await;
-                }
-                // also refresh in-memory cache for v1/models compatibility (best-effort)
-                {
-                    let snapshot = load_snapshot(&state_c.pool).await.0;
-                    if let Ok(mut c) = state_c.models_cache.lock() {
-                        let now2 = now_secs();
-                        *c = Some(crate::app::ModelsCache { data: snapshot, created_at: now2, refreshing: false });
-                    }
-                }
-                let frame = json!({
-                    "account_id": account.id,
-                    "alias": account.alias,
-                    "models": payload_models,
-                    "error": fetch_error,
-                    "updated_at": now,
-                });
-                let _ = tx_c.send(Ok(format!("event: account\ndata: {}\n\n", frame))).await;
-            });
-        }
-        while pending.next().await.is_some() {}
+        // 3) fetch per account with limited concurrency (4); 整批结束只刷一次全局缓存
+        run_account_refreshes(state_task.clone(), accounts, tx.clone()).await;
         let _ = tx.send(Ok("event: done\ndata: {\"total\":1}\n\n".to_string())).await;
     });
 
@@ -149,6 +112,114 @@ pub async fn stream_available_models(
     headers.insert("cache-control", HeaderValue::from_static("no-cache"));
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     (headers, body).into_response()
+}
+
+/// 先按 `?accounts=` 过滤，再按缓存新鲜度过滤，并保持 `accounts` 的原始顺序
+/// （weight DESC, id ASC）。这一步只处理 id，避免把注定不会刷新的账户也解密加载。
+fn select_refresh_target_ids(
+    active_ids: &[i64],
+    filter_ids: Option<&std::collections::HashSet<i64>>,
+    cached_map: &std::collections::HashMap<i64, (i64, Option<String>)>,
+    force: bool,
+    now: i64,
+) -> Vec<i64> {
+    active_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            if let Some(set) = filter_ids {
+                if !set.contains(id) {
+                    return false;
+                }
+            }
+            if force {
+                return true;
+            }
+            let (ts, err) = cached_map.get(id).cloned().unwrap_or((0, None));
+            // 失败也写了 updated_at=now，只看时间戳会把「刚失败」当成「刚成功」，
+            // 于是账户被自己的占位卡锁住 24 小时。判据收在 `cache_needs_refresh`。
+            super::available::cache_needs_refresh(ts, err.as_deref(), now)
+        })
+        .collect()
+}
+
+/// 并发抓取这批账户；每完成一个账户立刻发 `account` 增量事件，整批全部结束后
+/// 才重新加载一次数据库快照并刷新内存全局缓存（`models_cache`）。
+async fn run_account_refreshes(
+    state_task: AppState,
+    targets: Vec<llmux_core::adapters::Account>,
+    tx: mpsc::Sender<Result<String, std::convert::Infallible>>,
+) {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let mut pending: futures_util::stream::FuturesUnordered<_> =
+        futures_util::stream::FuturesUnordered::new();
+    for account in targets {
+        let state_c = state_task.clone();
+        let tx_c = tx.clone();
+        let sem_c = sem.clone();
+        pending.push(async move {
+            let _permit = sem_c.acquire().await.unwrap();
+            let provider_type = resolve_provider_type(None, &account.provider_id);
+            let (mut models, fetch_error) =
+                fetch_provider_models(&state_c.pool, &account, &provider_type, &state_c.master_key).await;
+            let now = now_secs();
+            // ensure owned_by and handle empty -> placeholder
+            let payload_models: Vec<Value>;
+            if models.is_empty() {
+                let mut ph = json!({
+                    "id": super::available::placeholder_id(&account.alias),
+                    "name": account.alias,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": account.alias,
+                });
+                if let Some(ref e) = fetch_error {
+                    ph["error"] = json!(e);
+                }
+                payload_models = vec![ph.clone()];
+                // persist placeholder as single-item array so snapshot can reconstruct
+                let j = serde_json::to_string(&payload_models).unwrap_or_else(|_| "[]".into());
+                let _ = sqlx::query("INSERT OR REPLACE INTO account_model_cache (account_id, alias, models_json, error, updated_at) VALUES (?, ?, ?, ?, ?)")
+                    .bind(account.id as i64).bind(&account.alias).bind(&j).bind(&fetch_error).bind(now)
+                    .execute(&state_c.pool).await;
+            } else {
+                for m in &mut models {
+                    if let Value::Object(obj) = m {
+                        obj.insert("owned_by".to_string(), json!(account.alias));
+                    }
+                }
+                // 禁用的模型留在列表里（前端灰卡显示），但打上 disabled 标记
+                super::available::mark_disabled(&mut models, account.id as i64, &state_c.pool).await;
+                payload_models = models.clone();
+                let j = serde_json::to_string(&payload_models).unwrap_or_else(|_| "[]".into());
+                let _ = sqlx::query("INSERT OR REPLACE INTO account_model_cache (account_id, alias, models_json, error, updated_at) VALUES (?, ?, ?, ?, ?)")
+                    .bind(account.id as i64).bind(&account.alias).bind(&j).bind(&fetch_error).bind(now)
+                    .execute(&state_c.pool).await;
+            }
+            let frame = json!({
+                "account_id": account.id,
+                "alias": account.alias,
+                "models": payload_models,
+                "error": fetch_error,
+                "updated_at": now,
+            });
+            let _ = tx_c.send(Ok(format!("event: account\ndata: {}\n\n", frame))).await;
+        });
+    }
+    let mut refreshed_any = false;
+    while pending.next().await.is_some() {
+        refreshed_any = true;
+    }
+    if refreshed_any {
+        let snapshot = load_snapshot(&state_task.pool).await.0;
+        if let Ok(mut c) = state_task.models_cache.lock() {
+            *c = Some(crate::app::ModelsCache {
+                data: snapshot,
+                created_at: now_secs(),
+                refreshing: false,
+            });
+        }
+    }
 }
 
 fn now_secs() -> i64 {
@@ -206,4 +277,164 @@ fn is_stale(per_account: &[Value]) -> bool {
             now,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_account(id: i64, alias: &str, base_url: &str) -> llmux_core::adapters::Account {
+        llmux_core::adapters::Account {
+            id,
+            alias: alias.to_string(),
+            provider_id: "custom".to_string(),
+            api_key: "sk-test".to_string(),
+            base_url: Some(base_url.to_string()),
+            anthropic_base_url: None,
+            is_active: 1,
+            weight: 1,
+            openai_compatible: 0,
+            chat_endpoint: None,
+            responses_endpoint: None,
+            messages_endpoint: None,
+            default_protocol: None,
+            balance_provider: String::new(),
+            balance_auth: String::new(),
+            codex_auth_json: String::new(),
+            dots_auth_json: String::new(),
+            category: "custom".to_string(),
+        }
+    }
+
+    #[test]
+    fn filters_stale_and_filtered_ids_before_loading_accounts() {
+        let now = 1_800_000_000;
+        let active = vec![50, 20, 40, 30, 10];
+        let filter: HashSet<i64> = [20, 40, 30, 99].into_iter().collect();
+        let cached: HashMap<i64, (i64, Option<String>)> = [
+            (20, (now, None)),                                // 刚成功 → 不刷
+            (40, (now - 3600, Some("old boom".into()))),       // 1h 前失败 → 短退避已过，重试
+            (30, (now - 60, Some("fresh boom".into()))),      // 1m 前失败 → 5 分钟退避内，不刷
+            // 10 缺缓存行 → missing，必须刷
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(
+            select_refresh_target_ids(&active, Some(&filter), &cached, false, now),
+            vec![40]
+        );
+        assert_eq!(
+            select_refresh_target_ids(&[10, 20, 30], None, &cached, false, now),
+            vec![10]
+        );
+        // force 跳过新鲜度判断，但仍先按 accounts 过滤并保留原顺序
+        assert_eq!(
+            select_refresh_target_ids(&active, Some(&filter), &cached, true, now),
+            vec![20, 40, 30]
+        );
+    }
+
+    #[tokio::test]
+    async fn emits_each_account_before_refreshing_global_cache_once_per_batch() {
+        let state = crate::app::test_state().await;
+        {
+            let mut c = state.models_cache.lock().unwrap();
+            *c = Some(crate::app::ModelsCache {
+                data: vec![json!("sentinel")],
+                created_at: 42,
+                refreshing: true,
+            });
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = release_rx.await;
+            let body = r#"{"data":[{"id":"slow-model","object":"model"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        sqlx::query(
+            "INSERT INTO accounts (id, alias, provider_id, api_key, is_active, category) \
+             VALUES (101, 'fast', 'custom', 'sk-test', 1, 'custom'), \
+                    (102, 'slow', 'custom', 'sk-test', 1, 'custom')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let fast = test_account(101, "fast", "http://127.0.0.1:9/v1");
+        let slow = test_account(
+            102,
+            "slow",
+            &format!("http://127.0.0.1:{}/v1", addr.port()),
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let state_run = state.clone();
+        let run = tokio::spawn(async move {
+            run_account_refreshes(state_run, vec![fast, slow], tx).await;
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("first account event timed out")
+            .expect("channel closed")
+            .unwrap();
+        assert!(first.contains("event: account"), "{first}");
+        assert!(first.contains("\"alias\":\"fast\""), "{first}");
+        // 慢账户还没完成：全局缓存必须仍是初始哨兵，不能在每个账户完成时就刷新
+        {
+            let c = state.models_cache.lock().unwrap();
+            assert_eq!(
+                c.as_ref().unwrap().data,
+                vec![json!("sentinel")],
+                "per-account completion must not refresh the global models cache"
+            );
+        }
+
+        let _ = release_tx.send(());
+        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("second account event timed out")
+            .expect("channel closed")
+            .unwrap();
+        assert!(second.contains("\"alias\":\"slow\""), "{second}");
+        assert!(second.contains("slow-model"), "{second}");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("channel did not close")
+                .is_none(),
+            "run_account_refreshes should close the stream sender when the batch finishes"
+        );
+        run.await.unwrap();
+        server.await.unwrap();
+
+        // 整批结束只合并刷新一次全局缓存：两账户的模型都在，哨兵已替换
+        let c = state.models_cache.lock().unwrap();
+        let cached = c.as_ref().unwrap();
+        assert_ne!(cached.created_at, 42);
+        let ids: Vec<&str> = cached
+            .data
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(ids.contains(&"slow-model"), "{ids:?}");
+        let fast_placeholder = super::super::available::placeholder_id("fast");
+        assert!(ids.contains(&fast_placeholder.as_str()), "{ids:?}");
+    }
 }

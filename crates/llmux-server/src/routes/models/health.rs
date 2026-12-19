@@ -15,25 +15,24 @@ pub async fn get_models_health(Extension(state): Extension<AppState>) -> Respons
     // limits_cache_updated_at, and account alias/provider from accounts table.
     // 键集合 = 真实流量 ∪ 拨测结果。必须取并集：只拨测过、没被真实调用过的
     // (账户, 模型) 在旧写法（FROM usage_logs）下会整个消失。流量侧的模型名
-    // 经 `TRAFFIC_CTE` 折回模型页展示的名字（gemini-pro 的 effort 变体 → 家族名）。
+    // 经 `LATEST_TRAFFIC_CTE` 折回模型页展示的名字（gemini-pro 的 effort
+    // 变体 → 家族名）；最新 id 直接从聚合结果连回，不物化全历史、不用相关子查询。
     let query = format!(
-        "WITH {TRAFFIC_CTE} \
+        "WITH {LATEST_TRAFFIC_CTE} \
          SELECT k.account_id, k.model, a.provider_id, a.limits_cache, a.limits_cache_updated_at, \
                 a.alias AS account_name, \
                 t.timestamp AS traffic_at, t.success AS traffic_ok, \
                 t.latency_ms AS traffic_latency, t.error_message AS traffic_err \
          FROM ( \
-           SELECT account_id, model FROM traffic \
+           SELECT account_id, model FROM latest_traffic \
            UNION \
            SELECT account_id, model FROM model_test_results \
          ) k \
          JOIN accounts a ON a.id = k.account_id \
-         LEFT JOIN traffic t ON t.id = ( \
-           SELECT id FROM traffic \
-           WHERE account_id = k.account_id AND model = k.model \
-           ORDER BY id DESC LIMIT 1 \
-         )",
-        TRAFFIC_CTE = super::TRAFFIC_CTE,
+         LEFT JOIN latest_traffic lt ON lt.account_id = k.account_id AND lt.model = k.model \
+         LEFT JOIN usage_logs t ON t.id = lt.id \
+         ORDER BY k.account_id, k.model",
+        LATEST_TRAFFIC_CTE = super::LATEST_TRAFFIC_CTE,
     );
     let rows: Vec<SqliteRow> = match sqlx::query(&query)
         .fetch_all(&state.pool)

@@ -43,6 +43,40 @@ pub(crate) const TRAFFIC_CTE: &str = "traffic AS ( \
     FROM usage_logs u JOIN accounts a ON a.id = u.account_id \
   )";
 
+/// 每个 `(account_id, 展示模型名)` 最新一条真实流量的轻量 CTE，供
+/// `models/health` 与 `models/summary` 共用。
+///
+/// 先在覆盖索引 `idx_usage_logs_account_model (account_id, model, id)` 上按原始
+/// `(account_id, model)` 聚合 `MAX(id)`，只返回每个键的 id（不物化全历史行），
+/// 再把 gemini-pro 的 effort 变体折回家族名并在折叠后的键上再取 `MAX(id)`。
+/// 语义与旧的 `TRAFFIC_CTE` + 每个键的相关子查询一致：同一展示名下 id 最大的
+/// usage_logs 行就是「最新记录」。
+pub(crate) const LATEST_TRAFFIC_CTE: &str = "raw_latest AS ( \
+    SELECT account_id, model, MAX(id) AS id \
+    FROM usage_logs \
+    GROUP BY account_id, model \
+  ), \
+  latest_traffic AS ( \
+    SELECT account_id, model, MAX(id) AS id \
+    FROM ( \
+      SELECT g.account_id, \
+             CASE \
+               WHEN a.provider_id = 'gemini-pro' AND g.model NOT LIKE '%-tiered-%' AND g.model LIKE '%-low' \
+                 THEN substr(g.model, 1, length(g.model) - 4) \
+               WHEN a.provider_id = 'gemini-pro' AND g.model NOT LIKE '%-tiered-%' AND g.model LIKE '%-medium' \
+                 THEN substr(g.model, 1, length(g.model) - 7) \
+               WHEN a.provider_id = 'gemini-pro' AND g.model NOT LIKE '%-tiered-%' AND g.model LIKE '%-high' \
+                 THEN substr(g.model, 1, length(g.model) - 5) \
+               WHEN a.provider_id = 'gemini-pro' AND g.model NOT LIKE '%-tiered-%' AND g.model LIKE '%-xhigh' \
+                 THEN substr(g.model, 1, length(g.model) - 6) \
+               ELSE g.model \
+             END AS model, \
+             g.id \
+      FROM raw_latest g JOIN accounts a ON a.id = g.account_id \
+    ) \
+    GROUP BY account_id, model \
+  )";
+
 #[cfg(test)]
 mod traffic_cte_tests {
     use super::TRAFFIC_CTE;
