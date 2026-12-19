@@ -278,8 +278,9 @@ test('aggregate preview starts its path at the stored active candidate and marks
   assert.equal(activeData.locked, false);
   assert.equal(activeData.path[0], 'agg-one');
   assert.equal(activeData.path[1], 'deepseek:model-2');
-  assert.equal(activeData.path[2], 'openai:model-1');
-  assert.equal(activeData.summary, 'agg-one → deepseek:model-2 → openai:model-1');
+  assert.deepEqual(activeData.path, ['agg-one', 'deepseek:model-2']);
+  assert.equal(activeData.summary, 'agg-one → deepseek:model-2');
+  assert.equal(lockedData.path.length, 2, 'locked route only attempts its active candidate');
   const activeRow = activeData.rows.find(r => r.key === 'candidate-1');
   assert.ok(activeRow.badges.includes('Active #2'));
   assert.ok(activeData.issues.some(i => i.code === 'pendingSwitch'));

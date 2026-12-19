@@ -679,9 +679,8 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
     const startIndex = seededActive != null && nonBlankForPath.length > 0
       ? Math.max(0, Math.min(seededActive, nonBlankForPath.length - 1))
       : 0;
-    const orderedForPath = startIndex > 0
-      ? [...nonBlankForPath.slice(startIndex), ...nonBlankForPath.slice(0, startIndex)]
-      : nonBlankForPath;
+    // Dispatch only tries active..last, never earlier degraded candidates.
+    const orderedForPath = nonBlankForPath.slice(startIndex, stored?.locked ? startIndex + 1 : undefined);
     for (const c of orderedForPath) {
       if (c.aggregate_ref != null) path.push(`〔聚合〕${c.aggregate_ref}`);
       else if (c.alias_ref != null) path.push(`〔别名〕${c.alias_ref}`);
