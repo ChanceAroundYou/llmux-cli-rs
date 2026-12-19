@@ -26,6 +26,7 @@ pub mod proxy;
 pub mod reasoning_effort;
 pub mod reasoning_replay;
 pub mod settings;
+pub mod smart_route;
 pub mod streaming;
 pub mod protocol;
 pub mod upstream_api;
