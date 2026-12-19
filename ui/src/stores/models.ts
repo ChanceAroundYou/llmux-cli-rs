@@ -96,7 +96,7 @@ interface ModelsState {
   healthCache: any[] | null;
   queueCache: { isRunning: boolean; current: number; total: number; progress: number; scope?: string } | null;
   error: string | null;
-  fetchModels: (force?: boolean) => Promise<void>;
+  fetchModels: (force?: boolean, signal?: AbortSignal) => Promise<void>;
   streamModels: (force?: boolean) => Promise<void>;
   fetchAliases: () => Promise<void>;
   fetchAggregateAliases: () => Promise<void>;
@@ -104,7 +104,7 @@ interface ModelsState {
   fetchSummary: (signal?: AbortSignal) => Promise<void>;
   addAlias: (alias: string, targetModel: string, providerId?: string, accountIds?: number[], preferredAccountId?: number, confirm?: boolean, upstreamApi?: string, firstByteTimeoutSecs?: number | null, id?: number) => Promise<void>;
   deleteAlias: (id: number) => Promise<void>;
-  saveAggregateAlias: (alias: string, candidates: AggregateCandidateInput[], intervalSecs?: number, confirm?: boolean, upstreamApi?: string, firstByteTimeoutSecs?: number | null, adaptive?: { split: boolean; maxSpillPct: number }) => Promise<string[]>;
+  saveAggregateAlias: (alias: string, candidates: AggregateCandidateInput[], intervalSecs?: number, confirm?: boolean, upstreamApi?: string, firstByteTimeoutSecs?: number | null, adaptive?: { split: boolean; maxSpillPct: number }, id?: number) => Promise<string[]>;
   deleteAggregateAlias: (id: number) => Promise<void>;
   setAggregateActive: (id: number, active: number) => Promise<void>;
   setAggregateLock: (id: number, locked: boolean) => Promise<void>;
@@ -134,11 +134,11 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
   queueCache: null,
   error: null,
 
-  fetchModels: async (force = false) => {
+  fetchModels: async (force = false, signal) => {
     set({ isLoading: true, error: null });
     try {
       const url = force ? '/api/models/available?force=true' : '/api/models/available';
-      const res = await apiFetch(url);
+      const res = await apiFetch(url, { signal });
       if (!res.ok) throw new Error('Failed to fetch available models');
       const json = await res.json();
       const models = Array.isArray(json) ? json : (json.data || []);
@@ -149,9 +149,9 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
           perAccountMeta[p.alias] = { updatedAt: p.updated_at ?? 0, error: p.error ?? null, count: p.count ?? 0 };
         }
       }
-      set({ availableModels: models, cachedAt, perAccountMeta, isLoading: false });
+      if (!signal?.aborted) set({ availableModels: models, cachedAt, perAccountMeta, isLoading: false });
     } catch (err: any) {
-      set({ error: err.message, isLoading: false });
+      if (!signal?.aborted) set({ error: err.message, isLoading: false });
     }
   },
 
@@ -160,7 +160,8 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     if (streamAbort) { try { streamAbort.abort(); } catch {} }
     const ac = new AbortController();
     streamAbort = ac;
-    set({ streaming: true, error: null });
+    let receivedSnapshot = false;
+    set({ streaming: true, isLoading: !get().availableModels.length, error: null });
     try {
       const url = force ? '/api/models/available/stream?force=true' : '/api/models/available/stream';
       const res = await apiFetch(url, { headers: { Accept: 'text/event-stream' }, signal: ac.signal });
@@ -170,8 +171,10 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       let buf = '';
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (ac.signal.aborted) return;
+        if (done) throw new Error('Model refresh ended before done');
         buf += decoder.decode(value, { stream: true });
+        buf = buf.replace(/\r\n/g, '\n');
         let sep: number;
         while ((sep = buf.indexOf('\n\n')) !== -1) {
           const frame = buf.slice(0, sep);
@@ -183,15 +186,16 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
             else if (line.startsWith('data:')) data += line.slice(5).trimStart();
           }
           if (!data) continue;
-          let payload: any;
-          try { payload = JSON.parse(data); } catch { continue; }
+          const payload = JSON.parse(data);
           if (event === 'snapshot') {
-            const models: AvailableModel[] = payload.data || [];
+            if (!Array.isArray(payload.data)) throw new Error('Invalid model snapshot');
+            receivedSnapshot = true;
+            const models: AvailableModel[] = payload.data;
             const meta: Record<string, PerAccountMeta> = {};
             if (Array.isArray(payload.per_account)) {
               for (const p of payload.per_account) meta[p.alias] = { updatedAt: p.updated_at ?? 0, error: p.error ?? null, count: p.count ?? 0 };
             }
-            set({ availableModels: models, cachedAt: payload.cached_at ?? null, perAccountMeta: meta });
+            set({ isLoading: false, availableModels: models, cachedAt: payload.cached_at ?? null, perAccountMeta: meta });
           } else if (event === 'account') {
             const alias: string = payload.alias;
             const incoming: AvailableModel[] = payload.models || [];
@@ -201,26 +205,25 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
               perAccountMeta: { ...s.perAccountMeta, [alias]: { updatedAt, error: payload.error ?? null, count: incoming.length } },
               cachedAt: Math.max(s.cachedAt ?? 0, updatedAt),
             }));
-          } else if (event === 'done' || event === 'error') {
-            // error event is also terminal for that account batch; don’t close yet unless done
-            if (event === 'done') {
-              // keep streaming false after done
-            }
+          } else if (event === 'error') {
+            throw new Error(payload.error || 'Model refresh failed');
+          } else if (event === 'done') {
+            if (!receivedSnapshot) throw new Error('Missing model snapshot');
+            return;
           }
         }
       }
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        // cancelled by new stream
-      } else {
-        console.error('streamModels failed', err);
-        // fallback to full fetch
-        try { await get().fetchModels(force); } catch {}
-        set({ error: err.message });
-      }
+    } catch (err) {
+      if (ac.signal.aborted) return;
+      // Never force a second upstream refresh after a partial success.
+      if (!receivedSnapshot) await get().fetchModels(false, ac.signal);
+      if (!ac.signal.aborted) set({ error: err instanceof Error ? err.message : String(err) });
     } finally {
-      if (streamAbort === ac) streamAbort = null;
-      set({ streaming: false, isLoading: false });
+      ac.abort();
+      if (streamAbort === ac) {
+        streamAbort = null;
+        set({ streaming: false, isLoading: false });
+      }
     }
   },
 
@@ -331,9 +334,9 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     }
   },
 
-  saveAggregateAlias: async (alias, candidates, intervalSecs, confirm, upstreamApi, firstByteTimeoutSecs, adaptive) => {
+  saveAggregateAlias: async (alias, candidates, intervalSecs, confirm, upstreamApi, firstByteTimeoutSecs, adaptive, id) => {
     try {
-      const body: any = { alias, candidates, interval_secs: intervalSecs ?? 300, ...(confirm ? { confirm: true } : {}), upstream_api: upstreamApi ?? 'default', ...(firstByteTimeoutSecs != null ? { first_byte_timeout_secs: firstByteTimeoutSecs } : {}), ...(adaptive ? { adaptive_split: adaptive.split, adaptive_max_spill_pct: adaptive.maxSpillPct } : {}) };
+      const body: any = { alias, candidates, id, interval_secs: intervalSecs ?? 300, ...(confirm ? { confirm: true } : {}), upstream_api: upstreamApi ?? 'default', ...(firstByteTimeoutSecs != null ? { first_byte_timeout_secs: firstByteTimeoutSecs } : {}), ...(adaptive ? { adaptive_split: adaptive.split, adaptive_max_spill_pct: adaptive.maxSpillPct } : {}) };
       const res = await apiFetch('/api/aggregate-aliases', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!res.ok) { const data = await res.json(); const err: any = new Error(data.error || 'Failed to save aggregate alias'); err.code = data.code; err.conflict = data.conflict; err.status = res.status; throw err; }
       // 别名候选展开成了什么、丢了哪些停用账户、协议不一致 —— 只有后端知道，
