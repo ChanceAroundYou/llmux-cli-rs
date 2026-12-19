@@ -20,7 +20,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use llmux_core::adapters::{self, execute_provider_request, ProviderRequest};
 use llmux_core::aggregate::get_account_by_id;
 use llmux_core::dispatcher::{self, get_accounts_by_ids, get_active_accounts, is_retryable_status};
-use llmux_core::protocol::{target_protocol, default_protocol_for, DownstreamMode, Protocol};
+use super::compat::tool_aware_target;
+use llmux_core::protocol::{default_protocol_for, DownstreamMode, Protocol};
 use llmux_core::proxy::openai_anthropic::{
     anthropic_to_openai_response, is_unsupported_api_for_model, openai_to_anthropic_request,
     AnthropicSseConverter,
@@ -202,7 +203,7 @@ fn forward_and_back(
     model: &str,
     add_bp: bool,
 ) -> Result<(Value, Back), String> {
-    match (ingress, target) {
+    let (converted, back) = match (ingress, target) {
         (Protocol::Chat, Protocol::Responses) => Ok((chat_to_responses(body, model), Back::ChatFromResponses)),
         (Protocol::Chat, Protocol::Messages) => {
             openai_to_anthropic_request(body, model).map(|b| (b, Back::ChatFromMessages)).map_err(|e| e.to_string())
@@ -215,7 +216,9 @@ fn forward_and_back(
         (Protocol::Responses, Protocol::Messages) => Ok((responses_req_to_anthropic_req(body, model), Back::ResponsesFromMessages)),
         (a, b) if a == b => Ok((body.clone(), Back::Passthrough)),
         _ => Err(format!("Unsupported protocol pair: {:?} -> {:?}", ingress, target)),
-    }
+    }?;
+    if ingress != target { super::media::check_conversion(body, &converted, ingress, target)?; }
+    Ok((converted, back))
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +690,11 @@ pub(crate) async fn dispatch_with_conversion(
         }
         if !status.is_success() {
             let error_body = response.text().await.unwrap_or_default();
+            if super::media::vision_rejection(status.as_u16(), &error_body, &forward_body) {
+                last_error = Some(super::media::NO_VISION.into());
+                failed_candidates += 1;
+                continue;
+            }
             provider_request.effort.record_rejection(&error_body);
             // 同一处回错顺便学 max_tokens 上限：客户端发 65536、上游只收
             // 32768 时整轮 400，不学会就会一直白打（见 max_tokens 模块注释）。
@@ -1417,23 +1425,6 @@ fn responses_body_shape(body: &Value) -> String {
     )
 }
 
-// A base URL alone counts as Responses support for ordinary requests. Qwen4's
-// compatibility endpoint accepts Codex payloads but returns function_call for
-// raw custom tools. Use the typed Chat bridge only on implicit Chat accounts.
-fn tool_aware_target(ingress: Protocol, mode: DownstreamMode, account: &adapters::Account,
-                     model: &str, custom: &HashSet<String>) -> Protocol {
-    let target = target_protocol(ingress, mode, account);
-    if ingress == Protocol::Responses && target == Protocol::Responses
-        && mode == DownstreamMode::Default && !custom.is_empty()
-        && model.rsplit('/').next().is_some_and(|m| m.eq_ignore_ascii_case("Qwen4-35B-A3B"))
-        && account.category != "codex" && account.responses_endpoint.as_deref().unwrap_or("").is_empty()
-        && default_protocol_for(account) == Protocol::Chat
-        && llmux_core::protocol::supports(account, Protocol::Chat) {
-        return Protocol::Chat;
-    }
-    target
-}
-
 /// Unified aggregate dispatch with per-candidate target computation (Task 6).
 /// Handles ingress Chat or Messages routed to the Responses upstream (computing
 /// the target protocol per candidate), back-translating responses→chat or
@@ -1888,6 +1879,12 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         }
         if !status.is_success() {
             let error_body = response.take().expect("failed response").text().await.unwrap_or_default();
+            if super::media::vision_rejection(status.as_u16(), &error_body, &forward_body) {
+                last_error = Some(super::media::NO_VISION.into());
+                failed_candidates += 1;
+                if i == active { anchor_attempted = false; }
+                continue;
+            }
             if let Some(capture) = request_capture.take() {
                 capture.finish(Some(status.as_u16()), Some(error_body.clone()), None).await;
             }

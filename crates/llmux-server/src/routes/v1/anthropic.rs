@@ -67,7 +67,7 @@ async fn messages_inner(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
-    let mut body: Value = match serde_json::from_slice(&raw_body) {
+    let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(body) => body,
         Err(error) => {
             return middleware::send_error(
@@ -78,6 +78,7 @@ async fn messages_inner(
             );
         }
     };
+    let mut body = super::media::prepare(body).await;
     // Messages ingress 同样可能带畸形 `tool_calls: []` / 字符串化的
     // `reasoning_details`（ingress==target 时走 Passthrough 原样转发）。
     // 无该字段即 no-op。
@@ -643,6 +644,7 @@ pub async fn count_tokens(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    let body = super::media::prepare(body).await;
     let raw_model = body["model"].as_str().unwrap_or_default();
     let model_name = dispatcher::sanitize_model_name(raw_model);
 

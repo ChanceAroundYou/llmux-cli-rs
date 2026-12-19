@@ -1,3 +1,5 @@
+mod compat;
+mod media;
 pub mod anthropic;
 pub mod cache_attr;
 pub mod gemini;
