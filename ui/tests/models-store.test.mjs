@@ -44,3 +44,19 @@ test('a superseded request cannot overwrite newer results', async () => {
   assert.equal(store.getState().availableModels[0].id, 'new');
   assert.equal(store.getState().error, null);
 });
+
+test('aggregate create and edit explicitly identify their intent, including overwrite', async () => {
+  const posts = [];
+  globalThis.fetch = async (_, init) => {
+    if (init?.method === 'POST') posts.push(JSON.parse(init.body));
+    return Response.json([]);
+  };
+  for (const id of [undefined, 37]) {
+    await store.getState().saveAggregateAlias('test', [], 180, true, 'chat', 75, {split:true,maxSpillPct:20}, id);
+  }
+  assert.equal(posts[0].create, true);
+  assert.equal(posts[1].id, 37);
+  assert.ok(!posts[1].create);
+  assert.equal(posts[1].first_byte_timeout_secs, 75);
+  assert.equal(posts[1].adaptive_max_spill_pct, 20);
+});

@@ -336,7 +336,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
 
   saveAggregateAlias: async (alias, candidates, intervalSecs, confirm, upstreamApi, firstByteTimeoutSecs, adaptive, id) => {
     try {
-      const body: any = { alias, candidates, id, interval_secs: intervalSecs ?? 300, ...(confirm ? { confirm: true } : {}), upstream_api: upstreamApi ?? 'default', ...(firstByteTimeoutSecs != null ? { first_byte_timeout_secs: firstByteTimeoutSecs } : {}), ...(adaptive ? { adaptive_split: adaptive.split, adaptive_max_spill_pct: adaptive.maxSpillPct } : {}) };
+      const body: any = { alias, candidates, ...(id == null ? { create: true } : { id }), interval_secs: intervalSecs ?? 300, ...(confirm ? { confirm: true } : {}), upstream_api: upstreamApi ?? 'default', ...(firstByteTimeoutSecs != null ? { first_byte_timeout_secs: firstByteTimeoutSecs } : {}), ...(adaptive ? { adaptive_split: adaptive.split, adaptive_max_spill_pct: adaptive.maxSpillPct } : {}) };
       const res = await apiFetch('/api/aggregate-aliases', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!res.ok) { const data = await res.json(); const err: any = new Error(data.error || 'Failed to save aggregate alias'); err.code = data.code; err.conflict = data.conflict; err.status = res.status; throw err; }
       // 别名候选展开成了什么、丢了哪些停用账户、协议不一致 —— 只有后端知道，
