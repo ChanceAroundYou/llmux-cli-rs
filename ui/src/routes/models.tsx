@@ -145,7 +145,7 @@ function ScopeTestButton({
 
 export default function Models() {
   const { t } = useTranslation();
-  const { availableModels, aliases, aggregateAliases, accounts, isLoading, streaming, error: modelsError, healthCache, queueCache, streamModels, fetchAliases, fetchAggregateAliases, fetchAccounts, fetchSummary, addAlias, deleteAlias, saveAggregateAlias, deleteAggregateAlias, setAggregateActive, setAggregateLock, setModelDisabled, testModel } = useModelsStore();
+  const { availableModels, aliases, aggregateAliases, accounts, isLoading, streaming, error: modelsError, healthCache, streamModels, fetchAliases, fetchAggregateAliases, fetchAccounts, fetchSummary, addAlias, deleteAlias, saveAggregateAlias, deleteAggregateAlias, setAggregateActive, setAggregateLock, setModelDisabled, testModel } = useModelsStore();
   const safeModels = availableModels || [];
   const safeAccounts = accounts || [];
   const [activeTab, setActiveTab] = useState<'routing' | 'catalog' | 'health'>('routing');
@@ -361,7 +361,14 @@ export default function Models() {
   // 1. 初始加载：只取 summary（别名/聚合/账户/健康/队列快照），不请求完整模型清单。
   useEffect(() => {
     const ac = new AbortController();
-    fetchSummary(ac.signal);
+    void fetchSummary(ac.signal).then(async summary => {
+      if (ac.signal.aborted) return;
+      const status = summary?.queue ?? await fetchTestQueueStatus();
+      if (ac.signal.aborted || !status.isRunning) return;
+      const scope = TEST_SCOPES.find(s => s === status.scope) ?? 'models';
+      setRunningScope(scope);
+      setQueueForScope(scope, status);
+    });
     return () => ac.abort();
   }, []);
 
@@ -394,10 +401,6 @@ export default function Models() {
       return next;
     });
   }, [healthCache]);
-
-  useEffect(() => {
-    if (queueCache && runningScope) setQueueForScope(runningScope, queueCache as QueueStatus);
-  }, [queueCache, runningScope]);
 
   const setQueueForScope = (scope: TestScope, status: QueueStatus) => {
     ({ aliases: setAliasQueue, aggregates: setAggregateQueue, models: setGridQueue }[scope])(status);
@@ -432,17 +435,6 @@ export default function Models() {
 
     return () => clearInterval(timer);
   }, [queueBusy, runningScope]);
-
-  // 挂载时对一次后端状态：前一秒刷新页面/在别的标签页起的队列也能正确显示进度，
-  // 而不是卡在一个 0/N 的旧快照上。scope 由后端记录，不需要前端猜。
-  useEffect(() => {
-    fetchTestQueueStatus().then(status => {
-      if (!status.isRunning) return;
-      const scope = (status.scope as TestScope) ?? 'models';
-      setRunningScope(scope);
-      setQueueForScope(scope, status);
-    });
-  }, []);
 
   const providers = useMemo(() => {
     const p = Array.from(new Set((safeModels).map(m => m.owned_by)));

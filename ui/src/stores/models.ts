@@ -101,7 +101,7 @@ interface ModelsState {
   fetchAliases: () => Promise<void>;
   fetchAggregateAliases: () => Promise<void>;
   fetchAccounts: () => Promise<void>;
-  fetchSummary: (signal?: AbortSignal) => Promise<void>;
+  fetchSummary: (signal?: AbortSignal) => Promise<{ queue?: ModelsState['queueCache'] } | null>;
   addAlias: (alias: string, targetModel: string, providerId?: string, accountIds?: number[], preferredAccountId?: number, confirm?: boolean, upstreamApi?: string, firstByteTimeoutSecs?: number | null, id?: number) => Promise<void>;
   deleteAlias: (id: number) => Promise<void>;
   saveAggregateAlias: (alias: string, candidates: AggregateCandidateInput[], intervalSecs?: number, confirm?: boolean, upstreamApi?: string, firstByteTimeoutSecs?: number | null, adaptive?: { split: boolean; maxSpillPct: number }, id?: number) => Promise<string[]>;
