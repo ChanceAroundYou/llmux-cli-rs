@@ -732,6 +732,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn passthrough_requires_a_framed_terminal_event() {
+        let mut end = super::MessageEnd::default();
+        end.push(b"data: {\"type\":\"content_block_delta\",\"text\":\"message_stop\"}\n\n");
+        assert!(!end.stopped);
+        for &byte in b"data:{\"type\":\"message_stop\"}\r\n\r" {
+            end.push(&[byte]);
+        }
+        assert!(!end.stopped);
+        end.push(b"\n");
+        assert!(end.stopped);
+        end.push(b"data: {\"type\":\"error\"}\n\n");
+        assert!(end.failed);
+    }
+
+    #[test]
     fn estimate_counts_messages_system_tools() {
         let body = json!({
             "model": "x",
@@ -885,6 +900,43 @@ impl UsageOverrideStream {
     }
 }
 
+// Observe complete SSE frames without buffering generated text or inspecting the log capture.
+#[derive(Default)]
+struct MessageEnd {
+    line: Vec<u8>,
+    oversized: bool,
+    pending_stop: bool,
+    stopped: bool,
+    failed: bool,
+}
+
+impl MessageEnd {
+    fn push(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            // Only terminal control frames matter here. Skip oversized data lines.
+            self.oversized |= self.line.len() + part.len() > 8192;
+            if !self.oversized { self.line.extend_from_slice(part); }
+            if !part.ends_with(b"\n") { continue; }
+            if !self.oversized { self.observe_line(); }
+            self.line.clear();
+            self.oversized = false;
+        }
+    }
+
+    fn observe_line(&mut self) {
+        if self.line == b"\n" || self.line == b"\r\n" {
+            self.stopped |= std::mem::take(&mut self.pending_stop);
+            return;
+        }
+        let Some(data) = self.line.strip_prefix(b"data:") else { return };
+        if !data.windows(12).any(|w| w == b"message_stop") && !data.windows(5).any(|w| w == b"error") { return; }
+        if let Ok(event) = serde_json::from_slice::<Value>(data) {
+            self.pending_stop |= event["type"] == "message_stop";
+            self.failed |= event["type"] == "error";
+        }
+    }
+}
+
 /// 返回事件分隔符之后的下标（`\n\n` 或 `\r\n\r\n`）。
 fn sse_event_boundary(buf: &[u8]) -> Option<usize> {
     let mut i = 0;
@@ -1000,7 +1052,13 @@ pub(crate) async fn anthropic_streaming_passthrough(
         let mut sse = response.bytes_stream();
         let mut ttft_ms: Option<i64> = None;
         let mut rewriter = usage_override.map(UsageOverrideStream::new);
-        while let Some(chunk) = sse.next().await {
+        let mut end = MessageEnd::default();
+        let mut cancelled = false;
+        loop {
+            let chunk = tokio::select! {
+                _ = tx.closed() => { cancelled = true; break; }
+                next_chunk = sse.next() => match next_chunk { Some(chunk) => chunk, None => break },
+            };
             let chunk = match chunk {
                 Ok(c) => c,
                 Err(e) => {
@@ -1008,6 +1066,7 @@ pub(crate) async fn anthropic_streaming_passthrough(
                     break;
                 }
             };
+            end.push(&chunk);
             received.push(&chunk);
             let outbound: Bytes = match rewriter.as_mut() {
                 Some(rw) => Bytes::from(rw.push(&chunk)),
@@ -1021,13 +1080,14 @@ pub(crate) async fn anthropic_streaming_passthrough(
                 ttft_ms = Some(start.elapsed().as_millis() as i64);
             }
             if !sent {
-                return; // client gone
+                cancelled = true;
+                break;
             }
         }
         if let Some(rw) = rewriter.as_mut() {
             let tail = rw.finish();
             if !tail.is_empty() {
-                let _ = tx.send(Ok(Bytes::from(tail))).await;
+                cancelled |= tx.send(Ok(Bytes::from(tail))).await.is_err();
             }
         }
 
@@ -1052,13 +1112,7 @@ pub(crate) async fn anthropic_streaming_passthrough(
             );
         }
         let usage = extract_anthropic_usage_from_sse(&resp_body);
-        // message_stop is the terminal event: success only when it was seen.
-        //
-        // 头尾缓冲下这个判断依然成立：`message_stop` 是**最后**一个事件，落在
-        // 保留的尾部里。中间的 usage 事件同理（除非整条流短到没触发截断，
-        // 那时 head+tail 就是完整原文）。真被丢掉的只有中段正文，而那不含
-        // 决定成败的终止标记。
-        let done = resp_body.contains("message_stop");
+        let done = end.stopped && !end.failed && !cancelled;
         spawn_log_usage_ip(
             pool.clone(),
             account.clone(),
@@ -1070,7 +1124,11 @@ pub(crate) async fn anthropic_streaming_passthrough(
             usage.cache_creation_input_tokens,
             latency_ms,
             done,
-            if done {
+            if cancelled {
+                Some("client_cancelled".to_string())
+            } else if end.failed {
+                Some("upstream error event".to_string())
+            } else if done {
                 None
             } else {
                 Some("upstream stream ended without message_stop".to_string())
