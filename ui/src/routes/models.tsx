@@ -21,6 +21,7 @@ import { cn } from '../lib/utils'
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { isRedirect, routeReferences } from '@/components/Models/routeReferences';
 import { AddMenu } from '@/components/Models/AddMenu';
 import { Pagination, paginate, paginationMeta } from '@/components/Models/Pagination';
 import { ModelGridCard } from '@/components/Models/ModelGridCard';
@@ -274,6 +275,14 @@ export default function Models() {
   const [editingAliasId, setEditingAliasId] = useState<number | null>(null);
   const [isAggregateModalOpen, setIsAggregateModalOpen] = useState(false);
   const [editingAggregateId, setEditingAggregateId] = useState<number | null>(null);
+  function referenceNotice(kind: 'ordinary' | 'aggregate', id: number | null) {
+    if (id == null) return '';
+    const name = (kind === 'ordinary' ? aliases : aggregateAliases).find(r => r.id === id)?.alias;
+    if (!name) return '';
+    const refs = routeReferences(aliases, aggregateAliases, kind, name);
+    return refs.length ? t('models.referencedBy', { names: refs.join(', ') }) : '';
+  }
+
   const [aggregateForm, setAggregateForm] = useState<{ alias: string; downstreamMode: string; candidates: AggregateCandidateRow[]; firstByteTimeoutSecs: number | ''; adaptiveSplit: boolean; adaptiveMaxSpillPct: number }>({ alias: '', downstreamMode: 'chat', candidates: [{ account_id: '', model: '' }], firstByteTimeoutSecs: '', adaptiveSplit: false, adaptiveMaxSpillPct: 50 });
   const [aggregateFormNotice, setAggregateFormNotice] = useState<string | null>(null);
   const selectableAggregateRefs = useMemo(
@@ -874,7 +883,7 @@ export default function Models() {
               {pagedAliases.map(a => {
                 const aliasAccountId = aliasAccountIdFor(a);
                 const result = testResults[aliasAccountId != null ? healthKey(aliasAccountId, a.target_model) : a.target_model] ?? testResults[a.target_model];
-                const targetAggregate = !a.provider_id ? aggregateByName.get(a.target_model) : undefined;
+                const targetAggregate = isRedirect(a) ? aggregateByName.get(a.target_model) : undefined;
                 return (
                   <div
                     key={a.id}
@@ -1192,6 +1201,7 @@ export default function Models() {
       {/* Add Alias Modal */}
       <Dialog isOpen={isModalOpen} onClose={closeAliasModal} title={editingAliasId !== null ? t('models.editAlias') : t('models.createAlias')} size="lg">
         <form onSubmit={handleAddAlias} className="space-y-4">
+          {isModalOpen && <p className="empty:hidden break-words text-sm text-muted-foreground">{referenceNotice('ordinary', editingAliasId)}</p>}
           <div className="space-y-1.5">
             <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.aliasName')}</label>
             <Input
@@ -1475,6 +1485,7 @@ export default function Models() {
       {/* Aggregate Alias Modal */}
       <Dialog isOpen={isAggregateModalOpen} onClose={closeAggregateModal} title={editingAggregateId !== null ? t('models.editAlias') : t('models.aggregateAlias')}>
         <form onSubmit={handleSaveAggregate} className="space-y-4">
+          {isAggregateModalOpen && <p className="empty:hidden break-words text-sm text-muted-foreground">{referenceNotice('aggregate', editingAggregateId)}</p>}
           <div className="space-y-1.5">
             <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.aliasName')}</label>
             <Input type="text" required value={aggregateForm.alias} onChange={e => setAggregateForm({ ...aggregateForm, alias: e.target.value })} placeholder={t('models.aliasPlaceholder')} />
@@ -1577,7 +1588,7 @@ export default function Models() {
                         const next = [...aggregateForm.candidates];
                         // 改了账户 = 这一行不再「就是那条别名的展开」，来源标记要解绑，
                         // 否则它还会被当成 d4 的候选、继续吃 d4 的协议与超时。
-                        next[idx] = { ...next[idx], account_id: e.target.value ? Number(e.target.value) : '', via_alias: undefined, upstream_api: undefined, first_byte_timeout_secs: undefined };
+                        next[idx] = { ...next[idx], account_id: e.target.value ? Number(e.target.value) : '', via_alias: undefined, via_aggregate: undefined, upstream_api: undefined, first_byte_timeout_secs: undefined };
                         setAggregateForm({ ...aggregateForm, candidates: next });
                       }}
                       className="w-full min-w-0 h-8 px-2 rounded-md border border-input bg-background text-sm"
@@ -1599,7 +1610,7 @@ export default function Models() {
                           disabled={!c.account_id}
                           onChange={e => {
                             const next = [...aggregateForm.candidates];
-                            next[idx] = { ...next[idx], model: e.target.value, via_alias: undefined, upstream_api: undefined, first_byte_timeout_secs: undefined };
+                            next[idx] = { ...next[idx], model: e.target.value, via_alias: undefined, via_aggregate: undefined, upstream_api: undefined, first_byte_timeout_secs: undefined };
                             setAggregateForm({ ...aggregateForm, candidates: next });
                           }}
                           className="w-full min-w-0 h-8 px-2 rounded-md border border-input bg-background text-sm disabled:opacity-50"
@@ -1796,7 +1807,7 @@ export default function Models() {
           }
         }}
         title={t('common.delete')}
-        description={t('models.deleteConfirm', { name: aliasToDelete?.name })}
+        description={[t('models.deleteConfirm', { name: aliasToDelete?.name }), referenceNotice('ordinary', aliasToDelete?.id ?? null)].filter(Boolean).join(' ')}
         confirmText={t('common.delete')}
         variant="danger"
       />
@@ -1811,7 +1822,7 @@ export default function Models() {
           }
         }}
         title={t('common.delete')}
-        description={t('models.deleteConfirm', { name: aggregateToDelete?.name })}
+        description={[t('models.deleteConfirm', { name: aggregateToDelete?.name }), referenceNotice('aggregate', aggregateToDelete?.id ?? null)].filter(Boolean).join(' ')}
         confirmText={t('common.delete')}
         variant="danger"
       />

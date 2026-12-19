@@ -429,6 +429,7 @@
       "cooldown": "Retry in {{t}} ({{n}} consecutive failures)",
       "refreshError": "Health refresh failed: {{error}}"
     },
+    "referencedBy": "Routes referencing this alias: {{names}}",
     "queueStartFailed": "Could not start {{label}}: {{error}}",
     "queueStartFailedDetail": "Could not start probe queue",
     "refreshError": "Refresh failed: {{error}}",

@@ -431,6 +431,7 @@
       "cooldown": "{{t}} 后可重试（连续失败 {{n}} 次）",
       "refreshError": "健康状态刷新失败：{{error}}"
     },
+    "referencedBy": "引用此路由的别名：{{names}}",
     "queueStartFailed": "{{label}}启动失败：{{error}}",
     "queueStartFailedDetail": "启动拨测队列失败",
     "refreshError": "刷新失败：{{error}}",

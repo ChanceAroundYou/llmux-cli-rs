@@ -114,3 +114,20 @@ test('models route lazily streams models and never deletes before rename', async
   assert.ok(source.includes('editingAggregateId ?? undefined'), 'aggregate rename must pass trailing id');
   assert.ok(source.includes("activeTab === 'catalog' || isModalOpen || isAggregateModalOpen"), 'SSE starts only for catalog or model-using editors');
 });
+
+test('route references include redirects and expanded candidates, not bound model names', async () => {
+  const { routeReferences } = await server.ssrLoadModule('/src/components/Models/routeReferences.ts');
+  const routes = [
+    { alias: 'redirect', target_model: 'x', account_ids: '[]' },
+    { alias: 'bound', target_model: 'x', account_ids: '[1]' },
+    { alias: 'provider', target_model: 'x', provider_id: 'custom' },
+    { alias: 'x', target_model: 'm' },
+  ];
+  const groups = [
+    { alias: 'outer', candidates: [{ via_alias: 'x', via_aggregate: 'inner' }, { via_alias: 'x' }] },
+    { alias: 'other', candidates: [{ via_aggregate: 'x' }] },
+  ];
+  assert.deepEqual(routeReferences(routes, groups, 'ordinary', 'x'), ['redirect', 'outer']);
+  assert.deepEqual(routeReferences(routes, groups, 'aggregate', 'x'), ['other']);
+  assert.deepEqual(routeReferences(routes, groups, 'aggregate', 'inner'), ['outer']);
+});
