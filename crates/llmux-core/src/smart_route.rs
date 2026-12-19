@@ -138,8 +138,55 @@ pub struct RouteDecisionCandidate {
     pub missing_samples: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShadowStats {
+    pub spills: u64,
+    pub compared: u64,
+    pub different: u64,
+    pub qualified: u64,
+    pub estimated_saved_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchGate { SameTarget, InsufficientSamples, LowGain, Qualified }
+
+// Use unadjusted latency for the gate: affinity, load and jitter influence
+// ranking, but must never be reported as measured or predicted time saved.
+fn estimate(view: PerfFreshView) -> Option<f64> {
+    if view.complete_samples < crate::perf::SWITCH_SAMPLES { return None; }
+    let ttft = view.ttft_ms?;
+    let tps = view.tokens_per_sec?;
+    if !(ttft > 0.0 && tps > 0.0 && tps.is_finite()) { return None; }
+    let cost = ttft + OUTPUT_TOKENS_ESTIMATE * 1000.0 / tps;
+    cost.is_finite().then_some(cost)
+}
+
+fn compare_backup(signals: &[CandidateSignals], original: usize, best: Option<usize>)
+    -> (SwitchGate, Option<f64>)
+{
+    let cost = |i: usize| estimate(signals.get(i)?.performance);
+    let Some(best) = best else { return (SwitchGate::InsufficientSamples, None); };
+    let (Some(base), Some(next)) = (cost(original), cost(best)) else {
+        return (SwitchGate::InsufficientSamples, None);
+    };
+    let gain = base - next;
+    let gate = if original == best { SwitchGate::SameTarget }
+        else if gain >= 250.0 && gain >= base * 0.10 { SwitchGate::Qualified }
+        else { SwitchGate::LowGain };
+    (gate, Some(gain))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDecision {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_stats: Option<ShadowStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<SwitchGate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_gain_ms: Option<f64>,
     pub alias: String,
     pub strategy: RouteStrategy,
     pub mode: SmartRouteMode,
@@ -557,14 +604,29 @@ impl SmartRouteRegistry {
         };
         let original_plan_target = first_eligible(&order);
 
-        let live_target = if input.mode == SmartRouteMode::Live
-            && !input.locked
-            && input.spill_triggered
-        {
-            smart_target
-        } else {
-            None
-        };
+        // Keep the counters on the existing bounded decision entry, so eviction
+        // and configuration invalidation cannot leave orphaned statistics.
+        let mut shadow_stats = self.decision_for(input.alias).and_then(|d| d.shadow_stats);
+        let mut gate = None;
+        let mut estimated_gain_ms = None;
+        if let Some(original) = original_target.filter(|_| input.strategy == RouteStrategy::Adaptive) {
+            let (result, gain) = compare_backup(input.signals, original, smart_target);
+            gate = Some(result);
+            estimated_gain_ms = gain;
+            if input.mode == SmartRouteMode::Shadow {
+                let stats = shadow_stats.get_or_insert_with(ShadowStats::default);
+                stats.spills += 1;
+                stats.compared += u64::from(gain.is_some());
+                stats.different += u64::from(smart_target.is_some_and(|i| i != original));
+                if result == SwitchGate::Qualified {
+                    stats.qualified += 1;
+                    stats.estimated_saved_ms = stats.estimated_saved_ms
+                        .saturating_add(gain.unwrap_or_default().round() as u64);
+                }
+            }
+        }
+        let live_target = smart_target.filter(|_| input.mode == SmartRouteMode::Live
+            && gate == Some(SwitchGate::Qualified));
         if let Some(target) = live_target {
             order.retain(|&x| x != target);
             order.insert(0, target);
@@ -653,6 +715,7 @@ impl SmartRouteRegistry {
         };
 
         let decision = RouteDecision {
+            shadow_stats, gate, original_index: original_target, estimated_gain_ms,
             alias: input.alias.to_string(),
             strategy: input.strategy,
             mode: input.mode,
@@ -714,7 +777,7 @@ fn reason_text(
             "原自适应分流已触发；影子智能建议在合格备用候选中选择（未改变实际派发）".to_string()
         }
         RouteDecisionReason::Spill => {
-            "原自适应分流已触发；智能分流在合格备用候选中选择".to_string()
+            "原自适应分流已触发；仅在满足样本和收益门槛时切换备用候选".to_string()
         }
         RouteDecisionReason::Failover => {
             "靠前候选不可用，计划故障转移到后续合格候选".to_string()
@@ -879,7 +942,7 @@ mod tests {
     }
 
     fn perf(ttft: f64, tps: f64) -> PerfFreshView {
-        PerfFreshView { ttft_ms: Some(ttft), tokens_per_sec: Some(tps), samples: 5 }
+        PerfFreshView { ttft_ms: Some(ttft), tokens_per_sec: Some(tps), complete_samples: 5, samples: 5 }
     }
 
     fn healthy_signals(ttft: f64, tps: f64) -> CandidateSignals {
@@ -950,6 +1013,49 @@ mod tests {
         assert_eq!(shadow[0].index, 2);
         assert!(shadow[0].selected);
         assert!(plan.decision.candidates.iter().all(|c| !c.selected || c.index == 2));
+    }
+
+    #[test]
+    fn gain_gate_requires_absolute_savings_and_samples_on_both_sides() {
+        let mut signals = [healthy_signals(500., 1024.), healthy_signals(300., 1024.)];
+        assert_eq!(compare_backup(&signals, 0, Some(1)), (SwitchGate::LowGain, Some(200.)));
+        signals[1].performance.ttft_ms = Some(250.);
+        assert_eq!(compare_backup(&signals, 0, Some(1)), (SwitchGate::Qualified, Some(250.)));
+        assert_eq!(compare_backup(&signals, 0, Some(0)), (SwitchGate::SameTarget, Some(0.)));
+        signals[0].performance.complete_samples = 4;
+        assert_eq!(compare_backup(&signals, 0, Some(1)), (SwitchGate::InsufficientSamples, None));
+    }
+
+    #[test]
+    fn replay_shadow_then_live_with_sample_and_gain_gates() {
+        let mut registry = SmartRouteRegistry::new();
+        let candidates = [candidate(1, "main"), candidate(2, "backup"), candidate(3, "fast")];
+        let mut replay = |alias: &str, mode, n, gain, spill: bool| {
+            let mut signals = [healthy_signals(300., 30.), healthy_signals(2500., 1024.),
+                               healthy_signals(2500. - gain, 1024.)];
+            signals[2].performance.complete_samples = n;
+            registry.plan(RoutePlanInput {
+                alias, strategy: RouteStrategy::Adaptive, mode, active: 0, locked: false,
+                recovery: false, spill_triggered: spill, original_target: spill.then_some(1),
+                candidates: &candidates, signals: &signals, hints: RequestHints::none(),
+                observed_at: 1, now: Instant::now(),
+            })
+        };
+        use SmartRouteMode::{Shadow, Live};
+        for (n, gain) in [(4, 1200.), (5, 280.), (5, 300.)] {
+            assert_eq!(replay("a", Shadow, n, gain, true).planned_target, Some(1));
+        }
+        assert_eq!(replay("b", Shadow, 5, 300., true).decision.shadow_stats.unwrap().spills, 1);
+        let stats = replay("a", Shadow, 5, 300., false).decision.shadow_stats.unwrap();
+        assert_eq!((stats.spills, stats.compared, stats.different, stats.qualified, stats.estimated_saved_ms),
+                   (3, 2, 3, 1, 300));
+        assert_eq!(replay("a", Live, 4, 1200., true).live_target, None);
+        assert_eq!(replay("a", Live, 5, 280., true).live_target, None);
+        let live = replay("a", Live, 5, 300., true);
+        assert_eq!(live.live_target, Some(2));
+        assert_eq!(live.decision.shadow_stats, Some(stats));
+        registry.invalidate_alias("a");
+        assert!(registry.decision_for("a").is_none());
     }
 
     #[test]
@@ -1087,8 +1193,11 @@ mod tests {
             now: Instant::now(),
         });
         assert_eq!(plan.smart_target, Some(5));
-        assert_eq!(plan.live_target, Some(5));
-        assert_eq!(plan.decision.selected_index, Some(5));
+        // The stale original is ineligible; do not bypass normal failover
+        // to chase a slower backup.
+        assert_eq!(plan.decision.gate, Some(SwitchGate::LowGain));
+        assert_eq!(plan.live_target, None);
+        assert_eq!(plan.decision.selected_index, Some(0));
     }
 
     #[test]
@@ -1171,12 +1280,11 @@ mod tests {
     #[test]
     fn session_and_cache_affinity_favor_previous_candidate_within_staleness_bounds() {
         let candidates = [candidate(1, "m0"), candidate(2, "m1"), candidate(3, "m2")];
-        // Candidate 2 is slightly faster, but affinity after choosing candidate
-        // 1 should keep session/cache traffic on candidate 1 for tiny gaps.
+        // First establish affinity with a clear win, then test a near tie.
         let signals = [
             healthy_signals(500.0, 40.0),
             healthy_signals(245.0, 100.0),
-            healthy_signals(240.0, 102.0),
+            healthy_signals(240.0, 150.0),
         ];
         let hints = RequestHints::new(Some(77), Some(88), 9);
         let mut registry = SmartRouteRegistry::new();
@@ -1218,7 +1326,8 @@ mod tests {
             now: now + Duration::from_secs(1),
         });
         assert_eq!(second.smart_target, Some(2), "affinity sticks within a near tie");
-        assert_eq!(second.decision.selected_index, Some(2));
+        assert_eq!(second.decision.gate, Some(SwitchGate::LowGain));
+        assert_eq!(second.decision.selected_index, Some(1), "affinity cannot override the gain gate");
 
         // Expired affinity no longer affects scoring.
         let expired = registry.plan(RoutePlanInput {

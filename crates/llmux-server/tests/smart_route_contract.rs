@@ -23,7 +23,7 @@ fn clear_smart_state() {
     *perf_global().lock().unwrap() = PerfRegistry::new();
 }
 
-fn seed_perf() {
+fn seed_perf(samples: u64, speed: f64) {
     let mut reg = PerfRegistry::new();
     let base = Instant::now() - Duration::from_secs(120);
     // Primary: stable 500ms/40tps baseline, then a 40-second 3000ms/8tps
@@ -51,12 +51,12 @@ fn seed_perf() {
         );
     }
     // Tertiary is the fastest fresh candidate smart routing should suggest.
-    for i in 0..20 {
+    for i in 0..samples {
         reg.record(
             3,
             "m2",
             300.0,
-            Some(80.0),
+            Some(speed),
             base + Duration::from_secs(80 + i),
         );
     }
@@ -175,6 +175,10 @@ async fn aggregate_row(app: &axum::Router, cookie: &str, name: &str) -> Value {
 }
 
 async fn chat(app: &axum::Router, key: &str, model: &str) -> String {
+    chat_with_cache(app, key, model, "default").await
+}
+
+async fn chat_with_cache(app: &axum::Router, key: &str, model: &str, cache: &str) -> String {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/v1/chat/completions")
@@ -183,6 +187,7 @@ async fn chat(app: &axum::Router, key: &str, model: &str) -> String {
         .body(Body::from(
             json!({
                 "model": model,
+                "prompt_cache_key": cache,
                 "messages": [{"role": "user", "content": "SMART-ROUTE-CONTRACT-PROMPT"}],
                 "stream": false,
                 "max_tokens": 1
@@ -259,13 +264,13 @@ async fn shadow_default_live_opt_in_lock_invalidation_and_summary_contract() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{saved:?}");
-    seed_perf();
+    seed_perf(20, 80.0);
 
     // Default/shadow: wait for a real adaptive spill to the original backup
     // (candidate 1 / SECONDARY). Smart suggestion is candidate 2 / TERTIARY,
     // but dispatch must remain unchanged and never hit TERTIARY.
     let mut shadow_response = None;
-    for _ in 0..12 {
+    for _ in 0..32 {
         let text = chat(&app, key, "smart-route").await;
         assert_ne!(text, "TERTIARY", "shadow mode must not alter dispatch");
         if text == "SECONDARY" {
@@ -279,6 +284,10 @@ async fn shadow_default_live_opt_in_lock_invalidation_and_summary_contract() {
         .expect("latest route decision");
     assert_eq!(shadow["range"], Value::Null, "no invented keys");
     assert_eq!(shadow["mode"], "shadow");
+    assert_eq!(shadow["gate"], "qualified");
+    assert_eq!(shadow["shadow_stats"]["qualified"], 1);
+    assert_eq!(shadow["shadow_stats"]["different"], 1);
+    assert_eq!(shadow["shadow_stats"]["compared"], 1);
     assert_eq!(shadow["strategy"], "adaptive");
     assert_eq!(shadow["reason"], "spill");
     assert_eq!(shadow["selected_index"], 2, "shadow selection is the suggestion");
@@ -311,8 +320,27 @@ async fn shadow_default_live_opt_in_lock_invalidation_and_summary_contract() {
     // Explicit live opt-in overrides the adaptive backup (candidate 1) with
     // smart candidate 2 only when the spill triggers.
     std::env::set_var(smart_route::SMART_ROUTING_ENV, "live");
+    for (samples, speed, expected) in [(4, 80.0, "insufficient_samples"), (20, 31.9, "low_gain")] {
+        seed_perf(samples, speed);
+        let mut observed = false;
+        for _ in 0..32 {
+            // Isolate affinity between fixtures: ~9% beats 8% jitter but not the 10% gate.
+            let text = chat_with_cache(&app, key, "smart-route", expected).await;
+            assert_ne!(text, "TERTIARY", "gate {expected} must keep original target");
+            if text == "SECONDARY" {
+                let d = decision_for(&app, &cookie, "smart-route").await.unwrap();
+                assert_eq!(d["gate"], expected);
+                assert_eq!(d["planned_index"], 1);
+                assert_eq!(d["shadow_stats"], shadow["shadow_stats"]);
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "expected spill for {expected}");
+    }
+    seed_perf(20, 80.0);
     let mut live_response = None;
-    for _ in 0..12 {
+    for _ in 0..32 {
         let text = chat(&app, key, "smart-route").await;
         if text == "TERTIARY" {
             live_response = Some(text);
