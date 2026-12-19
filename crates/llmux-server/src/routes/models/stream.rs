@@ -232,6 +232,7 @@ async fn load_snapshot(pool: &sqlx::SqlitePool) -> (Vec<Value>, Vec<Value>) {
     let mut all: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut per_account: Vec<Value> = Vec::new();
+    let disabled = super::available::DisabledSnapshot::load(pool).await;
     for r in &rows {
         let account_id: i64 = r.try_get("account_id").unwrap_or(0);
         let alias: String = r.try_get("alias").unwrap_or_default();
@@ -243,6 +244,7 @@ async fn load_snapshot(pool: &sqlx::SqlitePool) -> (Vec<Value>, Vec<Value>) {
         if category == "gemini-pro" {
             models = llmux_core::gemini_catalog::collapse_family_rows(&models);
         }
+        if let Some(flags) = &disabled { flags.apply(account_id, &mut models); }
         for m in &models {
             let id = m.get("id").and_then(Value::as_str).unwrap_or("");
             let key = format!("{}:{}", alias, id);

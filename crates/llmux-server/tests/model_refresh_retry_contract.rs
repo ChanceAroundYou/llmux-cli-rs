@@ -208,3 +208,21 @@ async fn a_failed_force_refresh_records_the_error_so_it_can_be_retried() {
         "抓取失败必须写回 error 列，否则「失败」会被当成「刚刚成功」锁 24h"
     );
 }
+
+#[tokio::test]
+async fn disabled_toggle_updates_fresh_snapshot_without_upstream_fetch() {
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    let cookie = login(&app).await;
+    let id = create_account(&app, &cookie, "toggle").await;
+    seed_cache(&state, id, "toggle", now_secs(), None).await;
+    for disabled in [true, false] {
+        let req = Request::builder().method(Method::POST).uri("/api/models/disabled")
+            .header(header::COOKIE, &cookie).header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"account_id":id,"model":"seed-model","disabled":disabled}).to_string())).unwrap();
+        assert_eq!(llmux_server::test_request(app.clone(), req).await.status(), StatusCode::OK);
+        let body = read_stream(&app, &cookie, id).await;
+        assert!(!body.contains("event: account"));
+        assert_eq!(body.contains("\"disabled\":true"), disabled, "{body}");
+    }
+}
