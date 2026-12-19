@@ -670,6 +670,22 @@ pub struct AggregateRouter {
     pub entries: HashMap<String, AggregateEntry>,
 }
 
+// Compare a fixed workload only, not an estimate of the actual request length.
+// A recommendation is meaningful only when at least two candidates have evidence.
+const SHADOW_OUTPUT_TOKENS: u32 = 512;
+fn shadow_pick(
+    reg: &crate::perf::PerfRegistry, candidates: &[AggregateCandidate],
+    status: &[Option<bool>], active: usize, now: Instant,
+) -> Option<(usize, f64)> {
+    let mut eligible = candidates.iter().enumerate().skip(active).filter_map(|(i, c)| {
+        if c.stale_source || status.get(i) == Some(&Some(false)) { return None; }
+        reg.estimate_ms(c.account_id, &c.model, SHADOW_OUTPUT_TOKENS, now).map(|cost| (i, cost))
+    });
+    let first = eligible.next()?;
+    let second = eligible.next()?;
+    [first, second].into_iter().chain(eligible).min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 impl AggregateRouter {
     pub fn get_active(&self, alias: &str) -> usize {
         self.entries.get(alias).map(|e| e.active).unwrap_or(0)
@@ -778,6 +794,13 @@ impl AggregateRouter {
         e.split_acc += p;
         if e.split_acc >= 1.0 {
             e.split_acc -= 1.0;
+            // Never block a routing decision waiting for telemetry, or modify its result.
+            if let Ok(reg) = crate::perf::global().try_lock() {
+                if let Some((suggested, ms)) = shadow_pick(&reg, candidates, &e.last_status, active, Instant::now()) {
+                    tracing::info!(alias, active, target, suggested, estimated_ms = ms.round(),
+                        output_tokens = SHADOW_OUTPUT_TOKENS, "[split-shadow] latency comparison");
+                }
+            }
             Some(target)
         } else {
             None
@@ -1555,6 +1578,30 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn shadow_compares_fresh_peers_without_moving_traffic() {
+        use crate::perf::{PerfRegistry, MIN_SAMPLES, STALE_AFTER};
+        let now = Instant::now();
+        let mut reg = PerfRegistry::new();
+        let mut c = cands(4);
+        let mut r = AggregateRouter::default();
+        for (i, ms) in [800., 900., 200., 100.].into_iter().enumerate() {
+            for _ in 0..MIN_SAMPLES {
+                reg.record(i as i64, &c[i].model, ms, Some(50.), now);
+            }
+        }
+        r.note_candidate_failure("a", 3, 4);
+        let status = &r.entries["a"].last_status;
+        assert_eq!(super::shadow_pick(&reg, &c, status, 0, now).unwrap().0, 2);
+        assert!(super::shadow_pick(&reg, &c, status, 0, now + STALE_AFTER + std::time::Duration::from_secs(1)).is_none());
+        c[2].stale_source = true;
+        assert_eq!(super::shadow_pick(&reg, &c, status, 0, now).unwrap().0, 0);
+        // The actual spill target must remain the first healthy backup.
+        c[2].stale_source = false;
+        assert_eq!((0..4).find_map(|_| r.split_roll("a", 0, 4, 5., 0.9, &c)), Some(1));
+        assert_eq!(r.get_active("a"), 0);
     }
 
     #[test]

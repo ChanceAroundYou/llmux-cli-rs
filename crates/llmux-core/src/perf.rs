@@ -197,6 +197,19 @@ impl PerfRegistry {
             .unwrap_or(1.0)
     }
 
+    /// Shadow ranking only: never reuse an old decode rate with a fresh TTFT.
+    pub(crate) fn estimate_ms(&self, account_id: i64, model: &str, tokens: u32, now: Instant) -> Option<f64> {
+        let node = self.nodes.get(&(account_id, model.to_string()))?;
+        let recent = |metric: &Ewma| {
+            metric.n >= MIN_SAMPLES && now.saturating_duration_since(metric.last_at) <= STALE_AFTER
+                && metric.value.is_finite() && metric.value > 0.0
+        };
+        let ttft = node.fast_ttft.as_ref().filter(|m| recent(m))?.value;
+        let tps = node.fast_tps.as_ref().filter(|m| recent(m))?.value;
+        let cost = ttft + f64::from(tokens) * 1000.0 / tps;
+        cost.is_finite().then_some(cost)
+    }
+
     pub fn snapshot(&self, account_id: i64, model: &str) -> Option<PerfSnapshot> {
         self.nodes
             .get(&(account_id, model.to_string()))
