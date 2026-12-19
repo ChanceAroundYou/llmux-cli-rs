@@ -308,6 +308,25 @@ async fn ordinary_alias_rename_is_atomic_and_preserves_authorization_and_referen
         "fresh"
     );
 
+    // Force the final write to fail after removal of the conflicting aggregate.
+    sqlx::query("CREATE TRIGGER reject_rename BEFORE UPDATE OF alias ON model_aliases
+                 WHEN NEW.alias = 'agref' BEGIN SELECT RAISE(ABORT, 'test rollback'); END")
+        .execute(&state.pool).await.unwrap();
+    let grants = || async {
+        sqlx::query_as::<_, (i64, String)>("SELECT id, allowed_models FROM api_keys ORDER BY id")
+            .fetch_all(&state.pool).await.unwrap()
+    };
+    let before = grants().await;
+    let (status, _) = api_post(&app, &cookie, "/api/models/aliases", json!({
+        "id": old_id, "alias": "agref", "target_model": "m-fresh",
+        "account_ids": [acct], "provider_id": "openai", "confirm": true
+    })).await;
+    assert!(status.is_server_error(), "{status}");
+    assert_eq!(grants().await, before);
+    assert_eq!(aggregate_row_candidates(&state, "agref").await[0]["via_alias"], "fresh");
+    assert_eq!(find_alias(&aliases(&app, &cookie).await, "fresh").unwrap()["id"], old_id);
+    sqlx::query("DROP TRIGGER reject_rename").execute(&state.pool).await.unwrap();
+
     // 带 confirm 的跨类型覆盖：普通别名改名到聚合名，聚合被删，授权同步到新名。
     let (st, body) = api_post(
         &app,
