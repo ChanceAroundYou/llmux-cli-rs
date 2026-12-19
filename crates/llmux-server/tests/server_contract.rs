@@ -226,7 +226,7 @@ async fn v1_models_reports_context_length_from_table_cache_and_unknown() {
     let state = llmux_server::test_state().await;
 
     // Unlock the gateway with an API key
-    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES ('test', 'sk-test', '')")
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES ('test', 'sk-test', '*')")
         .execute(&state.pool)
         .await
         .unwrap();
@@ -301,7 +301,7 @@ async fn v1_models_reports_context_length_from_table_cache_and_unknown() {
 async fn v1_models_item_carries_both_anthropic_and_openai_fields() {
     use http::header;
     let state = llmux_server::test_state().await;
-    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES ('test', 'sk-test', '')")
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES ('test', 'sk-test', '*')")
         .execute(&state.pool)
         .await
         .unwrap();
@@ -355,7 +355,7 @@ async fn v1_models_item_carries_both_anthropic_and_openai_fields() {
 async fn desktop_mount_prefixes_model_ids_while_the_default_mount_does_not() {
     use http::header;
     let state = llmux_server::test_state().await;
-    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES ('test', 'sk-test', '')")
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES ('test', 'sk-test', '*')")
         .execute(&state.pool)
         .await
         .unwrap();
