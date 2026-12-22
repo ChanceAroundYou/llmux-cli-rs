@@ -842,7 +842,7 @@ export function RouteEditor(props: RouteEditorProps) {
                       const staleViaAgg = !!c.via_aggregate && !aggregateByName.has(c.via_aggregate);
                       return (
                         <div key={`candidate-row-${idx}`} className="space-y-1.5 rounded-md border border-border p-2">
-                          <div className="flex items-start gap-2">
+                          <div className="flex flex-col gap-2 sm:flex-row sm:items-start">
                             <div className="flex-1 min-w-0 space-y-1.5">
                               {aliasRef ? (
                                 <>
@@ -917,7 +917,7 @@ export function RouteEditor(props: RouteEditorProps) {
                                 </>
                               ) : (
                                 <>
-                                  <div className="flex flex-wrap items-center gap-1.5">
+                                  <div className="flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center">
                                     <select
                                       value={c.account_id === '' ? '' : String(c.account_id)}
                                       onChange={e => {
@@ -932,7 +932,7 @@ export function RouteEditor(props: RouteEditorProps) {
                                         };
                                         setAggregate({ ...aggregate, candidates: next });
                                       }}
-                                      className="min-w-0 flex-1 h-8 px-2 rounded-md border border-input bg-background text-sm"
+                                      className="w-full min-w-0 h-8 px-2 rounded-md border border-input bg-background text-sm sm:w-auto sm:flex-1"
                                     >
                                       <option value="">{tr('selectAccount')}</option>
                                       {activeAccounts.map(a => (
@@ -954,7 +954,7 @@ export function RouteEditor(props: RouteEditorProps) {
                                         };
                                         setAggregate({ ...aggregate, candidates: next });
                                       }}
-                                      className="min-w-0 flex-1 h-8 px-2 rounded-md border border-input bg-background text-sm disabled:opacity-50"
+                                      className="w-full min-w-0 h-8 px-2 rounded-md border border-input bg-background text-sm disabled:opacity-50 sm:w-auto sm:flex-1"
                                     >
                                       <option value="">{c.account_id === '' ? tr('selectAccountFirst') : tr('selectModel')}</option>
                                       {(() => {
@@ -1022,7 +1022,7 @@ export function RouteEditor(props: RouteEditorProps) {
                                 </>
                               )}
                             </div>
-                            <div className="flex flex-col gap-1 shrink-0">
+                            <div className="flex shrink-0 flex-row flex-wrap justify-end gap-1 sm:flex-col">
                               <Button
                                 type="button" variant="ghost" size="icon" className="h-7 w-7" disabled={idx === 0}
                                 onClick={() => {
