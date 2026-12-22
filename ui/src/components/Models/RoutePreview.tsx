@@ -746,9 +746,9 @@ export function RoutePreview({
   const t = (key: RouteTextKey, vars?: Record<string, string | number>) => routeText(lang, key, vars);
   const pathText = data.path.length ? data.path.join(' → ') : '';
   return (
-    <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3" data-testid="route-preview">
+    <div className="min-w-0 space-y-3 rounded-lg border border-border bg-muted/20 p-3" data-testid="route-preview">
       <div className="flex items-start justify-between gap-2">
-        <div>
+        <div className="min-w-0">
           <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">{t('previewTitle')}</div>
           <div className="text-sm font-semibold break-all">{data.title}</div>
         </div>
@@ -781,7 +781,7 @@ export function RoutePreview({
             <span
               key={row.key}
               title={[row.detail, ...(row.badges ?? [])].filter(Boolean).join(' · ')}
-              className={`max-w-full truncate rounded border px-1.5 py-0.5 text-[10px] ${statusClass[row.status]}`}
+              className={`max-w-full break-words rounded border px-1.5 py-0.5 text-[10px] sm:truncate ${statusClass[row.status]}`}
             >
               {row.label}{row.detail ? ` · ${row.detail}` : ''}
             </span>
@@ -794,7 +794,7 @@ export function RoutePreview({
           {data.issues.map((issue, idx) => (
             <div
               key={`${issue.code}-${idx}`}
-              className={`rounded border px-2 py-1 text-[11px] ${issue.level === 'error' ? statusClass.error : issue.level === 'warning' ? statusClass.warn : statusClass.info}`}
+              className={`break-words rounded border px-2 py-1 text-[11px] ${issue.level === 'error' ? statusClass.error : issue.level === 'warning' ? statusClass.warn : statusClass.info}`}
             >
               <span className="mr-1 font-bold">
                 {t(issue.level === 'error' ? 'issueError' : issue.level === 'warning' ? 'issueWarning' : 'issueInfo')}
