@@ -70,6 +70,8 @@ test('shadow decision distinguishes observation-only evaluation, spill reason an
     }),
   ]);
 
+  assert.match(html, /^<details[^>]*data-testid="route-decisions"/);
+  assert.ok(!/^<details[^>]*\bopen\b/.test(html), 'route decisions block is collapsed by default');
   assert.match(html, /<details[^>]*data-mode="shadow"/);
   assert.match(html, /<summary[^>]*min-h-11/);
   assert.match(html, /focus-visible:ring-2/);

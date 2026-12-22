@@ -437,23 +437,31 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
   const list = Array.isArray(decisions) ? decisions : [];
 
   return (
-    <section
+    <details
       aria-labelledby={headingId}
       data-testid="route-decisions"
-      className="min-w-0 space-y-3"
+      className="group/route-decisions min-w-0 rounded-lg border border-border bg-card/40"
     >
-      <div className="flex flex-wrap items-end justify-between gap-2">
-        <div className="min-w-0">
-          <h3 id={headingId} className="text-sm font-semibold">
-            {copy.title}
-          </h3>
-          <p className="mt-0.5 text-xs text-muted-foreground">{copy.subtitle}</p>
+      <summary className="flex min-h-11 cursor-pointer list-none items-start gap-2 rounded-lg px-3 py-2.5 outline-none transition-colors hover:bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 [&::-webkit-details-marker]:hidden">
+        <ChevronRight
+          size={16}
+          aria-hidden="true"
+          className="mt-0.5 shrink-0 text-muted-foreground transition-transform group-open/route-decisions:rotate-90"
+        />
+        <div className="flex min-w-0 flex-1 flex-wrap items-end justify-between gap-2">
+          <div className="min-w-0">
+            <h3 id={headingId} className="text-sm font-semibold">
+              {copy.title}
+            </h3>
+            <p className="mt-0.5 text-xs text-muted-foreground">{copy.subtitle}</p>
+          </div>
+          <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+            {copy.count(list.length)}
+          </span>
         </div>
-        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-          {copy.count(list.length)}
-        </span>
-      </div>
+      </summary>
 
+      <div className="min-w-0 space-y-3 border-t border-border px-3 py-3">
       {list.length === 0 ? (
         <div
           role="status"
@@ -860,6 +868,7 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
           })}
         </ul>
       )}
-    </section>
+      </div>
+    </details>
   );
 }
