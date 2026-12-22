@@ -25,7 +25,7 @@ import { isRedirect, routeReferences } from '@/components/Models/routeReferences
 import { RouteEditor, seedFromDraft, seedFromModelAssignment, type RouteEditorSeed } from '@/components/Models/RouteEditor';
 import { AddMenu } from '@/components/Models/AddMenu';
 import { Pagination, paginate, paginationMeta } from '@/components/Models/Pagination';
-import { GroupedCatalog, filterCatalogModels } from '@/components/Models/GroupedCatalog';
+import { ModelGridCard } from '@/components/Models/ModelGridCard';
 import { RouteDecisions } from '@/components/Models/RouteDecisions';
 import { ModelsHealthTab } from '@/components/Models/ModelsHealthTab';
 import type { ModelHealthResult } from '@/components/Models/types';
@@ -369,9 +369,17 @@ export default function Models() {
   useEffect(() => {
     if (activeProvider && !providers.includes(activeProvider)) setActiveProvider('');
   }, [providers, activeProvider]);
-  const filteredModels = useMemo(() => filterCatalogModels(
-    activeProvider ? modelsByOwner.get(activeProvider) ?? [] : safeModels, search,
-  ), [safeModels, search, modelsByOwner, activeProvider]);
+  const filteredModels = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    const source = activeProvider ? modelsByOwner.get(activeProvider) ?? [] : safeModels;
+    return source.filter(model => {
+      if (!query) return true;
+      const id = typeof model.id === 'string' ? model.id.toLowerCase() : '';
+      const name = typeof model.name === 'string' ? model.name.toLowerCase() : '';
+      const owner = typeof model.owned_by === 'string' ? model.owned_by.toLowerCase() : '';
+      return id.includes(query) || name.includes(query) || owner.includes(query);
+    }).sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)));
+  }, [safeModels, search, modelsByOwner, activeProvider]);
 
   const aliasMeta = paginationMeta(aliases.length, aliasPage, ALIAS_PAGE_SIZE);
   const pagedAliases = useMemo(
@@ -379,6 +387,11 @@ export default function Models() {
     [aliases, aliasPage],
   );
   const aggregateMeta = paginationMeta(aggregateAliases.length, aggregatePage, AGGREGATE_PAGE_SIZE);
+  const modelMeta = paginationMeta(filteredModels.length, modelPage, MODEL_PAGE_SIZE);
+  const pagedModels = useMemo(
+    () => paginate(filteredModels, modelPage, MODEL_PAGE_SIZE),
+    [filteredModels, modelPage],
+  );
   const pagedAggregates = useMemo(
     () => paginate(aggregateAliases, aggregatePage, AGGREGATE_PAGE_SIZE),
     [aggregateAliases, aggregatePage],
@@ -834,24 +847,46 @@ export default function Models() {
         </div>
       </div>
 
-      <GroupedCatalog
-        models={filteredModels} page={modelPage} pageSize={MODEL_PAGE_SIZE}
-        onPageChange={setModelPage} queueBusy={queueBusy}
-        hasAccounts={safeAccounts.length > 0} isLoading={isLoading}
-        resolveCard={model => {
-          const accountId = modelAccountId(model.owned_by, model.id);
-          const result = model.id?.endsWith('-models-unavailable') ? undefined
-            : testResults[healthKey(accountId, model.id)] ?? testResults[model.id];
-          return { accountId, result };
-        }}
-        onTest={handleTest}
-        onSetDisabled={(model, accountId, disabled) => {
-          if (accountId != null) void setModelDisabled(accountId, model.id, disabled).catch(() => {
-            // The store reports the error via modelsError.
-          });
-        }}
-        onAssign={handleAssignModel}
-      />
+      <div className="space-y-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
+          {pagedModels.map((model) => {
+            const isPlaceholder = model.id?.endsWith('-models-unavailable');
+            const cardAccountId = modelAccountId(model.owned_by, model.id);
+            const cardResult = !isPlaceholder
+              ? testResults[healthKey(cardAccountId, model.id)] ?? testResults[model.id]
+              : undefined;
+            return (
+              <ModelGridCard
+                key={`${model.owned_by}:${model.id}`}
+                model={model}
+                cardAccountId={cardAccountId}
+                cardResult={cardResult}
+                queueBusy={queueBusy}
+                onTest={handleTest}
+                onSetDisabled={(disabled) => {
+                  if (cardAccountId != null) void setModelDisabled(cardAccountId, model.id, disabled).catch(() => {
+                    // The store reports the error via modelsError.
+                  });
+                }}
+                onAssign={() => handleAssignModel(model)}
+              />
+            );
+          })}
+        </div>
+        <Pagination
+          page={modelMeta.page}
+          pageSize={MODEL_PAGE_SIZE}
+          totalItems={filteredModels.length}
+          onPageChange={setModelPage}
+        />
+        {filteredModels.length === 0 && !isLoading && (
+          <div className="py-20 text-center border-2 border-dashed border-border rounded-3xl">
+            <p className="text-sm text-muted-foreground font-medium italic">
+              {providers.length === 0 ? t('models.noAccountsConnected') : t('models.noModelsFound')}
+            </p>
+          </div>
+        )}
+      </div>
         </div>
         )}
 
