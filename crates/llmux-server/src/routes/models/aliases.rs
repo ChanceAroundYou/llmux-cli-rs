@@ -576,6 +576,17 @@ pub async fn set_model_alias(
         .and_then(|v| v.as_i64());
     let upstream_api = llmux_core::protocol::DownstreamMode::from_str(body.get("upstream_api").and_then(Value::as_str).unwrap_or("default")).as_str().to_string();
 
+    {
+        let ids = account_ids.as_deref().and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok()).unwrap_or_default();
+        let Ok(targets) = super::RetiredTargets::load(&state.pool).await else {
+            return crate::error::simple_error("Cannot check account categories", StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        if ids.iter().any(|id| targets.contains(*id, &target_model))
+            || (ids.is_empty() && targets.provider_retired(provider_id.as_deref().unwrap_or_default(), &target_model)) {
+            return crate::error::simple_error("This account or model is retired", StatusCode::BAD_REQUEST);
+        }
+    }
+
     // codex 账户只有 Responses 一种形状（`…/backend-api/codex` 拼不出
     // `/chat/completions`）。别名指向 codex 账户时，无论客户端传什么
     // upstream_api 一律存 responses —— 否则库里留着一个永远不该生效的值，

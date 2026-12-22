@@ -8,6 +8,57 @@ pub mod summary;
 pub mod testing;
 pub mod verify;
 
+/// Only account metadata, never credentials. Load once per batch so retired
+/// candidates can be skipped before scheduling work without changing indices.
+#[derive(Default)]
+pub(crate) struct RetiredTargets {
+    policies: std::collections::HashMap<i64, (bool, llmux_core::adapters::Retirement)>,
+    providers: std::collections::HashMap<String, Vec<i64>>,
+    pub(crate) aliases: std::collections::HashMap<String, i64>,
+}
+
+pub(crate) fn retirement(row: &sqlx::sqlite::SqliteRow) -> llmux_core::adapters::Retirement {
+    use sqlx::Row;
+    llmux_core::adapters::Retirement::classify(row.get::<Option<&str>, _>("category").unwrap_or_default(),
+        ["base_url", "chat_endpoint", "responses_endpoint", "messages_endpoint", "anthropic_base_url"]
+            .map(|key| row.get::<Option<&str>, _>(key)))
+}
+
+impl RetiredTargets {
+    pub(crate) async fn load(pool: &sqlx::SqlitePool) -> Result<Self, sqlx::Error> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id, category, base_url, chat_endpoint, responses_endpoint, messages_endpoint,
+            anthropic_base_url, alias, provider_id, is_active FROM accounts").fetch_all(pool).await?;
+        let mut targets = Self::default();
+        for row in rows {
+            let id = row.try_get("id")?;
+            let active = row.try_get::<i64, _>("is_active")? == 1;
+            targets.policies.insert(id, (active, retirement(&row)));
+            targets.aliases.insert(row.try_get("alias")?, id);
+            if active {
+                targets.providers.entry(row.try_get("provider_id")?).or_default().push(id);
+            }
+        }
+        Ok(targets)
+    }
+
+    pub(crate) fn contains(&self, id: i64, model: &str) -> bool {
+        self.policies.get(&id).is_some_and(|(_, policy)| policy.rejects(model))
+    }
+
+    pub(crate) fn routable(&self, id: i64, model: &str) -> bool {
+        self.policies.get(&id).is_some_and(|(active, policy)| *active && !policy.rejects(model))
+    }
+
+    pub(crate) fn provider_retired(&self, provider: &str, model: &str) -> bool {
+        if provider.is_empty() { return false; }
+        match self.providers.get(provider) {
+            Some(ids) => ids.iter().all(|id| self.contains(*id, model)),
+            None => self.aliases.get(provider).is_some_and(|id| self.contains(*id, model)),
+        }
+    }
+}
+
 use serde::{Deserialize, Serialize};
 
 pub use aggregate::{delete_aggregate_alias, list_aggregate_aliases, set_aggregate_active, set_aggregate_alias, set_aggregate_lock};

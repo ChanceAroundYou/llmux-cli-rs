@@ -238,8 +238,7 @@ async fn send_probe(
     let request = build_probe_request(account, model, protocol);
     let mut headers = request.headers.clone();
     // Console Go 的 x-opencode-session / UA：探测不走 execute_provider_request，
-    // 必须在这里补，否则 400 MissingSessionID。zen 同理：build_passthrough 里
-    // 已经注入（UA + ses_），这里只补 Console Go 那套，别动 zen 的。
+    // 必须在这里补，否则 400 MissingSessionID。
     crate::adapters::apply_upstream_identity_headers(&request.method, &request.url, &mut headers);
     let mut req = client.post(&request.url);
     for (key, value) in &headers {
@@ -322,8 +321,6 @@ async fn send_probe(
 fn native_provider(account: &Account, provider_type: &str) -> Option<&'static str> {
     if crate::adapters::is_gemini_pro(account) {
         Some("gemini")
-    } else if crate::adapters::is_dots_native(account) {
-        Some("dots")
     } else if provider_type == "anthropic" {
         Some("anthropic")
     } else if provider_type == "gemini" {
@@ -340,6 +337,9 @@ pub async fn run_probe(
     provider_type: &str,
     mode: DownstreamMode,
 ) -> ProbeOutcome {
+    if crate::adapters::retired_model(account, model) {
+        return ProbeOutcome { native: false, protocols: vec![], supported: vec![], mismatched_config: None };
+    }
     if let Some(native_type) = native_provider(account, provider_type) {
         let native = native_probe(client, account, model, native_type).await;
         return ProbeOutcome {
@@ -421,45 +421,6 @@ async fn native_probe(
     model: &str,
     provider_type: &str,
 ) -> ProtocolProbe {
-    // Dot 原生探活：没有 HTTP 端点。经哨兵走 execute 的 WS 运行流发一条
-    // 最小请求（PROBE_PROMPT），200 且 body 不报失败即账户可用。
-    if provider_type == "dots" {
-        let start = std::time::Instant::now();
-        let request = crate::adapters::build_passthrough_with_beta(
-            account,
-            Protocol::Chat,
-            &json!({
-                "model": model,
-                "messages": [{"role": "user", "content": PROBE_PROMPT}],
-                "max_tokens": PROBE_MAX_TOKENS
-            }),
-            None,
-        );
-        return match crate::adapters::execute_provider_request(&request).await {
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                let failure = body_reports_failure(&body);
-                let ok = status.is_success() && failure.is_none();
-                ProtocolProbe {
-                    protocol: Protocol::Chat,
-                    ok,
-                    status: status.as_u16(),
-                    error: if ok { String::new() } else { failure.unwrap_or_else(|| body.clone()) },
-                    body,
-                    latency_ms: start.elapsed().as_millis() as i64,
-                }
-            }
-            Err(e) => ProtocolProbe {
-                protocol: Protocol::Chat,
-                ok: false,
-                status: 0,
-                error: e.to_string(),
-                body: String::new(),
-                latency_ms: start.elapsed().as_millis() as i64,
-            },
-        };
-    }
     let (protocol, request) = if provider_type == "anthropic" {
         let base = endpoint_for(account, Protocol::Messages)
             .or(account.base_url.as_deref())
@@ -1258,7 +1219,6 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
-        dots_auth_json: String::new(),
             category: "custom".to_string(),
         }
     }
@@ -1273,14 +1233,6 @@ mod tests {
         }
     }
 
-    /// zen 账户：`category=zen` + 自配直连地址。
-    fn zen_account() -> Account {
-        Account {
-            provider_id: "zen".into(),
-            category: "zen".into(),
-            ..account("zen", "https://opencode.ai/zen/v1", Some("https://opencode.ai/zen/v1"), None)
-        }
-    }
 
     #[test]
     fn gemini_pro_probe_stays_native_when_provider_id_is_custom() {
@@ -1293,42 +1245,6 @@ mod tests {
         };
         assert_eq!(native_provider(&a, "custom"), Some("gemini"));
         assert_eq!(native_provider(&a, "openai"), Some("gemini"));
-    }
-
-    #[test]
-    fn zen_probe_carries_identity_headers_and_free_tier_body() {
-        // spec §4/§5：拨测走真实改写路径（build_passthrough），不是裸 POST ——
-        // 否则门直接 403，拨测永远红。chat 形：stream 强制 true + bash/read 注入。
-        let a = zen_account();
-        let req = build_probe_request(&a, "cat-jam-free", Protocol::Chat);
-        assert_eq!(req.url, "https://opencode.ai/zen/v1/chat/completions");
-        assert_eq!(req.headers["user-agent"], crate::adapters::ZEN_USER_AGENT);
-        assert!(req.headers["x-opencode-session"].starts_with("ses_"));
-        assert_eq!(req.body["stream"], serde_json::json!(true));
-        let names: Vec<_> = req.body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
-            .collect();
-        assert!(names.contains(&"bash".to_string()) && names.contains(&"read".to_string()));
-    }
-
-    #[test]
-    fn zen_probe_responses_shape_uses_responses_tool_form() {
-        // responses 形错形会 400：工具名在顶层 `name`，不是 `function.name`。
-        let a = zen_account();
-        let req = build_probe_request(&a, "muse-spark-1.3-contributor-free", Protocol::Responses);
-        assert_eq!(req.url, "https://opencode.ai/zen/v1/responses");
-        assert_eq!(req.headers["user-agent"], crate::adapters::ZEN_USER_AGENT);
-        assert!(req.headers["x-opencode-session"].starts_with("ses_"));
-        let names: Vec<_> = req.body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap().to_string())
-            .collect();
-        assert!(names.contains(&"bash".to_string()) && names.contains(&"read".to_string()));
     }
 
     #[test]
@@ -1346,8 +1262,7 @@ mod tests {
     fn codex_probe_without_credentials_still_uses_the_fixed_backend() {
         // 凭据为空**不**回退到遗留地址（旧判据是会回退的，那正是拨测打
         // codex-api 的另一条路径）。宁可带空 Bearer 去上游拿 401。
-        let a = Account { codex_auth_json: String::new(),
-        dots_auth_json: String::new(), ..codex_account("http://codex-api:18080/v1") };
+        let a = Account { codex_auth_json: String::new(), ..codex_account("http://codex-api:18080/v1") };
         let req = build_probe_request(&a, "gpt-6-luna", Protocol::Responses);
         assert_eq!(req.url, "https://chatgpt.com/backend-api/codex/responses");
     }

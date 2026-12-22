@@ -25,6 +25,7 @@ use axum::{body::{to_bytes, Body}, http::{header, Method, Request, StatusCode}};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sqlx::Row;
+use std::sync::{Arc, Mutex, OnceLock};
 
 // --- mock upstreams -----------------------------------------------------------
 
@@ -2038,62 +2039,6 @@ async fn e2e_aggregate_default_responses_only_all_ingresses() {
     }
 }
 
-/// zen free tier forces `stream:true` upstream even for a non-streaming
-/// downstream. The aggregate dispatcher must assemble the SSE by TARGET
-/// protocol (chat vs responses) — the old codex-only coercion 502'd here.
-#[tokio::test]
-async fn e2e_aggregate_zen_nonstreaming_sse_coercion() {
-    let (upstream_a, _upstream_b) = spawn_mock_upstreams().await;
-
-    let state = llmux_server::test_state().await;
-    let app = llmux_server::app(state.clone());
-    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
-        .bind("e2e-zen-agg").bind("sk-zen-agg").bind("*")
-        .execute(&state.pool).await.unwrap();
-    let cookie = login(app.clone()).await;
-
-    let account = create_test_account(app.clone(), &cookie, json!({
-        "alias": "mock-zen",
-        "provider_id": "zen",
-        "category": "zen",
-        "api_key": "sk-mock",
-        "base_url": upstream_a,
-        "chat_endpoint": upstream_a,
-        "responses_endpoint": upstream_a,
-        "skip_validation": true,
-    })).await;
-    create_aggregate(app.clone(), &cookie, "zen-chat", account, "chat").await;
-    create_aggregate(app.clone(), &cookie, "zen-resp", account, "responses").await;
-
-    // Chat target: upstream answers chat SSE, downstream gets one JSON object.
-    let (status, resp, raw) = v1_post(app.clone(), "sk-zen-agg", "/v1/chat/completions",
-        ingress_request("chat", "zen-chat")).await;
-    assert_eq!(status, StatusCode::OK, "{status:?}\nraw={raw}");
-    assert_eq!(resp["object"], json!("chat.completion"), "{raw}");
-    assert!(raw.contains("A-chat-stream"), "{raw}");
-
-    // Responses target: upstream answers responses SSE, downstream gets JSON.
-    let (status, resp, raw) = v1_post(app.clone(), "sk-zen-agg", "/v1/responses",
-        ingress_request("responses", "zen-resp")).await;
-    assert_eq!(status, StatusCode::OK, "{status:?}\nraw={raw}");
-    assert_eq!(resp["object"], json!("response"), "{raw}");
-    assert!(raw.contains("A-resp-stream"), "{raw}");
-
-    // Cross-protocol: Chat ingress → Responses target.
-    let (status, resp, raw) = v1_post(app.clone(), "sk-zen-agg", "/v1/chat/completions",
-        ingress_request("chat", "zen-resp")).await;
-    assert_eq!(status, StatusCode::OK, "{status:?}\nraw={raw}");
-    assert_eq!(resp["object"], json!("chat.completion"), "{raw}");
-    assert!(raw.contains("A-resp-stream"), "{raw}");
-
-    // Cross-protocol: Responses ingress → Chat target.
-    let (status, resp, raw) = v1_post(app.clone(), "sk-zen-agg", "/v1/responses",
-        ingress_request("responses", "zen-chat")).await;
-    assert_eq!(status, StatusCode::OK, "{status:?}\nraw={raw}");
-    assert_eq!(resp["object"], json!("response"), "{raw}");
-    assert!(raw.contains("A-chat-stream"), "{raw}");
-}
-
 /// Mock that rejects `/chat/completions` with GitHub Copilot's
 /// `unsupported_api_for_model` and serves the same model on `/v1/messages`.
 async fn spawn_unsupported_chat_upstream() -> String {
@@ -2215,4 +2160,428 @@ async fn e2e_ordinary_alias_pointing_at_an_aggregate_alias_all_ingresses() {
         assert_eq!(status, StatusCode::OK, "{ingress} stream via redirect alias: {status:?}\nraw={raw}");
         assert_ingress_stream(ingress, &raw);
     }
+}
+
+#[tokio::test]
+async fn codex_custom_exec_via_default_qwen_aggregate() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_a = format!("http://{}", listener.local_addr().unwrap());
+    let mock = axum::Router::new()
+        .route("/responses", axum::routing::post(|| async { axum::Json(responses_body("native")) }))
+        .route("/chat/completions", axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            if body.get("tools").is_none() { return axum::Json(chat_completion_body("probe")).into_response(); }
+            let f = &body["tools"][0]["function"];
+            assert_eq!(f["name"], "exec");
+            assert_eq!(f["parameters"]["required"], json!(["input"]));
+            let args = if body["messages"][0]["content"] == "bad" {
+                json!({"cmd":"not-js"})
+            } else { json!({"input":"const n = 1;"}) };
+            let call = json!({"index":0,"id":"call_test","type":"function","function":{"name":"exec","arguments":args.to_string()}});
+            let msg = json!({"role":"assistant","tool_calls":[call]});
+            if body["stream"] == true {
+                let chunk = json!({"choices":[{"delta":msg,"finish_reason":"tool_calls"}]});
+                return sse_response(format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+            }
+            axum::Json(json!({"choices":[{"message":msg,"finish_reason":"tool_calls"}]})).into_response()
+        }));
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
+        .bind("e2e-redir-agg").bind("sk-redir-agg").bind("*")
+        .execute(&state.pool).await.unwrap();
+    let cookie = login(app.clone()).await;
+
+    let account = create_test_account(app.clone(), &cookie, json!({
+        "alias": "redir-agg-acct",
+        "provider_id": "openai",
+        "api_key": "sk-mock",
+        "base_url": upstream_a,
+        "chat_endpoint": upstream_a,
+        "responses_endpoint": null,
+        "messages_endpoint": upstream_a,
+        "anthropic_base_url": upstream_a,
+        "default_protocol": "chat",
+        "skip_validation": true,
+    })).await;
+    let (status, _) = api_post(app.clone(), &cookie, "/api/aggregate-aliases", json!({
+        "alias":"redir-agg-target", "candidates":[{"account_id":account,"model":"Qwen4-35B-A3B"}],
+        "upstream_api":"default"
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 重定向写法：不绑账户、不指 provider，target_model 就是那条聚合别名
+    let (status, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
+        "alias": "to-agg",
+        "target_model": "redir-agg-target",
+        "upstream_api": "chat",
+    })).await;
+    assert_eq!(status, StatusCode::OK, "redirect alias: {body:?}");
+
+    for (stream, text) in [(false,"ok"),(true,"ok"),(true,"bad"),(false,"bad")] {
+        let request = json!({"model":"to-agg","stream":stream,"input":[
+            {"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]},
+            {"role":"user","content":text}
+        ]});
+        let (status, _, raw) = v1_post(app.clone(), "sk-redir-agg", "/v1/responses", request).await;
+        if text == "ok" {
+            assert_eq!(status, StatusCode::OK, "{raw}");
+            assert!(raw.contains("custom_tool_call") && raw.contains("call_test") && raw.contains("const n = 1;"), "{raw}");
+            if stream { assert!(raw.contains("response.completed")); }
+        } else {
+            assert!(!raw.contains("not-js") && !raw.contains("response.completed"), "{raw}");
+            if stream { assert!(raw.contains("response.failed"), "{raw}"); }
+            else { assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}"); }
+        }
+    }
+}
+
+#[tokio::test]
+async fn retired_routes_are_hidden_and_mixed_routes_use_paid_backup() {
+    let (base, _) = spawn_mock_upstreams().await;
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    let cookie = login(app.clone()).await;
+    let (status, _) = api_post(app.clone(), &cookie, "/api/accounts", json!({
+        "alias":"obsolete", "provider_id":"openai", "category":"dots", "skip_validation":true
+    })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    sqlx::query("INSERT INTO api_keys (name,key,allowed_models) VALUES ('test','test-retired','*')")
+        .execute(&state.pool).await.unwrap();
+    let id = create_test_account(app.clone(), &cookie, json!({
+        "alias":"zen-test", "provider_id":"openai", "category":"zen", "api_key":"mock",
+        "base_url":base, "chat_endpoint":base, "default_protocol":"chat", "skip_validation":true
+    })).await;
+    sqlx::query("INSERT INTO model_aliases (alias,target_model,account_ids) VALUES ('old','old-free',?), ('redirect','gone',NULL)")
+        .bind(json!([id]).to_string()).execute(&state.pool).await.unwrap();
+    let mut candidates = vec![json!({"account_id":id, "model":"old-free"})];
+    for alias in ["gone", "mixed"] {
+        sqlx::query("INSERT INTO aggregate_aliases (alias,candidates) VALUES (?,?)")
+            .bind(alias).bind(json!(candidates).to_string()).execute(&state.pool).await.unwrap();
+        candidates.push(json!({"account_id":id, "model":"paid"}));
+    }
+    let req = Request::builder().uri("/v1/models").header(header::AUTHORIZATION, "Bearer test-retired")
+        .body(Body::empty()).unwrap();
+    let resp = llmux_server::test_request(app.clone(), req).await;
+    let list: Value = serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let ids: Vec<_> = list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["mixed"]);
+    for alias in ["old", "gone", "redirect", "mixed"] {
+        let (status, _, raw) = v1_post(app.clone(), "test-retired", "/v1/chat/completions",
+            json!({"model":alias,"messages":[{"role":"user","content":"test"}]})).await;
+        assert_eq!(status.is_success(), alias == "mixed", "{alias}: {status} {raw}");
+        if alias == "mixed" { assert!(raw.contains("A-chat"), "{raw}"); }
+    }
+}
+
+#[tokio::test]
+async fn boundary_restricted_key_discovery_and_execution() {
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name,key,allowed_models) VALUES ('test','limited',?)")
+        .bind(json!(["visible"]).to_string()).execute(&state.pool).await.unwrap();
+    sqlx::query("INSERT INTO model_aliases (alias,target_model,provider_id) VALUES ('visible','m','local'),('private','m','local')")
+        .execute(&state.pool).await.unwrap();
+    let mut failures = Vec::new();
+    for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens", "/v1beta/models/private:generateContent"] {
+        let (code, _, _) = v1_post(app.clone(), "limited", path,
+            json!({"model":"private","messages":[{"role":"user","content":"test"}],"input":"test","max_tokens":8})).await;
+        if code != StatusCode::UNAUTHORIZED { failures.push((path,code)); }
+    }
+    let req = Request::builder().uri("/v1/models").header(header::AUTHORIZATION, "Bearer limited").body(Body::empty()).unwrap();
+    let res = llmux_server::test_request(app, req).await;
+    let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let ids: Vec<_> = body["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!((failures,ids), (vec![],vec!["visible"]));
+}
+
+#[tokio::test]
+async fn boundary_mock_receives_only_authorized_live_requests() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let mock = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        // Account creation refreshes the model list independently of inference.
+        if uri.path() != "/models" { count.fetch_add(1, Ordering::SeqCst); }
+        async { axum::Json(chat_completion_body("sent")) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    let cookie = login(app.clone()).await;
+    let id = create_test_account(app.clone(), &cookie, json!({"alias":"mock-zen", "provider_id":"openai",
+        "category":"zen", "api_key":"mock", "base_url":base, "chat_endpoint":base,
+        "messages_endpoint":base, "default_protocol":"chat", "skip_validation":true})).await;
+    sqlx::query("INSERT INTO api_keys (name,key,allowed_models) VALUES ('test','limited',?)")
+        .bind(json!(["visible","old"]).to_string()).execute(&state.pool).await.unwrap();
+    for (alias, model) in [("private","paid"),("visible","paid"),("old","test-free")] {
+        sqlx::query("INSERT INTO model_aliases (alias,target_model,account_ids) VALUES (?,?,?)")
+            .bind(alias).bind(model).bind(json!([id]).to_string()).execute(&state.pool).await.unwrap();
+    }
+    for path in ["/v1/chat/completions","/v1/responses","/v1/messages","/v1/messages/count_tokens","/v1beta/models/private:generateContent"] {
+        let (code,_,_) = v1_post(app.clone(), "limited", path, json!({"model":"private","messages":[],"input":"test"})).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (code,_,_) = v1_post(app.clone(), "limited", "/v1beta/models/old:generateContent", json!({"contents":[]})).await;
+    assert!(!code.is_success());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let (code,_,_) = v1_post(app, "limited", "/v1/chat/completions", json!({"model":"visible","messages":[{"role":"user","content":"ok"}]})).await;
+    assert_eq!(code,StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// --- failure-log & grant-boundary contracts -----------------------------------
+
+/// 进程级 tracing 捕获：所有事件片段落进共享 buffer。本二进制里的测试共用
+/// 一个进程，所以隔离靠每个测试自己的唯一 canary，而不是私有 buffer。
+fn tracing_capture() -> &'static Arc<Mutex<Vec<String>>> {
+    static BUF: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+    BUF.get_or_init(|| {
+        let buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            // 对齐生产默认（RUST_LOG=info）：TRACE 会打开诊断 body dump，
+            // 那正是这些契约测试不允许看到的东西。
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(CaptureWriter(buf.clone()))
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        buf
+    })
+}
+
+#[derive(Clone)]
+struct CaptureWriter(Arc<Mutex<Vec<String>>>);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+    type Writer = CaptureSink;
+    fn make_writer(&'a self) -> Self::Writer {
+        CaptureSink(self.0.clone())
+    }
+}
+
+struct CaptureSink(Arc<Mutex<Vec<String>>>);
+
+impl std::io::Write for CaptureSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut fragments) = self.0.lock() {
+            // 上限：整个套件的测试共用一个 buffer；断言只做子串存在性，
+            // 100k 个 fragment 远多于任何一轮会产生的量。
+            if fragments.len() < 100_000 {
+                fragments.push(String::from_utf8_lossy(buf).into_owned());
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 失败的请求不得把请求正文写进日志。
+///
+/// 反证点是回归本身：任何失败分派路径重新把 body 交给记账函数并在
+/// INFO/WARN 打出片段，canary 就会出现在捕获 buffer 里，本测试变红。
+/// 两个阳性对照保证测试不是空转：捕获通道自身可用（selftest 事件在
+/// buffer 里），失败记账真的跑了（usage_logs 落了一行 success=0，
+/// 且 is_test=0 —— 保存别名后的后台拨测也写 usage_logs，但标 is_test=1）。
+#[tokio::test]
+async fn failure_logs_never_carry_request_body() {
+    let buf = tracing_capture();
+    let selftest_token = "TRACING-SELFTEST-6c1d9a";
+    tracing::info!("{selftest_token} capture-path-alive");
+
+    let state = llmux_server::app::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
+        .bind("e2e-faillog").bind("sk-faillog").bind("*")
+        .execute(&state.pool).await.unwrap();
+    let cookie = login(app.clone()).await;
+
+    // 死端点：连接被立即拒绝，不需要 mock upstream。
+    let account = create_test_account(app.clone(), &cookie, json!({
+        "alias": "faillog-acct",
+        "provider_id": "openai",
+        "api_key": "sk-mock",
+        "base_url": "http://127.0.0.1:9",
+        "chat_endpoint": "http://127.0.0.1:9",
+        "default_protocol": "chat",
+        "skip_validation": true,
+    })).await;
+    let (st, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
+        "alias": "faillog-x",
+        "target_model": "faillog-model",
+        "account_ids": [account],
+        "upstream_api": "chat",
+        "provider_id": "openai",
+    })).await;
+    assert_eq!(st, StatusCode::OK, "alias faillog-x: {body:?}");
+
+    let canary = "FAILLOG-CANARY-9f3c2a7e";
+    let (status, _resp, raw) = v1_post(app, "sk-faillog", "/v1/chat/completions", json!({
+        "model": "faillog-x",
+        "messages": [{"role": "user", "content": canary}],
+    })).await;
+    assert!(!status.is_success(), "dead upstream must fail, got {status} {raw}");
+
+    // 阳性对照 1：失败记账路径真的跑了（异步任务在响应之后才写库）。
+    let mut failed_rows = 0i64;
+    for _ in 0..100 {
+        failed_rows = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM usage_logs WHERE account_id = ? AND success = 0 AND is_test = 0",
+        )
+        .bind(account)
+        .fetch_one(&state.pool).await.unwrap();
+        if failed_rows > 0 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(failed_rows > 0, "no success=0 usage row landed — failure logging path never ran");
+
+    // 阳性对照 2 + 对共享 buffer 的否定断言。
+    let fragments = buf.lock().unwrap().clone();
+    assert!(
+        fragments.iter().any(|f| f.contains(selftest_token)),
+        "tracing capture is not installed — selftest event missing"
+    );
+    for f in &fragments {
+        assert!(!f.contains(canary), "request body leaked into logs: {f}");
+    }
+    assert!(
+        !fragments.iter().any(|f| f.contains("failed request snippet")),
+        "failed-request snippet logging regressed"
+    );
+}
+
+/// Grant 指向公共入口，而不是重定向目标：受限 key 只能用它实际说的那个
+/// 别名；给重定向背后的聚合名授权不会打开入口，反过来也一样。
+#[tokio::test]
+async fn restricted_key_grants_name_entry_not_redirect_target() {
+    let (upstream_a, _upstream_b) = spawn_mock_upstreams().await;
+    let state = llmux_server::app::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
+        .bind("e2e-rb-entry").bind("sk-rb-entry").bind(json!(["rb-to-agg"]).to_string())
+        .execute(&state.pool).await.unwrap();
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
+        .bind("e2e-rb-target").bind("sk-rb-target").bind(json!(["rb-agg-target"]).to_string())
+        .execute(&state.pool).await.unwrap();
+    let cookie = login(app.clone()).await;
+
+    let account = create_test_account(app.clone(), &cookie, json!({
+        "alias": "rb-acct",
+        "provider_id": "openai",
+        "api_key": "sk-mock",
+        "base_url": upstream_a,
+        "chat_endpoint": upstream_a,
+        "responses_endpoint": upstream_a,
+        "messages_endpoint": upstream_a,
+        "anthropic_base_url": upstream_a,
+        "default_protocol": "chat",
+        "skip_validation": true,
+    })).await;
+    create_aggregate(app.clone(), &cookie, "rb-agg-target", account, "default").await;
+
+    // 重定向写法：普通别名不绑账户、不指 provider，target 就是聚合名。
+    let (st, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
+        "alias": "rb-to-agg",
+        "target_model": "rb-agg-target",
+        "upstream_api": "chat",
+    })).await;
+    assert_eq!(st, StatusCode::OK, "redirect alias rb-to-agg: {body:?}");
+
+    let chat_body = |model: &str| json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+
+    // 1. 授权落在公共入口上 → 放行，且真的按聚合分派。
+    let (code, resp, raw) = v1_post(app.clone(), "sk-rb-entry", "/v1/chat/completions", chat_body("rb-to-agg")).await;
+    assert_eq!(code, StatusCode::OK, "entry grant: {code} {raw}");
+    assert!(resp.to_string().contains("A-chat"), "entry grant marker: {raw}");
+
+    // 2. 重定向目标不是入口 —— 哪怕它正是别名解析到的东西，也不可达。
+    let (code, _resp, raw) = v1_post(app.clone(), "sk-rb-entry", "/v1/chat/completions", chat_body("rb-agg-target")).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED, "redirect target must not be reachable: {raw}");
+
+    // 3. 给目标授权同样打不开入口。
+    let (code, _resp, raw) = v1_post(app.clone(), "sk-rb-target", "/v1/chat/completions", chat_body("rb-to-agg")).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED, "target grant must not open the entry: {raw}");
+
+    // 4. 聚合名本身就是被请求的入口且被授权时，照常分派。
+    let (code, resp, raw) = v1_post(app, "sk-rb-target", "/v1/chat/completions", chat_body("rb-agg-target")).await;
+    assert_eq!(code, StatusCode::OK, "aggregate as entry: {code} {raw}");
+    assert!(resp.to_string().contains("A-chat"), "aggregate entry marker: {raw}");
+}
+
+/// 真实存在的带前缀路由不得继承更短路由的授权；两种写法并存时精确别名
+/// 优先于前缀剥掉的写法（客户端拼写 claude-<alias> 只在没有同名真别名
+/// 时才解析回 <alias>）。
+#[tokio::test]
+async fn prefixed_route_does_not_inherit_shorter_grant() {
+    let (upstream_a, _upstream_b) = spawn_mock_upstreams().await;
+    let state = llmux_server::app::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
+        .bind("e2e-pfx-short").bind("sk-pfx-short").bind(json!(["d4x"]).to_string())
+        .execute(&state.pool).await.unwrap();
+    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
+        .bind("e2e-pfx-full").bind("sk-pfx-full").bind(json!(["claude-d4x"]).to_string())
+        .execute(&state.pool).await.unwrap();
+    let cookie = login(app.clone()).await;
+
+    let account = create_test_account(app.clone(), &cookie, json!({
+        "alias": "pfx-acct",
+        "provider_id": "openai",
+        "api_key": "sk-mock",
+        "base_url": upstream_a,
+        "chat_endpoint": upstream_a,
+        "responses_endpoint": upstream_a,
+        "messages_endpoint": upstream_a,
+        "anthropic_base_url": upstream_a,
+        "default_protocol": "chat",
+        "skip_validation": true,
+    })).await;
+    let (st, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
+        "alias": "d4x",
+        "target_model": "d4x-model",
+        "account_ids": [account],
+        "upstream_api": "chat",
+        "provider_id": "openai",
+    })).await;
+    assert_eq!(st, StatusCode::OK, "alias d4x: {body:?}");
+
+    // Phase 1 —— 库里还没有叫 "claude-d4x" 的别名：这个拼写只是 "d4x"
+    // 的客户端写法，继承它的授权，按 chat 端点分派。
+    let (code, resp, raw) = v1_post(app.clone(), "sk-pfx-short", "/v1/chat/completions",
+        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "hi"}]})).await;
+    assert_eq!(code, StatusCode::OK, "prefixed spelling of granted alias: {code} {raw}");
+    assert!(resp.to_string().contains("A-chat"), "resolved via d4x (chat): {raw}");
+
+    // Phase 2 —— 现在库里真有了叫 "claude-d4x" 的别名（responses 协议）。
+    // 它自己是另一条路由，不能蹭 "d4x" 的授权。
+    let (st, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
+        "alias": "claude-d4x",
+        "target_model": "d4x-resp-model",
+        "account_ids": [account],
+        "upstream_api": "responses",
+        "provider_id": "openai",
+    })).await;
+    assert_eq!(st, StatusCode::OK, "real prefixed alias: {body:?}");
+
+    // is_test=0：保存别名后的后台拨测也会写 usage_logs，但标 is_test=1。
+    let rows_before = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_logs WHERE is_test = 0")
+        .fetch_one(&state.pool).await.unwrap();
+
+    // 短授权不再覆盖真实的前缀路由，且被拒的请求不得触达上游。
+    let (code, _resp, raw) = v1_post(app.clone(), "sk-pfx-short", "/v1/chat/completions",
+        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "hi"}]})).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED, "real prefixed route inherited the shorter grant: {raw}");
+    let rows_after = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_logs WHERE is_test = 0")
+        .fetch_one(&state.pool).await.unwrap();
+    assert_eq!(rows_before, rows_after, "a denied request must not dispatch");
+
+    // 精确授权放行，且解析选中精确别名（responses → A-resp），不是剥前缀的写法。
+    let (code, resp, raw) = v1_post(app, "sk-pfx-full", "/v1/chat/completions",
+        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "hi"}]})).await;
+    assert_eq!(code, StatusCode::OK, "exact prefixed grant: {code} {raw}");
+    assert!(resp.to_string().contains("A-resp"), "exact alias must win over prefix stripping: {raw}");
 }

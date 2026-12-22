@@ -883,3 +883,23 @@ async fn a_hand_picked_candidate_with_conflicting_upstream_api_is_rejected_too()
     .await;
     assert_eq!(st, StatusCode::OK, "候选不强制协议时不该拦：{body:?}");
 }
+
+#[tokio::test]
+async fn retired_targets_cannot_be_saved_even_when_skipping_validation() {
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    let cookie = login(&app).await;
+    let id = create_account(&app, &cookie, "legacy", "http://127.0.0.1:9").await;
+    for (category, model) in [("dots", "example"), ("zen", "example-free")] {
+        sqlx::query("UPDATE accounts SET category=? WHERE id=?").bind(category).bind(id)
+            .execute(&state.pool).await.unwrap();
+        for (path, body) in [
+            ("/api/models/aliases", json!({"alias":"ordinary", "target_model":model, "account_ids":[id], "skip_validation":true})),
+            ("/api/aggregate-aliases", json!({"alias":"group", "candidates":[{"account_id":id,"model":model}], "skip_validation":true})),
+        ] {
+            let (status, body) = api_post(&app, &cookie, path, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.to_string().contains("retired"), "{body}");
+        }
+    }
+}

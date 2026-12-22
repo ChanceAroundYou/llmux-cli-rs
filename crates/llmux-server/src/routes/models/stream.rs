@@ -42,7 +42,7 @@ pub async fn stream_available_models(
         // 先只读 active id（不解密 API key），把 ?accounts= 过滤和缓存新鲜度都算完，
         // 再用 get_accounts_by_ids 加载真正要刷新的那几个账户。
         let active_ids: Vec<i64> = match sqlx::query(
-            "SELECT id FROM accounts WHERE is_active = 1 ORDER BY weight DESC, id ASC",
+            "SELECT id FROM accounts WHERE is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY weight DESC, id ASC",
         )
         .fetch_all(&state_task.pool)
         .await
@@ -227,11 +227,12 @@ fn now_secs() -> i64 {
 }
 
 async fn load_snapshot(pool: &sqlx::SqlitePool) -> (Vec<Value>, Vec<Value>) {
-    let rows = sqlx::query("SELECT c.account_id, c.alias, c.models_json, c.error, c.updated_at, a.category FROM account_model_cache c JOIN accounts a ON a.id = c.account_id AND a.is_active = 1 ORDER BY c.updated_at DESC")
+    let rows = sqlx::query("SELECT c.account_id, c.alias, c.models_json, c.error, c.updated_at, a.category, a.base_url, a.chat_endpoint, a.responses_endpoint, a.messages_endpoint, a.anthropic_base_url FROM account_model_cache c JOIN accounts a ON a.id = c.account_id AND a.is_active = 1 AND COALESCE(a.category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY c.updated_at DESC")
         .fetch_all(pool).await.unwrap_or_default();
     let mut all: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut per_account: Vec<Value> = Vec::new();
+    let disabled = super::available::DisabledSnapshot::load(pool).await;
     for r in &rows {
         let account_id: i64 = r.try_get("account_id").unwrap_or(0);
         let alias: String = r.try_get("alias").unwrap_or_default();
@@ -240,9 +241,12 @@ async fn load_snapshot(pool: &sqlx::SqlitePool) -> (Vec<Value>, Vec<Value>) {
         let err: Option<String> = r.try_get("error").unwrap_or(None);
         let updated_at: i64 = r.try_get("updated_at").unwrap_or(0);
         let mut models: Vec<Value> = serde_json::from_str(&j).unwrap_or_default();
+        let policy = super::retirement(&r);
+        models.retain(|m| !policy.rejects(m["id"].as_str().unwrap_or_default()));
         if category == "gemini-pro" {
             models = llmux_core::gemini_catalog::collapse_family_rows(&models);
         }
+        if let Some(flags) = &disabled { flags.apply(account_id, &mut models); }
         for m in &models {
             let id = m.get("id").and_then(Value::as_str).unwrap_or("");
             let key = format!("{}:{}", alias, id);
@@ -304,7 +308,6 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
-            dots_auth_json: String::new(),
             category: "custom".to_string(),
         }
     }

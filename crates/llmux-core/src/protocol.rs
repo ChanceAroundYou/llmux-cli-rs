@@ -1,8 +1,5 @@
 use crate::adapters::Account;
 
-/// Dot 原生哨兵 base：恒定字面量，build 识别后产出哨兵 ProviderRequest，
-/// execute 内分流到 WS。不代表真实 HTTP 地址，不得拼后缀发出。
-pub const DOTS_SENTINEL_BASE: &str = "llmux-dots://native";
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +56,51 @@ impl DownstreamMode {
     }
 }
 
+/// The subset of `Account` needed to answer protocol-support questions.
+///
+/// Smart routing evaluates candidates before decrypting/loading full accounts,
+/// so keeping this profile separate avoids loading API keys on the decision path.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountProtocolProfile<'a> {
+    pub category: &'a str,
+    pub base_url: Option<&'a str>,
+    pub anthropic_base_url: Option<&'a str>,
+    pub chat_endpoint: Option<&'a str>,
+    pub responses_endpoint: Option<&'a str>,
+    pub messages_endpoint: Option<&'a str>,
+    pub default_protocol: Option<&'a str>,
+}
+
+impl<'a> From<&'a Account> for AccountProtocolProfile<'a> {
+    fn from(a: &'a Account) -> Self {
+        Self {
+            category: a.category.as_str(),
+            base_url: a.base_url.as_deref(),
+            anthropic_base_url: a.anthropic_base_url.as_deref(),
+            chat_endpoint: a.chat_endpoint.as_deref(),
+            responses_endpoint: a.responses_endpoint.as_deref(),
+            messages_endpoint: a.messages_endpoint.as_deref(),
+            default_protocol: a.default_protocol.as_deref(),
+        }
+    }
+}
+
 pub fn supports(a: &Account, p: Protocol) -> bool {
-    endpoint_for(a, p).is_some()
+    supports_profile(&AccountProtocolProfile::from(a), p)
+}
+
+pub fn supports_profile(profile: &AccountProtocolProfile<'_>, p: Protocol) -> bool {
+    endpoint_for_profile(profile, p).is_some()
 }
 
 pub fn endpoint_for(a: &Account, p: Protocol) -> Option<&str> {
+    endpoint_for_profile(&AccountProtocolProfile::from(a), p)
+}
+
+pub fn endpoint_for_profile<'a>(
+    profile: &AccountProtocolProfile<'a>,
+    p: Protocol,
+) -> Option<&'a str> {
     // 固定地址账户只有 codex：它的后端只认 Responses，地址代码里固定 ——
     // 配错只会指向不存在的容器（codex-api 那次）。zen 是普通账户同形，
     // 地址账户自配（base_url），spec §2 不许钉常量。
@@ -72,23 +109,13 @@ pub fn endpoint_for(a: &Account, p: Protocol) -> Option<&str> {
     // 而不是把它当 Anthropic 端点去 POST `/v1/messages`
     // （见 `v1/anthropic.rs` 的 `anthropic_base` / `openai_base` 选择）。
     // codex 的后端只认 Responses（`…/backend-api/codex` 拼不出 chat/messages）。
-    if a.category.as_str() == "codex" && p != Protocol::Messages {
+    if profile.category == "codex" && p != Protocol::Messages {
         return Some(crate::codex_compat::CODEX_BACKEND_BASE);
     }
-    // Dot 原生账户：后端是 WS（codex-cloud-backend），没有 HTTP base。
-    // 只声明 Chat 可用（实际 URL 由 build 的哨兵接管）；
-    // Responses/Messages 返回 None，走 llmux 的转换分支落到 Chat。
-    if crate::adapters::is_dots_native(a) {
-        return match p {
-            Protocol::Chat => Some(DOTS_SENTINEL_BASE),
-            _ => None,
-        };
-    }
-    // Google AI Pro 的额度在 Antigravity 通道，且只接受 Gemini
     // `generateContent` 形状。这里只声明「Chat 可用」，实际 URL/body 由
     // `code_assist::build_request`（异步读取 project）构造 —— 不要让旧的
     // base_url 把请求拼到不存在的 `/chat/completions`。
-    if crate::adapters::is_gemini_pro(a) {
+    if profile.category == "gemini-pro" {
         return match p {
             Protocol::Chat => Some(crate::gemini_auth::ANTIGRAVITY_BASE),
             _ => None,
@@ -98,27 +125,24 @@ pub fn endpoint_for(a: &Account, p: Protocol) -> Option<&str> {
     // chat source of truth; chat_endpoint remains as legacy-compat fallback
     // (e.g. clients explicitly clearing base_url while keeping chat_endpoint).
     match p {
-        Protocol::Chat => a
+        Protocol::Chat => profile
             .base_url
-            .as_deref()
             .filter(|s| !s.is_empty())
-            .or_else(|| a.chat_endpoint.as_deref().filter(|s| !s.is_empty())),
-        Protocol::Responses => a
+            .or_else(|| profile.chat_endpoint.filter(|s| !s.is_empty())),
+        Protocol::Responses => profile
             .responses_endpoint
-            .as_deref()
             .filter(|s| !s.is_empty())
-            .or_else(|| a.base_url.as_deref().filter(|s| !s.is_empty())),
+            .or_else(|| profile.base_url.filter(|s| !s.is_empty())),
         // Messages deliberately does NOT fall back to base_url: base_url is an
         // OpenAI-compatible endpoint, and treating it as an Anthropic one would
         // make chat-only accounts POST /v1/messages blindly. Note the route
         // itself usually *does* exist on these hosts (opencode.ai/zen/go/v1/messages
         // answers JSON, not 404) — whether a given model is served there is
         // per-model, so this is about not guessing, not about the route missing.
-        Protocol::Messages => a
+        Protocol::Messages => profile
             .messages_endpoint
-            .as_deref()
             .filter(|s| !s.is_empty())
-            .or_else(|| a.anthropic_base_url.as_deref().filter(|s| !s.is_empty())),
+            .or_else(|| profile.anthropic_base_url.filter(|s| !s.is_empty())),
     }
 }
 
@@ -127,22 +151,30 @@ pub fn target_protocol(
     mode: DownstreamMode,
     account: &Account,
 ) -> Protocol {
+    target_protocol_profile(ingress, mode, &AccountProtocolProfile::from(account))
+}
+
+pub fn target_protocol_profile(
+    ingress: Protocol,
+    mode: DownstreamMode,
+    profile: &AccountProtocolProfile<'_>,
+) -> Protocol {
     // codex 原生账户只有 Responses 一种形状：它的后端是 `…/backend-api/codex`，
     // 拼 `/chat/completions` 只会 404。所以别名把 upstream_api 配成 /chat 时
     // **不能照办** —— 否则配置一错，路由就静默拼出一个不存在的路径。
     // 放在最前面：任何 mode（含 forced）都不例外，配置对 codex 不再有影响。
-    if crate::adapters::is_gemini_pro(account) || crate::adapters::is_dots_native(account) {
+    if profile.category == "gemini-pro" {
         return Protocol::Chat;
     }
-    if crate::adapters::is_codex_native(account) {
+    if profile.category == "codex" {
         return Protocol::Responses;
     }
     match mode {
         DownstreamMode::Default => {
-            if supports(account, ingress) {
+            if supports_profile(profile, ingress) {
                 ingress
             } else {
-                default_protocol_for(account)
+                default_protocol_for_profile(profile)
             }
         }
         DownstreamMode::Chat => Protocol::Chat,
@@ -152,7 +184,11 @@ pub fn target_protocol(
 }
 
 pub fn default_protocol_for(a: &Account) -> Protocol {
-    match a.default_protocol.as_deref().unwrap_or("chat") {
+    default_protocol_for_profile(&AccountProtocolProfile::from(a))
+}
+
+pub fn default_protocol_for_profile(profile: &AccountProtocolProfile<'_>) -> Protocol {
+    match profile.default_protocol.unwrap_or("chat") {
         "responses" => Protocol::Responses,
         "messages" => Protocol::Messages,
         _ => Protocol::Chat,

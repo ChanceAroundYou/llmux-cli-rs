@@ -335,9 +335,8 @@
     "categoryOptions": {
       "custom": "自定义",
       "codex": "Codex",
-      "zen": "Zen",
-      "gemini-pro": "Antigravity",
-      "dots": "Dot"
+      "zen": "Zen（仅付费）",
+      "gemini-pro": "Antigravity"
     },
     "codexConfigured": "已登录",
     "codexNotConfigured": "Codex 还没登录",
@@ -403,10 +402,20 @@
       "catalog": "模型目录",
       "health": "健康"
     },
+    "allAccounts": "全部账户",
+    "selectProbeAccount": "选择一个账户后可批量拨测",
+    "testModelsDesc": "仅拨测该账户中符合筛选的可用模型",
+    "testModels": "拨测模型",
     "addMenu": {
-      "label": "新增",
-      "aliasHint": "绑定账户，或重定向到模型或其他路由。",
-      "aggregateHint": "配置候选优先级、故障转移和分流。"
+      "label": "新增路由",
+      "strategy": "路由策略",
+      "direct": "指定目标",
+      "directHint": "绑定账户和模型，或转发到已有路由。",
+      "fallback": "故障转移",
+      "fallbackHint": "按优先级尝试候选，当前候选失败时切换。",
+      "adaptive": "自适应分流",
+      "adaptiveHint": "主候选变慢时，将部分请求分给备用候选。可设置分流上限。",
+      "next": "配置目标"
     },
     "pagination": {
       "prev": "上一页",

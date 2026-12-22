@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -224,7 +224,7 @@ pub async fn expand_alias_candidate(
         let ids = &resolution.account_ids;
         let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
         let sql = format!(
-            "SELECT id FROM accounts WHERE id IN ({}) AND is_active = 1 ORDER BY weight DESC, id ASC",
+            "SELECT id FROM accounts WHERE id IN ({}) AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY weight DESC, id ASC",
             placeholders.join(",")
         );
         let mut query = sqlx::query(&sql);
@@ -239,7 +239,7 @@ pub async fn expand_alias_candidate(
         declared = ids.clone();
     } else if !resolution.provider_id.is_empty() {
         let rows = sqlx::query(
-            "SELECT id FROM accounts WHERE provider_id = ? AND is_active = 1 ORDER BY weight DESC, id ASC",
+            "SELECT id FROM accounts WHERE provider_id = ? AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY weight DESC, id ASC",
         )
         .bind(&resolution.provider_id)
         .fetch_all(pool)
@@ -628,6 +628,18 @@ pub const CONFIRMATIONS_FOR_RECOVERY: u8 = 1;
 /// 回升只要 1 次确认，不受这个窗口约束。
 pub const PENDING_WINDOW_SECS: u64 = 1800;
 
+/// Bounded recent traffic outcome window per candidate. Smart routing uses
+/// these aggregates only (counts and a 0..1 rate), never request content.
+pub const OUTCOME_WINDOW: usize = 16;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CandidateHistory {
+    pub last_status: Option<bool>,
+    pub attempts: u32,
+    pub successes: u32,
+    pub success_rate: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AggregateEntry {
     pub active: usize,
@@ -638,6 +650,10 @@ pub struct AggregateEntry {
     pub probe_backoff_secs: u64,
     pub last_probe: Instant,
     pub last_status: Vec<Option<bool>>,
+    /// Bounded recent traffic outcomes (true=success, false=failure), one
+    /// window per candidate. Used only for selection scoring/explanation;
+    /// failure status semantics stay in `last_status`.
+    pub recent_outcomes: Vec<VecDeque<bool>>,
     /// C-B2：锁定后该别名的探测与升降级全部冻结，直至解锁。
     /// 只在内存 + `aggregate_aliases.locked` 列（重启恢复），pending 状态不落库。
     pub locked: bool,
@@ -658,6 +674,7 @@ impl Default for AggregateEntry {
             probe_backoff_secs: PROBE_BACKOFF_BASE_SECS,
             last_probe: Instant::now(),
             last_status: Vec::new(),
+            recent_outcomes: Vec::new(),
             locked: false,
             degraded: false,
             split_acc: 0.0,
@@ -725,6 +742,33 @@ impl AggregateRouter {
 
     pub fn is_locked(&self, alias: &str) -> bool {
         self.entries.get(alias).map(|e| e.locked).unwrap_or(false)
+    }
+
+    /// Current bounded traffic history for each candidate (aligned to `len`).
+    /// Missing entries/candidates read as no attempts. Does not mutate state.
+    pub fn candidate_history(&self, alias: &str, len: usize) -> Vec<CandidateHistory> {
+        let Some(e) = self.entries.get(alias) else {
+            return vec![CandidateHistory::default(); len];
+        };
+        (0..len)
+            .map(|i| {
+                let last_status = e.last_status.get(i).copied().flatten();
+                let window = e.recent_outcomes.get(i);
+                let attempts = window.map(|w| w.len() as u32).unwrap_or(0);
+                let successes = window.map(|w| w.iter().filter(|&&ok| ok).count() as u32).unwrap_or(0);
+                let success_rate = if attempts > 0 {
+                    Some(successes as f64 / attempts as f64)
+                } else {
+                    None
+                };
+                CandidateHistory { last_status, attempts, successes, success_rate }
+            })
+            .collect()
+    }
+
+    /// True when the adaptive hysteresis latch is currently degraded.
+    pub fn is_degraded(&self, alias: &str) -> bool {
+        self.entries.get(alias).map(|e| e.degraded).unwrap_or(false)
     }
 
     /// 性能自适应分流：返回本请求应**先走**的下游候选下标。
@@ -821,6 +865,7 @@ impl AggregateRouter {
         e.active = active;
         e.locked = stored_locked;
         e.last_status = vec![None; len];
+        e.recent_outcomes = vec![VecDeque::new(); len];
         self.entries.insert(alias.to_string(), e);
         need_reset
     }
@@ -849,6 +894,9 @@ impl AggregateRouter {
         let e = self.entries.entry(alias.to_string()).or_default();
         if e.last_status.len() != len {
             e.last_status.resize(len, None);
+            e.recent_outcomes.resize_with(len, VecDeque::new);
+        } else if e.recent_outcomes.len() != len {
+            e.recent_outcomes.resize_with(len, VecDeque::new);
         }
         if e.active >= len && len > 0 {
             e.active = 0;
@@ -864,10 +912,20 @@ impl AggregateRouter {
         e
     }
 
+    fn note_outcome(e: &mut AggregateEntry, idx: usize, ok: bool) {
+        if let Some(window) = e.recent_outcomes.get_mut(idx) {
+            if window.len() == OUTCOME_WINDOW {
+                window.pop_front();
+            }
+            window.push_back(ok);
+        }
+    }
+
     pub fn note_candidate_failure(&mut self, alias: &str, idx: usize, len: usize) {
         let e = self.ensure_entry(alias, len);
         if idx < e.last_status.len() {
             e.last_status[idx] = Some(false);
+            Self::note_outcome(e, idx, false);
         }
     }
 
@@ -875,6 +933,7 @@ impl AggregateRouter {
         let e = self.ensure_entry(alias, len);
         if idx < e.last_status.len() {
             e.last_status[idx] = Some(true);
+            Self::note_outcome(e, idx, true);
         }
     }
 
@@ -896,6 +955,7 @@ impl AggregateRouter {
         }
         if hit < e.last_status.len() {
             e.last_status[hit] = Some(true);
+            Self::note_outcome(e, hit, true);
         }
         if hit == e.active {
             // 命中当前活跃：只中断**降级**方向（pending_target 在 active 之后）。
@@ -1274,7 +1334,7 @@ pub async fn get_account_by_id(
     encryption_secret: &str,
 ) -> anyhow::Result<Option<crate::adapters::Account>> {
     let row = sqlx::query(
-        "SELECT id, alias, provider_id, api_key, base_url, anthropic_base_url, is_active, weight, openai_compatible, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, balance_auth, codex_auth_json, dots_auth_json, category FROM accounts WHERE id = ? AND is_active = 1",
+        "SELECT id, alias, provider_id, api_key, base_url, anthropic_base_url, is_active, weight, openai_compatible, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, balance_auth, codex_auth_json, category FROM accounts WHERE id = ? AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free')",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -1312,7 +1372,6 @@ pub async fn get_account_by_id(
         balance_provider: row.try_get::<Option<String>, _>("balance_provider").ok().flatten().unwrap_or_default(),
                 balance_auth: row.try_get::<Option<String>, _>("balance_auth").ok().flatten().unwrap_or_default(),
                 codex_auth_json: row.try_get::<Option<String>, _>("codex_auth_json").ok().flatten().unwrap_or_default(),
-                dots_auth_json: row.try_get::<Option<String>, _>("dots_auth_json").ok().flatten().unwrap_or_default(),
         category,
     }))
 }

@@ -336,13 +336,18 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
                     let name = msg
                         .get("name")
                         .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .or_else(|| call_names.get(&call_id).cloned())
                         .unwrap_or_else(|| "tool".to_string());
-                    let response = serde_json::from_str::<Value>(
-                        msg.get("content").and_then(Value::as_str).unwrap_or("{}"),
-                    )
-                    .unwrap_or_else(|_| json!({ "output": text_from_content(msg.get("content").unwrap_or(&Value::Null)) }));
+                    // 契约上 tool content 是字符串；个别客户端/工具发 part 数组 ——
+                    // 原行为把非字符串内容静默丢成 `{}`，这里改为取其文本。
+                    let response = match msg.get("content") {
+                        None => json!({}),
+                        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                            .unwrap_or_else(|_| json!({ "output": s.clone() })),
+                        Some(other) => json!({ "output": text_from_content(other) }),
+                    };
                     let mut function_response = json!({ "name": name, "response": response });
                     if !call_id.is_empty() {
                         function_response["id"] = json!(call_id);
@@ -353,32 +358,7 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
                     }));
                 }
                 _ => {
-                    let mut parts = Vec::new();
-                    let content = msg.get("content").unwrap_or(&Value::Null);
-                    if let Value::Array(items) = content {
-                        for item in items {
-                            if item.get("type").and_then(Value::as_str) == Some("image_url") {
-                                let url = item
-                                    .pointer("/image_url/url")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
-                                if let Some((mime, data)) = parse_data_url(url) {
-                                    parts.push(json!({
-                                        "inlineData": { "mimeType": mime, "data": data }
-                                    }));
-                                }
-                            } else if let Some(t) = item.get("text").and_then(Value::as_str) {
-                                if !t.is_empty() {
-                                    parts.push(text_part(t.to_string()));
-                                }
-                            }
-                        }
-                    } else {
-                        let t = text_from_content(content);
-                        if !t.is_empty() {
-                            parts.push(text_part(t));
-                        }
-                    }
+                    let parts = user_content_parts(msg.get("content").unwrap_or(&Value::Null));
                     if !parts.is_empty() {
                         contents.push(json!({ "role": "user", "parts": parts }));
                     }
@@ -500,11 +480,77 @@ pub fn chat_to_gemini(body: &Value, model: &str) -> Value {
 fn parse_data_url(url: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
-    let mime = meta.strip_suffix(";base64").unwrap_or(meta);
+    // inlineData 只认 base64：非 base64 的 data URL（`data:image/png,RAW`）
+    // 载荷是原文，直接塞进去会被后端按 base64 解码成乱码 —— 一律当
+    // 「带不动」处理，由调用方落占位文本。
+    let mime = meta.strip_suffix(";base64")?;
     if mime.is_empty() || data.is_empty() {
         return None;
     }
     Some((mime.to_string(), data.to_string()))
+}
+
+/// 带不动的多模态载荷的占位文本。模型至少知道「这里有一张图/一份文件/一段
+/// 音频」，而不是对着无声消失的附件回答「我看不到图片」。
+const OMITTED_IMAGE: &str =
+    "[image omitted: this route cannot carry remote image URLs; resend the image inline as base64]";
+const OMITTED_AUDIO: &str = "[audio omitted: audio input is not supported on this route]";
+const OMITTED_FILE: &str = "[document omitted: file input is not supported on this route]";
+
+/// `image_url` 的两种形状都认：对象形 `{"url": …}`，与把 URL 直接挂在
+/// `image_url` 上的旧字符串形。
+fn image_url_of(item: &Value) -> Option<&str> {
+    let field = item.get("image_url")?;
+    field
+        .get("url")
+        .and_then(Value::as_str)
+        .or_else(|| field.as_str())
+}
+
+/// Chat user content → Gemini parts。
+///
+/// Parts proto 里实测能承载的只有 base64 `inlineData`（图片）。`fileData`、
+/// 音频、文件载荷在 Antigravity 后端没有验收记录，而未验收字段可能让整条
+/// 请求 400（`strict` 的教训见 `sanitize_schema`），所以带不动的内容一律
+/// 落成显式占位文本，而不是静默丢弃或盲发未验收字段。
+fn user_content_parts(content: &Value) -> Vec<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+    match content {
+        Value::Array(items) => {
+            for item in items {
+                match item.get("type").and_then(Value::as_str).unwrap_or_default() {
+                    "image_url" => {
+                        // 连 url 字段都没有时无从命名，跳过；有 url 但带不动
+                        // （远程地址、非 base64 data URL）时落占位文本。
+                        if let Some(url) = image_url_of(item) {
+                            match parse_data_url(url) {
+                                Some((mime, data)) => parts.push(json!({
+                                    "inlineData": { "mimeType": mime, "data": data }
+                                })),
+                                None => parts.push(text_part(OMITTED_IMAGE.to_string())),
+                            }
+                        }
+                    }
+                    "input_audio" => parts.push(text_part(OMITTED_AUDIO.to_string())),
+                    "file" | "input_file" => parts.push(text_part(OMITTED_FILE.to_string())),
+                    _ => {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                parts.push(text_part(t.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        other => {
+            let t = text_from_content(other);
+            if !t.is_empty() {
+                parts.push(text_part(t));
+            }
+        }
+    }
+    parts
 }
 
 fn finish_reason(reason: Option<&str>) -> Option<&'static str> {
@@ -550,7 +596,11 @@ pub fn gemini_to_chat(v: &Value, model: &str) -> Value {
     let mut tool_calls = Vec::new();
     if let Some(c) = candidate {
         if let Some(parts) = c.pointer("/content/parts").and_then(Value::as_array) {
-            for (idx, p) in parts.iter().enumerate() {
+            // tool_calls 的 index 在数组内连续编号，不用 part 序号：
+            // thought/text part 在前时 part 序号会留洞，严格的客户端按
+            // 连续性校验 index。
+            let mut tool_idx = 0;
+            for p in parts.iter() {
                 if p.get("thought").and_then(Value::as_bool) == Some(true) {
                     if let Some(t) = p.get("text").and_then(Value::as_str) {
                         reasoning.push_str(t);
@@ -560,17 +610,23 @@ pub fn gemini_to_chat(v: &Value, model: &str) -> Value {
                 }
                 if let Some(call) = p.get("functionCall") {
                     let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
-                    let args = call.get("args").unwrap_or(&Value::Null).to_string();
+                    // args 缺失/为 null 时给 "{}" 而不是 "null"：OpenAI 客户端
+                    // 按 JSON 对象解析 arguments，"null" 会让它们直接炸。
+                    let args = match call.get("args") {
+                        Some(a) if !a.is_null() => a.to_string(),
+                        _ => "{}".to_string(),
+                    };
                     tool_calls.push(json!({
                         "id": encode_tool_id(
                             call.get("id").and_then(Value::as_str),
-                            idx,
+                            tool_idx,
                             p.get("thoughtSignature").and_then(Value::as_str),
                         ),
                         "type": "function",
-                        "index": idx,
+                        "index": tool_idx,
                         "function": { "name": name, "arguments": args },
                     }));
+                    tool_idx += 1;
                 }
             }
         }
@@ -630,7 +686,12 @@ pub fn gemini_chunk_to_openai(v: &Value, model: &str) -> Vec<Value> {
         let mut delta = json!({});
         let mut tool_calls = Vec::new();
         if let Some(parts) = c.pointer("/content/parts").and_then(Value::as_array) {
-            for (idx, p) in parts.iter().enumerate() {
+            // index 按本帧内 functionCall 的序号连续编号。Gemini 的
+            // functionCall part 是原子的（name+args 一帧到齐），但多个调用
+            // 分散在多帧时，各帧都从 0 编号 —— 跨帧归并由下游 converter 按
+            // index 处理，这里无跨帧状态（调用点逐帧无状态调用）。
+            let mut tool_idx = 0;
+            for p in parts.iter() {
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
                     if p.get("thought").and_then(Value::as_bool) == Some(true) {
                         delta["reasoning_content"] = json!(t);
@@ -639,19 +700,24 @@ pub fn gemini_chunk_to_openai(v: &Value, model: &str) -> Vec<Value> {
                     }
                 }
                 if let Some(call) = p.get("functionCall") {
+                    let args = match call.get("args") {
+                        Some(a) if !a.is_null() => a.to_string(),
+                        _ => "{}".to_string(),
+                    };
                     tool_calls.push(json!({
-                        "index": idx,
+                        "index": tool_idx,
                         "id": encode_tool_id(
                             call.get("id").and_then(Value::as_str),
-                            idx,
+                            tool_idx,
                             p.get("thoughtSignature").and_then(Value::as_str),
                         ),
                         "type": "function",
                         "function": {
                             "name": call.get("name").and_then(Value::as_str).unwrap_or("tool"),
-                            "arguments": call.get("args").unwrap_or(&Value::Null).to_string(),
+                            "arguments": args,
                         }
                     }));
+                    tool_idx += 1;
                 }
             }
         }

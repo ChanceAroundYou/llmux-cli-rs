@@ -1,91 +1,51 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Plus, Zap, Layers } from 'lucide-react';
+import { Plus } from 'lucide-react';
+import { Dialog } from '@/components/Modal';
 import { Button } from '@/components/ui/button';
-import { cn } from '@/lib/utils';
+import { Input } from '@/components/ui/input';
+import { routeDraft, strategies, type RouteDraft, type Strategy } from './routeStrategy';
 
-export function AddMenu({
-  onCreateAlias,
-  onCreateAggregate,
-  className,
-}: {
-  onCreateAlias: () => void;
-  onCreateAggregate: () => void;
-  className?: string;
+export function AddMenu({ onCreate }: {
+  onCreate: (draft: RouteDraft) => void;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
-
-  const choose = (handler: () => void) => {
-    setOpen(false);
-    handler();
-  };
-
-  return (
-    <div ref={rootRef} className={cn('relative', className)}>
-      <Button
-        type="button"
-        variant="default"
-        size="sm"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen(prev => !prev)}
-      >
-        <Plus size={16} />
-        {t('models.addMenu.label', '新增')}
-      </Button>
-      {open && (
-        <div
-          role="menu"
-          className="absolute right-0 z-50 mt-1.5 w-72 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left hover:bg-muted focus:bg-muted focus:outline-none"
-            onClick={() => choose(onCreateAlias)}
-          >
-            <Zap size={15} className="mt-0.5 shrink-0 text-primary" />
-            <span className="min-w-0">
-              <span className="block text-sm font-medium">{t('models.createAlias')}</span>
-              <span className="mt-0.5 block text-xs text-muted-foreground">
-                {t('models.addMenu.aliasHint', '新建普通别名：可绑定账户 / 重定向到模型或聚合别名，并设置下游模式与超时')}
+  const [name, setName] = useState('');
+  const [strategy, setStrategy] = useState<Strategy>('direct');
+  const draft = routeDraft(name, strategy);
+  return <>
+    <Button type="button" size="sm" onClick={() => {
+      setName('');
+      setStrategy('direct');
+      setOpen(true);
+    }}>
+      <Plus size={16} />{t('models.addMenu.label')}
+    </Button>
+    <Dialog isOpen={open} onClose={() => setOpen(false)} title={t('models.addMenu.label')}>
+      <form className="space-y-4" onSubmit={event => {
+        event.preventDefault();
+        if (!draft) return;
+        setOpen(false);
+        onCreate(draft);
+      }}>
+        <label className="block text-sm font-medium">
+          {t('models.aliasName')}
+          <Input required value={name} onChange={e => setName(e.target.value)} placeholder={t('models.aliasPlaceholder')} />
+        </label>
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium">{t('models.addMenu.strategy')}</legend>
+          {strategies.map(key => (
+            <label key={key} className="flex cursor-pointer items-start gap-3 rounded-lg border p-3 has-[:checked]:border-primary has-[:checked]:bg-muted">
+              <input className="mt-1" type="radio" name="strategy" value={key} checked={key === strategy} onChange={() => setStrategy(key)} />
+              <span className="text-sm font-medium">{t(`models.addMenu.${key}`)}
+                <span className="block text-xs font-normal text-muted-foreground">{t(`models.addMenu.${key}Hint`)}</span>
               </span>
-            </span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left hover:bg-muted focus:bg-muted focus:outline-none"
-            onClick={() => choose(onCreateAggregate)}
-          >
-            <Layers size={15} className="mt-0.5 shrink-0 text-primary" />
-            <span className="min-w-0">
-              <span className="block text-sm font-medium">{t('models.aggregateAlias')}</span>
-              <span className="mt-0.5 block text-xs text-muted-foreground">
-                {t('models.addMenu.aggregateHint', '新建聚合别名：多候选轮转 / 故障转移，可引用普通别名与聚合别名')}
-              </span>
-            </span>
-          </button>
-        </div>
-      )}
-    </div>
-  );
+            </label>
+          ))}
+        </fieldset>
+        <div className="flex justify-end"><Button type="submit" disabled={!draft}>{t('models.addMenu.next')}</Button></div>
+      </form>
+    </Dialog>
+  </>;
 }

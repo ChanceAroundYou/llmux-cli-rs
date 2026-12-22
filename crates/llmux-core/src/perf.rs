@@ -65,14 +65,34 @@ impl Ewma {
     }
 }
 
+pub const SWITCH_SAMPLES: usize = 5;
+
 /// 一个 (account_id, model) 节点的滚动性能。
 #[derive(Debug, Default, Clone)]
 pub struct NodePerf {
+    // Only the most recent complete observations are needed for the switch gate.
+    complete_at: std::collections::VecDeque<Instant>,
     fast_ttft: Option<Ewma>,
     slow_ttft: Option<Ewma>,
     fast_tps: Option<Ewma>,
     slow_tps: Option<Ewma>,
     last_sample_at: Option<Instant>,
+}
+
+/// Fresh, privacy-safe metrics for one upstream node used by smart routing.
+/// `0`/`None` means there is no trustworthy recent sample for that metric.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PerfFreshView {
+    pub complete_samples: usize,
+    pub ttft_ms: Option<f64>,
+    pub tokens_per_sec: Option<f64>,
+    pub samples: u32,
+}
+
+impl PerfFreshView {
+    pub fn has_any(&self) -> bool {
+        self.ttft_ms.is_some() || self.tokens_per_sec.is_some()
+    }
 }
 
 impl NodePerf {
@@ -88,6 +108,10 @@ impl NodePerf {
             .get_or_insert_with(Ewma::new)
             .update(ttft_ms, now, SLOW_HALF_LIFE);
         if let Some(t) = tps.filter(|t| t.is_finite() && *t > 0.0) {
+            if self.complete_at.len() == SWITCH_SAMPLES {
+                self.complete_at.pop_front();
+            }
+            self.complete_at.push_back(now);
             self.fast_tps
                 .get_or_insert_with(Ewma::new)
                 .update(t, now, FAST_HALF_LIFE);
@@ -197,6 +221,46 @@ impl PerfRegistry {
             .unwrap_or(1.0)
     }
 
+    /// Fresh performance view for smart routing (bounded to already-aggregated
+    /// EWMA state; never returns raw samples). A metric is only reported once it
+    /// has `MIN_SAMPLES` and its last sample is within `STALE_AFTER`.
+    pub fn fresh_view(&self, account_id: i64, model: &str, now: Instant) -> PerfFreshView {
+        let Some(node) = self.nodes.get(&(account_id, model.to_string())) else {
+            return PerfFreshView::default();
+        };
+        if !node
+            .last_sample_at
+            .map(|t| now.saturating_duration_since(t) <= STALE_AFTER)
+            .unwrap_or(false)
+        {
+            return PerfFreshView::default();
+        }
+        let recent = |metric: &Option<Ewma>| {
+            metric.as_ref().and_then(|m| {
+                (m.n >= MIN_SAMPLES
+                    && now.saturating_duration_since(m.last_at) <= STALE_AFTER
+                    && m.value.is_finite()
+                    && m.value > 0.0)
+                    .then_some(m.value)
+            })
+        };
+        let ttft_ms = recent(&node.fast_ttft);
+        let tokens_per_sec = recent(&node.fast_tps);
+        let samples = node
+            .fast_ttft
+            .as_ref()
+            .map(|m| m.n)
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32;
+        PerfFreshView {
+            complete_samples: node.complete_at.iter()
+                .filter(|&&at| now.saturating_duration_since(at) <= STALE_AFTER).count(),
+            ttft_ms,
+            tokens_per_sec,
+            samples,
+        }
+    }
+
     /// Shadow ranking only: never reuse an old decode rate with a fresh TTFT.
     pub(crate) fn estimate_ms(&self, account_id: i64, model: &str, tokens: u32, now: Instant) -> Option<f64> {
         let node = self.nodes.get(&(account_id, model.to_string()))?;
@@ -282,6 +346,23 @@ pub fn global() -> &'static Mutex<PerfRegistry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_samples_require_recent_paired_observations() {
+        let mut reg = PerfRegistry::new();
+        let start = Instant::now();
+        for i in 0..6 {
+            reg.record(1, "m", 300., Some(40.), start + Duration::from_secs(i));
+        }
+        let cutoff = start + STALE_AFTER + Duration::from_secs(1);
+        assert_eq!(reg.fresh_view(1, "m", cutoff).complete_samples, 5);
+        let now = cutoff + Duration::from_secs(1);
+        reg.record(1, "m", 200., None, now);
+        reg.record(1, "m", 200., Some(f64::NAN), now);
+        assert_eq!(reg.fresh_view(1, "m", now).complete_samples, 4);
+        reg.record(1, "m", 200., Some(30.), now);
+        assert_eq!(reg.fresh_view(1, "m", now).complete_samples, 5);
+    }
 
     fn ewma(value: f64, n: u64, now: Instant) -> Ewma {
         Ewma {

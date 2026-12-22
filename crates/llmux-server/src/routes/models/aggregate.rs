@@ -393,6 +393,13 @@ pub async fn set_aggregate_alias(
         .unwrap_or(50)
         .clamp(0, 90);
 
+    let Ok(targets) = super::RetiredTargets::load(&state.pool).await else {
+        return crate::error::simple_error("Cannot check account categories", StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    if parsed.iter().any(|c| targets.contains(c.account_id, &c.model)) {
+        return crate::error::simple_error("This account or model is retired", StatusCode::BAD_REQUEST);
+    }
+
     // Validate account_ids exist and are active (dedup: same account may appear with different models)
     {
         let mut unique_ids = account_ids.clone();
@@ -400,7 +407,7 @@ pub async fn set_aggregate_alias(
         unique_ids.dedup();
         let placeholders: Vec<String> = unique_ids.iter().map(|_| "?".to_string()).collect();
         let sql = format!(
-            "SELECT id FROM accounts WHERE id IN ({}) AND is_active = 1",
+            "SELECT id FROM accounts WHERE id IN ({}) AND is_active = 1 AND COALESCE(category, '') NOT IN ('dots','zen_free','zen-free')",
             placeholders.join(",")
         );
         let mut query = sqlx::query(&sql);

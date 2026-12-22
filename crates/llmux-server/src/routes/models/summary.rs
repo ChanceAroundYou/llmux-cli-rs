@@ -42,6 +42,7 @@ pub async fn get_models_summary(Extension(state): Extension<AppState>) -> Respon
         "accounts": accounts,
         "health": health,
         "queue": queue,
+        "route_decisions": llmux_core::smart_route::snapshot_decisions(),
     }))
     .into_response()
 }
@@ -61,7 +62,7 @@ async fn fetch_aggregate_aliases(state: &AppState) -> anyhow::Result<Value> {
 
 async fn fetch_accounts_light(state: &AppState) -> anyhow::Result<Value> {
     let rows = sqlx::query(
-        "SELECT id, alias, provider_id, category, base_url, anthropic_base_url, is_active, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol FROM accounts ORDER BY id DESC",
+        "SELECT id, alias, provider_id, category, base_url, anthropic_base_url, is_active, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol FROM accounts WHERE COALESCE(category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY id DESC",
     )
     .fetch_all(&state.pool)
     .await?;

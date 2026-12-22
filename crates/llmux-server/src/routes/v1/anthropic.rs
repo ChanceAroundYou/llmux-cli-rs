@@ -47,27 +47,7 @@ pub async fn messages(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
-    let parsed = serde_json::from_slice::<Value>(&raw_body).ok();
-    let requested_model = parsed
-        .as_ref()
-        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
-    let prefix_hashes = parsed.as_ref().map(super::cache_attr::hashes);
-    super::helpers::with_usage_attribution(
-        requested_model.as_deref(),
-        prefix_hashes,
-        messages_inner(Extension(state), Extension(auth), axum::extract::OriginalUri(uri), headers, raw_body),
-    )
-    .await
-}
-
-async fn messages_inner(
-    Extension(state): Extension<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    headers: HeaderMap,
-    raw_body: Bytes,
-) -> Response {
-    let mut body: Value = match serde_json::from_slice(&raw_body) {
+    let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(body) => body,
         Err(error) => {
             return middleware::send_error(
@@ -78,6 +58,29 @@ async fn messages_inner(
             );
         }
     };
+    let requested_model = body.get("model").and_then(Value::as_str);
+    if let Some(error) = super::eligibility::deny(&state.pool, &auth, requested_model.unwrap_or_default(), true).await {
+        return error;
+    }
+    let prefix_hashes = Some(super::cache_attr::hashes(&body));
+    let requested_model = requested_model.map(str::to_owned);
+    super::helpers::with_usage_attribution(
+        requested_model.as_deref(),
+        prefix_hashes,
+        messages_inner(Extension(state), Extension(auth), axum::extract::OriginalUri(uri), headers, raw_body, body),
+    )
+    .await
+}
+
+async fn messages_inner(
+    Extension(state): Extension<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: HeaderMap,
+    raw_body: Bytes,
+    body: Value,
+) -> Response {
+    let mut body = super::media::prepare(body).await;
     // Messages ingress 同样可能带畸形 `tool_calls: []` / 字符串化的
     // `reasoning_details`（ingress==target 时走 Passthrough 原样转发）。
     // 无该字段即 no-op。
@@ -133,17 +136,6 @@ async fn messages_inner(
         .get("anthropic-beta")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-
-    // Check allowed_models
-    if !middleware::is_model_allowed(&auth.allowed_models, &model_name)
-    {
-        return middleware::send_error(
-            &format!("Model '{}' is not allowed for this API key", model_name),
-            "permission_error",
-            StatusCode::UNAUTHORIZED,
-            is_anthropic,
-        );
-    }
 
     let streaming = body["stream"].as_bool().unwrap_or(false);
 
@@ -214,6 +206,7 @@ async fn messages_inner(
     let mut failed_candidates = 0usize;
 
     for account in &ordered_accounts {
+        if llmux_core::adapters::retired_model(account, &model_resolution.target_model) { continue; }
         // 配额/限流冷却中的账户跳过，见 openai.rs 183 行同处注释。
         if super::helpers::rate_limit_suspended(&state.pool, account.id, &model_resolution.target_model).await {
             tracing::debug!("⏸️  跳过 {} | 账户 {}：冷却中", model_resolution.target_model, account.alias);
@@ -249,66 +242,47 @@ async fn messages_inner(
             )
         } else if let Some(openai_base) = openai_base {
             // Anthropic → OpenAI protocol translation.
-            // zen 原生走同一条转换路：build_passthrough 包了 UA+ses_ 与
-            // stream/tools 改写，手拼就会漏（`of` 别名的 Messages 入口就挂
-            // 在这个账户上，漏一次就是一次生产 403）。
-            if llmux_core::adapters::is_zen_native(account) {
-                let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-                match anthropic_to_openai_request_with(&body, &model_resolution.target_model, add_bp) {
-                    Ok(openai_body) => (
-                        Ok(llmux_core::adapters::build_passthrough_with_beta(
-                            account,
-                            llmux_core::protocol::Protocol::Chat,
-                            &openai_body,
-                            None,
-                        )),
+            let add_bp = state.cache_breakpoint_ok(&account.provider_id);
+            match anthropic_to_openai_request_with(&body, &model_resolution.target_model, add_bp) {
+                Ok(mut openai_body) => {
+                    let mut req_headers = BTreeMap::new();
+                    req_headers.insert(
+                        "content-type".to_string(),
+                        "application/json".to_string(),
+                    );
+                    req_headers.insert(
+                        "authorization".to_string(),
+                        format!("Bearer {}", account.api_key),
+                    );
+                    let effort = llmux_core::reasoning_effort::apply_reasoning_effort(
+                        &mut openai_body,
+                        &account.provider_id,
+                        &model_resolution.target_model,
+                        llmux_core::protocol::Protocol::Chat,
+                    );
+                    let max_tokens = llmux_core::max_tokens::clamp_max_tokens(
+                        &mut openai_body,
+                        &account.provider_id,
+                        &model_resolution.target_model,
+                    );
+                    (
+                        Ok(ProviderRequest {
+                            method: "POST".to_string(),
+                            url: format!(
+                                "{}/chat/completions",
+                                openai_base.trim_end_matches('/')
+                            ),
+                            headers: req_headers,
+                            body: openai_body,
+                            effort,
+                            max_tokens,
+                            first_byte_timeout_secs: None,
+                            upstream_model: None,
+                        }),
                         true,
-                    ),
-                    Err(e) => (Err(anyhow::anyhow!(e)), true),
+                    )
                 }
-            } else {
-                let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-                match anthropic_to_openai_request_with(&body, &model_resolution.target_model, add_bp) {
-                    Ok(mut openai_body) => {
-                        let mut req_headers = BTreeMap::new();
-                        req_headers.insert(
-                            "content-type".to_string(),
-                            "application/json".to_string(),
-                        );
-                        req_headers.insert(
-                            "authorization".to_string(),
-                            format!("Bearer {}", account.api_key),
-                        );
-                        let effort = llmux_core::reasoning_effort::apply_reasoning_effort(
-                            &mut openai_body,
-                            &account.provider_id,
-                            &model_resolution.target_model,
-                            llmux_core::protocol::Protocol::Chat,
-                        );
-                        let max_tokens = llmux_core::max_tokens::clamp_max_tokens(
-                            &mut openai_body,
-                            &account.provider_id,
-                            &model_resolution.target_model,
-                        );
-                        (
-                            Ok(ProviderRequest {
-                                method: "POST".to_string(),
-                                url: format!(
-                                    "{}/chat/completions",
-                                    openai_base.trim_end_matches('/')
-                                ),
-                                headers: req_headers,
-                                body: openai_body,
-                                effort,
-                                max_tokens,
-                                first_byte_timeout_secs: None,
-                                upstream_model: None,
-                            }),
-                            true,
-                        )
-                    }
-                    Err(e) => (Err(e), true),
-                }
+                Err(e) => (Err(e), true),
             }
         } else {
             (
@@ -481,7 +455,7 @@ async fn messages_inner(
                     state.pool.clone(),
                     &model_resolution.provider_id,
                     start,
-                    Some(body.to_string()),
+                    super::helpers::diagnostic_body(&body),
                     usage_override,
                     None,
                 )
@@ -494,7 +468,7 @@ async fn messages_inner(
                 state.pool.clone(),
                 &model_resolution.provider_id,
                 start,
-                Some(body.to_string()),
+                super::helpers::diagnostic_body(&body),
                 usage_override,
                 None,
             )
@@ -539,9 +513,7 @@ async fn messages_inner(
                 0,
                 latency_ms,
                 true,
-                None,
-                Some(body.to_string()),
-                Some(anthropic_resp.to_string()), Some(latency_ms), false, UsageAttribution::current());
+                None, Some(latency_ms), false, UsageAttribution::current());
             {
                 let mut router = state.dispatch_router.lock().unwrap();
                 router.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
@@ -579,9 +551,7 @@ async fn messages_inner(
             usage.cache_creation_input_tokens,
             latency_ms,
             true,
-            None,
-            Some(body.to_string()),
-            Some(data.to_string()), Some(latency_ms), false, UsageAttribution::current());
+            None, Some(latency_ms), false, UsageAttribution::current());
         {
             let mut router = state.dispatch_router.lock().unwrap();
             router.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
@@ -615,9 +585,7 @@ async fn messages_inner(
             0,
             latency_ms,
             false,
-            Some(error_msg.clone()),
-            Some(body.to_string()),
-            None, Some(latency_ms), false, UsageAttribution::current());
+            Some(error_msg.clone()), Some(latency_ms), false, UsageAttribution::current());
     }
     let exhausted_status = super::helpers::exhausted_status(
         cooled_skips,
@@ -640,9 +608,14 @@ async fn messages_inner(
 /// display and compaction thresholds, and the request must never hard-fail.
 pub async fn count_tokens(
     Extension(state): Extension<AppState>,
+    Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(error) = super::eligibility::deny(&state.pool, &auth, body["model"].as_str().unwrap_or_default(), true).await {
+        return error;
+    }
+    let body = super::media::prepare(body).await;
     let raw_model = body["model"].as_str().unwrap_or_default();
     let model_name = dispatcher::sanitize_model_name(raw_model);
 
@@ -680,7 +653,8 @@ async fn forward_count_tokens(
     };
     let account = accounts
         .into_iter()
-        .find(|a| llmux_core::protocol::supports(a, llmux_core::protocol::Protocol::Messages))?;
+        .find(|a| !llmux_core::adapters::retired_model(a, &res.target_model)
+            && llmux_core::protocol::supports(a, llmux_core::protocol::Protocol::Messages))?;
 
     let anthropic_beta = headers
         .get("anthropic-beta")
@@ -1167,8 +1141,6 @@ pub(crate) async fn anthropic_streaming_passthrough(
             } else {
                 Some("upstream stream ended without message_stop".to_string())
             },
-            request_body,
-            Some(resp_body),
             ttft_ms, true, client_ip, api_key_id, attribution.clone()
         )
     });
@@ -1214,7 +1186,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
         let mut buffer: Vec<u8> = Vec::with_capacity(4096);
         // 有界头尾缓冲：见 helpers::StreamCapture（p99 上游流 615KB，全量缓冲
         // 是 RSS 386MiB 的主因）。头部给详情页，尾部保住结束符与最终 usage。
-        let mut received = crate::routes::v1::helpers::StreamCapture::new(131072);
+        let mut received = request_body.as_ref().map(|_| crate::routes::v1::helpers::StreamCapture::new(131072));
         let mut sse = response.bytes_stream();
         let mut done = false;
         let mut failed = false;
@@ -1243,7 +1215,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
             };
             chunks_received += 1;
             buffer.extend_from_slice(&chunk);
-            received.push(&chunk);
+            if let Some(received) = &mut received { received.push(&chunk); }
 
             for event_text in parse_sse_chunks(&mut buffer, 0) {
                 let Some(payload) = sse_data_payload(&event_text) else {
@@ -1356,7 +1328,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
         // 必须看得到 tool_call 的开场块——它常落在 DB 存不到的中段。
         // 受 RUST_LOG 控制：TRACE 才打（2026-10-05 前挂在 DEBUG，一天能烧掉
         // 130MB+），日常 `llmux=info` 关闭，排查时临时设 `llmux=trace`。
-        if tracing::enabled!(tracing::Level::TRACE) || std::env::var("LLMUX_BODY_DUMP").as_deref() == Ok("1") {
+        if let Some(received) = received {
             if let Some(rb) = &request_body {
                 tracing::info!(
                     "[stream:{model}] full request body ({} bytes, account={}): {}",
@@ -1416,8 +1388,6 @@ pub(crate) async fn anthropic_to_openai_streaming(
             } else {
                 None
             },
-            request_body,
-            received.to_body_string(),
             ttft_ms, true, client_ip, api_key_id, attribution.clone()
         )
     });
@@ -1456,7 +1426,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
         let mut buffer: Vec<u8> = Vec::with_capacity(4096);
         // 有界头尾缓冲：见 helpers::StreamCapture（p99 上游流 615KB，全量缓冲
         // 是 RSS 386MiB 的主因）。头部给详情页，尾部保住结束符与最终 usage。
-        let mut received = crate::routes::v1::helpers::StreamCapture::new(131072);
+        let mut received = request_body.as_ref().map(|_| crate::routes::v1::helpers::StreamCapture::new(131072));
         let mut conv = llmux_core::proxy::responses::ResponsesToAnthropicConverter::new(&model);
         let mut sse = response.bytes_stream();
         let mut ttft_ms: Option<i64> = None;
@@ -1471,7 +1441,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
             let Some(chunk) = chunk else { break; };
             let c = match chunk { Ok(c) => c, Err(_) => break };
             buffer.extend_from_slice(&c);
-            received.push(&c);
+            if let Some(received) = &mut received { received.push(&c); }
             for ev in llmux_core::proxy::anthropic_openai::parse_sse_chunks(&mut buffer, 0) {
                 for out in conv.feed(&ev) {
                     let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
@@ -1516,7 +1486,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
         let (cache_read, cache_create) = conv.usage_cache();
         let latency_ms = start.elapsed().as_millis() as i64;
         // 完整流落文件日志（DB 里是截断视图）—— 同 anthropic_to_openai_streaming。
-        if tracing::enabled!(tracing::Level::TRACE) || std::env::var("LLMUX_BODY_DUMP").as_deref() == Ok("1") {
+        if let Some(received) = received {
             if let Some(rb) = &request_body {
                 tracing::info!(
                     "[stream:{model}] full request body ({} bytes, account={}): {}",
@@ -1542,7 +1512,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
         } else {
             super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Truncated).await;
         }
-        crate::routes::v1::helpers::spawn_log_usage_ip(pool.clone(), account.clone(), model.clone(), provider_id.clone(), input_tokens, output_tokens, cache_read, cache_create, latency_ms, complete, if complete { None } else if conv.is_failed() { Some("Upstream SSE reported a failure event".to_string()) } else { Some("Responses upstream ended without terminal event".to_string()) }, request_body, received.to_body_string(), ttft_ms, true, client_ip, api_key_id, attribution.clone())
+        crate::routes::v1::helpers::spawn_log_usage_ip(pool.clone(), account.clone(), model.clone(), provider_id.clone(), input_tokens, output_tokens, cache_read, cache_create, latency_ms, complete, if complete { None } else if conv.is_failed() { Some("Upstream SSE reported a failure event".to_string()) } else { Some("Responses upstream ended without terminal event".to_string()) }, ttft_ms, true, client_ip, api_key_id, attribution.clone())
     });
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     Response::builder().status(StatusCode::OK).header("content-type", "text/event-stream").header("cache-control", "no-cache").header("connection", "keep-alive").body(body).unwrap().into_response()
@@ -1659,7 +1629,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
     let api_key_id = crate::routes::v1::helpers::current_api_key_id();
     let attribution = UsageAttribution::current();
     tokio::spawn(async move {
-        let mut received = super::helpers::StreamCapture::new(131072);
+        let mut received = request_body.as_ref().map(|_| super::helpers::StreamCapture::new(131072));
         let mut sse = response.bytes_stream();
         let mut converter = OpenAISseConverter::new(&model);
         let mut buffer: Vec<u8> = Vec::new();
@@ -1685,7 +1655,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
                 }
                 None => break,
             };
-            received.push(&chunk);
+            if let Some(received) = &mut received { received.push(&chunk); }
             buffer.extend_from_slice(&chunk);
             for event_text in parse_sse_chunks(&mut buffer, 0) {
                 let Some(payload) = sse_data_payload(&event_text) else {
@@ -1785,9 +1755,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
 
         let (input_tokens, output_tokens, cache_read, cache_create) = converter.usage_tokens();
         let latency_ms = start.elapsed().as_millis() as i64;
-        if tracing::enabled!(tracing::Level::TRACE)
-            || std::env::var("LLMUX_BODY_DUMP").as_deref() == Ok("1")
-        {
+        if let Some(received) = received {
             if let Some(rb) = &request_body {
                 tracing::info!(
                     "[stream:{model}] full request body ({} bytes, account={}): {}",
@@ -1835,8 +1803,6 @@ pub(crate) async fn gemini_to_anthropic_streaming(
             latency_ms,
             complete,
             error_message,
-            request_body,
-            received.to_body_string(),
             ttft_ms,
             true,
             client_ip,

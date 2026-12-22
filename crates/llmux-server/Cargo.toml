@@ -36,3 +36,5 @@ base64.workspace = true
 [dev-dependencies]
 # loopback HTTP mock for the New API balance route contract (no external network).
 tokio = { workspace = true, features = ["net", "io-util"] }
+# 捕获 tracing 事件做失败日志契约测试（进程内，无外部网络）。
+tracing-subscriber.workspace = true

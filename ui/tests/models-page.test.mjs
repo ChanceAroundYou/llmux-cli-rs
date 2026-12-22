@@ -131,3 +131,11 @@ test('route references include redirects and expanded candidates, not bound mode
   assert.deepEqual(routeReferences(routes, groups, 'aggregate', 'x'), ['other']);
   assert.deepEqual(routeReferences(routes, groups, 'aggregate', 'inner'), ['outer']);
 });
+
+test('route strategy selects the existing storage mode and only adaptive opts in to spill', async () => {
+  const { routeDraft } = await server.ssrLoadModule('/src/components/Models/routeStrategy.ts');
+  assert.deepEqual(routeDraft('  assistant ', 'direct'), { alias: 'assistant', kind: 'ordinary' });
+  assert.deepEqual(routeDraft('assistant', 'fallback'), { alias: 'assistant', kind: 'aggregate', adaptiveSplit: false });
+  assert.deepEqual(routeDraft('assistant', 'adaptive'), { alias: 'assistant', kind: 'aggregate', adaptiveSplit: true });
+  assert.equal(routeDraft('  ', 'direct'), null);
+});

@@ -1,3 +1,4 @@
+import type { RouteDecision } from '@/components/Models/RouteDecisions';
 import { create } from 'zustand';
 import { apiFetch } from "@/lib/api";
 
@@ -93,6 +94,7 @@ interface ModelsState {
   isLoading: boolean;
   streaming: boolean;
   perAccountMeta: Record<string, PerAccountMeta>;
+  routeDecisions: RouteDecision[];
   healthCache: any[] | null;
   queueCache: { isRunning: boolean; current: number; total: number; progress: number; scope?: string } | null;
   error: string | null;
@@ -114,7 +116,18 @@ interface ModelsState {
   fetchTestQueueStatus: () => Promise<{ isRunning: boolean; current: number; total: number; progress: number; scope?: string }>;
 }
 
+let summarySequence = 0;
 let streamAbort: AbortController | null = null;
+
+// Ignore stale flags from snapshots already in flight when a toggle succeeded.
+const pendingFlags = new Map<string, boolean>();
+function reconcileFlags(rows: AvailableModel[]): AvailableModel[] {
+  if (!pendingFlags.size) return rows;
+  return rows.map(row => {
+    const disabled = pendingFlags.get(JSON.stringify([row.owned_by, row.id]));
+    return disabled === undefined ? row : { ...row, disabled };
+  });
+}
 
 function mergeAccountModels(prev: AvailableModel[], alias: string, incoming: AvailableModel[]): AvailableModel[] {
   const filtered = prev.filter(m => m.owned_by !== alias);
@@ -130,6 +143,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
   isLoading: false,
   streaming: false,
   perAccountMeta: {},
+  routeDecisions: [],
   healthCache: null,
   queueCache: null,
   error: null,
@@ -149,7 +163,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
           perAccountMeta[p.alias] = { updatedAt: p.updated_at ?? 0, error: p.error ?? null, count: p.count ?? 0 };
         }
       }
-      if (!signal?.aborted) set({ availableModels: models, cachedAt, perAccountMeta, isLoading: false });
+      if (!signal?.aborted) set({ availableModels: reconcileFlags(models), cachedAt, perAccountMeta, isLoading: false });
     } catch (err: any) {
       if (!signal?.aborted) set({ error: err.message, isLoading: false });
     }
@@ -195,13 +209,13 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
             if (Array.isArray(payload.per_account)) {
               for (const p of payload.per_account) meta[p.alias] = { updatedAt: p.updated_at ?? 0, error: p.error ?? null, count: p.count ?? 0 };
             }
-            set({ isLoading: false, availableModels: models, cachedAt: payload.cached_at ?? null, perAccountMeta: meta });
+            set({ isLoading: false, availableModels: reconcileFlags(models), cachedAt: payload.cached_at ?? null, perAccountMeta: meta });
           } else if (event === 'account') {
             const alias: string = payload.alias;
             const incoming: AvailableModel[] = payload.models || [];
             const updatedAt: number = payload.updated_at ?? Math.floor(Date.now() / 1000);
             set(s => ({
-              availableModels: mergeAccountModels(s.availableModels, alias, incoming),
+              availableModels: mergeAccountModels(s.availableModels, alias, reconcileFlags(incoming)),
               perAccountMeta: { ...s.perAccountMeta, [alias]: { updatedAt, error: payload.error ?? null, count: incoming.length } },
               cachedAt: Math.max(s.cachedAt ?? 0, updatedAt),
             }));
@@ -221,6 +235,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     } finally {
       ac.abort();
       if (streamAbort === ac) {
+        pendingFlags.clear();
         streamAbort = null;
         set({ streaming: false, isLoading: false });
       }
@@ -228,45 +243,58 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
   },
 
   fetchAliases: async () => {
+    const sequence = summarySequence;
     set({ error: null });
     try {
       const res = await apiFetch('/api/models/aliases');
       if (!res.ok) throw new Error('Failed to fetch aliases');
       const data = await res.json();
+      if (sequence !== summarySequence) return;
       set({ aliases: data });
     } catch (err: any) {
+      if (sequence !== summarySequence) return;
       set({ error: err.message });
     }
   },
 
   fetchAggregateAliases: async () => {
+    const sequence = summarySequence;
     try {
       const res = await apiFetch('/api/aggregate-aliases');
       if (!res.ok) throw new Error('Failed to fetch aggregate aliases');
       const data = await res.json();
+      if (sequence !== summarySequence) return;
       set({ aggregateAliases: Array.isArray(data) ? data : [] });
     } catch (err: any) {
+      if (sequence !== summarySequence) return;
       console.error('Failed to fetch aggregate aliases:', err.message);
     }
   },
 
   fetchAccounts: async () => {
+    const sequence = summarySequence;
     try {
       const res = await apiFetch('/api/accounts');
       if (!res.ok) throw new Error('Failed to fetch accounts');
       const data = await res.json();
+      if (sequence !== summarySequence) return;
       set({ accounts: data });
     } catch (err: any) {
+      if (sequence !== summarySequence) return;
       console.error('Failed to fetch accounts:', err.message);
     }
   },
 
   fetchSummary: async (signal?: AbortSignal) => {
+    const current = ++summarySequence;
+    const stale = () => signal?.aborted || current !== summarySequence;
     try {
       const res = await apiFetch('/api/models/summary', { signal } as any);
       if (!res.ok) throw new Error(`summary ${res.status}`);
       const data = await res.json();
+      if (stale()) return null;
       set({
+        routeDecisions: Array.isArray(data.route_decisions) ? data.route_decisions : [],
         aliases: Array.isArray(data.aliases) ? data.aliases : [],
         aggregateAliases: Array.isArray(data.aggregateAliases) ? data.aggregateAliases : [],
         accounts: Array.isArray(data.accounts) ? data.accounts : [],
@@ -275,7 +303,8 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       });
       return data;
     } catch (err: any) {
-      if (err?.name === 'AbortError') return null;
+      if (stale() || err?.name === 'AbortError') return null;
+      set({ routeDecisions: [] });
       console.error('fetchSummary failed, falling back to fan-out', err?.message);
       // fallback: old fan-out so an undeployed backend still works
       await Promise.allSettled([get().fetchAliases(), get().fetchAggregateAliases(), get().fetchAccounts()]);
@@ -370,8 +399,13 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
         body: JSON.stringify({ account_id: accountId, model, disabled }),
       });
       if (!res.ok) { const data = await res.json(); throw new Error(data.error || 'Failed to update model state'); }
-      // 强制刷新保证 persisted data / SSE / 内存态一致
-      await get().fetchModels(true);
+      // A toggle is local to one owner. Never refresh every upstream for it.
+      const owner = get().accounts.find(account => Number(account.id) === accountId)?.alias;
+      if (!owner) return;
+      if (streamAbort) pendingFlags.set(JSON.stringify([owner, model]), disabled);
+      set(state => ({ availableModels: state.availableModels.map(row =>
+        row.owned_by === owner && row.id === model ? { ...row, disabled } : row
+      ) }));
     } catch (err: any) { set({ error: err.message }); throw err; }
   },
 

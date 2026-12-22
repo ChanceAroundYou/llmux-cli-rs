@@ -172,6 +172,7 @@ async fn run_probe_round(
     aggregate_router: &Arc<Mutex<llmux_core::aggregate::AggregateRouter>>,
 ) -> anyhow::Result<()> {
     let aliases = load_alias_intervals(pool).await;
+    let mut retired = None;
     let now = Instant::now();
 
     for (alias, (interval_secs, db_locked)) in aliases {
@@ -236,14 +237,18 @@ async fn run_probe_round(
 
         // 只在这个别名**真有候选到期**时才动状态机 —— 见 `RoundOutcome::probed`。
         let trust_ms = llmux_core::probe::probe_trust_secs(interval_secs) * 1000;
-        let outcome = probe_round(&alias, &candidates, active, mode, pool, master_key, trust_ms).await;
+        let targets = match &retired {
+            Some(targets) => targets,
+            None => retired.insert(crate::routes::models::RetiredTargets::load(pool).await?),
+        };
+        let outcome = probe_round(&alias, &candidates, active, mode, pool, master_key, trust_ms, targets).await;
 
         if outcome.probed == 0 && outcome.alive.is_empty() {
             // 这一轮一个请求都没发（全部在冷却里），也没有可信的存活结论：
             // 什么都不记。`record_request_all_failed` 需要的是「试过了、全挂」，
             // 这里连试都没试。
             tracing::debug!(
-                "⏭️  [agg:{}] 本轮 {} 个候选都在冷却里，零请求 —— 不改状态机",
+                "⏭️  [agg:{}] 本轮 {} 个候选均已停用或冷却，零请求 —— 不改状态机",
                 alias,
                 len
             );
@@ -294,6 +299,7 @@ async fn probe_round(
     pool: &sqlx::SqlitePool,
     master_key: &str,
     trust_ms: i64,
+    retired: &crate::routes::models::RetiredTargets,
 ) -> RoundOutcome {
     // 全表并发评估（见 evaluation_range）：取活着的最小 index（优先级最高）。
     let mut alive: Vec<usize> = Vec::new();
@@ -306,6 +312,10 @@ async fn probe_round(
 
     let mut futs = Vec::new();
     for idx in evaluation_range(candidates.len()) {
+        if candidates[idx].stale_source || !retired.routable(candidates[idx].account_id, &candidates[idx].model) {
+            deferred += 1;
+            continue;
+        }
         let cand = candidates[idx].clone();
         let pool = pool.clone();
         let master_key = master_key.to_string();
@@ -335,7 +345,7 @@ async fn probe_round(
 
     if !alive.is_empty() {
         tracing::info!(
-            "🔍 [agg:{}] probe best V={} (active={}，发请求 {} 次，采信 {} 次（其中本轮真探 {} 个），冷却跳过 {} 次)",
+            "🔍 [agg:{}] probe best V={} (active={}，发请求 {} 次，采信 {} 次（其中本轮真探 {} 个），停用或冷却跳过 {} 次)",
             alias,
             alive[0],
             active,
@@ -349,7 +359,7 @@ async fn probe_round(
 
     if probed > 0 {
         tracing::warn!(
-            "🔍 [agg:{}] 本轮真探了 {} 个候选，全挂（另有 {} 个在冷却里）",
+            "🔍 [agg:{}] 本轮真探了 {} 个候选，全挂（另有 {} 个已停用或冷却）",
             alias,
             probed,
             deferred
@@ -445,6 +455,7 @@ async fn probe_candidate(
     };
     // codex 原生账户：access_token 过期就先刷。这条路径此前只 load_creds，
     // 空闲账户到期后会卡成「拨测 401 → 冷却 → 加载模型 401 → 更没流量 → 没人刷新」。
+    if llmux_core::adapters::retired_model(&account, &cand.model) { return Verdict::Deferred; }
     let account = if llmux_core::adapters::is_gemini_pro(&account) {
         llmux_core::gemini_auth::ensure_fresh(pool, &account, master_key).await
     } else {
@@ -597,6 +608,26 @@ mod tests {
         assert!(signal(true).usable_as_alive());
         // 近期失败 → 不采信，补一次主动探测区分抖动与真死
         assert!(!signal(false).usable_as_alive());
+    }
+
+    #[tokio::test]
+    async fn retired_candidates_neither_probe_nor_reuse_old_success() {
+        let pool = llmux_core::db::connect_sqlite("sqlite::memory:").await.unwrap();
+        llmux_core::db::init_db(&pool).await.unwrap();
+        let mut candidates = Vec::new();
+        for (category, model) in [("dots", "m"), ("zen", "old-free"), ("zen", "paid"), ("custom", "disabled"), ("custom", "missing")] {
+            let account_id = sqlx::query("INSERT INTO accounts (alias, provider_id, api_key, category) VALUES (?, 'p', '', ?)")
+                .bind(model).bind(category).execute(&pool).await.unwrap().last_insert_rowid();
+            sqlx::query("INSERT INTO usage_logs (timestamp, account_id, provider_id, model, latency_ms, success, is_test) VALUES (?, ?, 'p', ?, 100, 1, 0)")
+                .bind(now_ms()).bind(account_id).bind(model).execute(&pool).await.unwrap();
+            candidates.push(AggregateCandidate { account_id, model: model.into(), ..Default::default() });
+        }
+        sqlx::query("UPDATE accounts SET is_active=0 WHERE alias='disabled'").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE accounts SET id=id+100 WHERE alias='missing'").execute(&pool).await.unwrap();
+        let retired = crate::routes::models::RetiredTargets::load(&pool).await.unwrap();
+        let outcome = probe_round("legacy", &candidates, 0, chat_mode(), &pool, "key", trust_ms(), &retired).await;
+        assert_eq!(outcome.alive, [2]);
+        assert_eq!(outcome.probed, 0);
     }
 
     /// 回归：一次真实成功请求就该让后台探活对该候选静默。
@@ -843,7 +874,14 @@ mod tests {
             .await
             .unwrap();
 
-        // 账户 99 不存在 → 每个候选都探不出去（真发过请求 = 有证据）→ 记为失败。
+        // Use a real local 503: an absent account is not evidence of a failed probe.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        sqlx::query("INSERT INTO accounts(id,alias,provider_id,api_key,base_url) VALUES (99,'mock','custom',?,?)")
+            .bind(llmux_core::crypto::encrypt_api_key("mock", "key").unwrap()).bind(url)
+            .execute(&pool).await.unwrap();
         let router = Arc::new(Mutex::new(AggregateRouter::default()));
         for round in 0..3 {
             // 每轮之间把别名退避复位到「已到期」，模拟后台按周期反复跑到这一轮。
@@ -902,6 +940,7 @@ mod tests {
                 probe_backoff_secs: 300,
                 last_probe: Instant::now(),
                 last_status: vec![Some(true)],
+                recent_outcomes: vec![std::collections::VecDeque::new()],
                 locked: false,
                 degraded: false,
                 split_acc: 0.0,
@@ -917,6 +956,7 @@ mod tests {
                 probe_backoff_secs: 600,
                 last_probe: Instant::now(),
                 last_status: vec![Some(false)],
+                recent_outcomes: vec![std::collections::VecDeque::new()],
                 locked: false,
                 degraded: false,
                 split_acc: 0.0,

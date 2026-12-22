@@ -50,7 +50,6 @@ fn account() -> llmux_core::adapters::Account {
         balance_provider: String::new(),
         balance_auth: String::new(),
         codex_auth_json: String::new(),
-        dots_auth_json: String::new(),
         category: String::new(),
     }
 }
@@ -84,8 +83,6 @@ async fn attribution_columns_record_requested_model_aggregate_and_candidate_inde
             0,
             1500,
             true,
-            None,
-            None,
             None,
             Some(500),
             true,

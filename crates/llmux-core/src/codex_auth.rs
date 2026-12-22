@@ -373,7 +373,6 @@ mod tests {
             balance_provider: String::new(),
             balance_auth: String::new(),
             codex_auth_json: String::new(),
-            dots_auth_json: String::new(),
             category: "codex".into(),
         };
         assert!(load_creds(&account).is_none());
@@ -397,7 +396,6 @@ mod tests {
             balance_provider: "codex".into(),
             balance_auth: String::new(),
             codex_auth_json: auth_json.into(),
-            dots_auth_json: String::new(),
             category: category.into(),
         }
     }

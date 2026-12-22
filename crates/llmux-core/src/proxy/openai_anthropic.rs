@@ -169,6 +169,25 @@ fn convert_openai_message(msg: &Value) -> Option<Value> {
         }
     }
 
+    append_parts(content, &mut blocks);
+    blocks.extend(tool_use_blocks);
+
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let content_value = if blocks.len() == 1
+        && blocks[0].get("type").and_then(Value::as_str) == Some("text")
+    {
+        blocks[0].get("text").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Array(blocks)
+    };
+
+    Some(json!({ "role": role, "content": content_value }))
+}
+
+fn append_parts(content: Option<&Value>, blocks: &mut Vec<Value>) {
     // Content parts.
     match content {
         Some(Value::String(s)) => {
@@ -210,22 +229,6 @@ fn convert_openai_message(msg: &Value) -> Option<Value> {
         }
         _ => {}
     }
-
-    blocks.extend(tool_use_blocks);
-
-    if blocks.is_empty() {
-        return None;
-    }
-
-    let content_value = if blocks.len() == 1
-        && blocks[0].get("type").and_then(Value::as_str) == Some("text")
-    {
-        blocks[0].get("text").cloned().unwrap_or(Value::Null)
-    } else {
-        Value::Array(blocks)
-    };
-
-    Some(json!({ "role": role, "content": content_value }))
 }
 
 /// Convert an OpenAI `role:"tool"` message to an Anthropic tool_result block.
@@ -233,6 +236,11 @@ fn openai_tool_result_block(msg: &Value) -> Option<Value> {
     let tool_use_id = msg.get("tool_call_id").and_then(Value::as_str).unwrap_or_default();
     let content = match msg.get("content") {
         Some(Value::String(s)) => json!(s),
+        Some(Value::Array(parts)) if parts.iter().any(|p| p["type"] == "image_url") => {
+            let mut blocks = vec![];
+            append_parts(msg.get("content"), &mut blocks);
+            Value::Array(blocks)
+        }
         Some(v) => v.clone(),
         None => json!(""),
     };
