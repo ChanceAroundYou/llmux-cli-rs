@@ -735,6 +735,28 @@ export default function Models() {
                             ? t('models.firstByteTimeoutDefaultValue', { secs: DEFAULT_FIRST_BYTE_TIMEOUT_SECS })
                             : `${agg.first_byte_timeout_secs}s`}
                         </span>
+                        {agg.adaptive_split && (() => {
+                          const circuitState = (agg as any).circuit_state ?? ((agg as any).degraded ? 'open' : 'closed');
+                          const remaining = Number((agg as any).circuit_open_remaining_secs ?? 0);
+                          const label = circuitState === 'open'
+                            ? `避让冷却 ${remaining}s`
+                            : circuitState === 'half_open'
+                              ? '单并发试水中'
+                              : '正常';
+                          return (
+                            <span
+                              className={cn(
+                                "text-[10px] px-1.5 py-0.5 rounded border font-bold shrink-0",
+                                circuitState === 'closed'
+                                  ? "border-border text-muted-foreground"
+                                  : "border-warning/30 bg-warning/10 text-warning"
+                              )}
+                              title={`circuit_state=${circuitState}`}
+                            >
+                              {label}
+                            </span>
+                          );
+                        })()}
                         {pendingNote && <span className="text-xs text-warning font-bold truncate">{pendingNote}</span>}
                       </div>
                       <Button variant="ghost" size="icon" onClick={(e) => { e.stopPropagation(); setAggregateToDelete({ id: agg.id, name: agg.alias }); }} className="h-6 w-6 shrink-0 text-muted-foreground hover:text-destructive transition-all"><Trash2 size={12} /></Button>

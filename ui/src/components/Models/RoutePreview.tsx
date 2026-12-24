@@ -699,10 +699,9 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
       addIssue('info', 'pendingSwitch', t('pendingSwitch', { index: pendingTarget + 1, count: confirmCount }), String(pendingTarget));
     }
     if (locked) addIssue('warning', 'locked', t('lockLabel'));
-    const pct = Math.max(0, Math.min(90, Number(draft.adaptiveMaxSpillPct) || 0));
     rows.push({
       key: 'strategy-note',
-      label: mode === 'adaptive' ? t('adaptiveSummary', { pct }) : t('failoverSummary'),
+      label: mode === 'adaptive' ? t('adaptiveSummary') : t('failoverSummary'),
       status: 'info',
     });
     rows.push({

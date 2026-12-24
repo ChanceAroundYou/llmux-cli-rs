@@ -413,8 +413,8 @@
       "directHint": "绑定账户和模型，或转发到已有路由。",
       "fallback": "故障转移",
       "fallbackHint": "按优先级尝试候选，当前候选失败时切换。",
-      "adaptive": "自适应分流",
-      "adaptiveHint": "主候选变慢时，将部分请求分给备用候选。可设置分流上限。",
+      "adaptive": "自适应",
+      "adaptiveHint": "主候选拥塞或流式首包超时自动 100% 避让至备用候选，并按会话保持 KV 缓存粘性。",
       "next": "配置目标"
     },
     "pagination": {
