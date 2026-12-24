@@ -1,3 +1,4 @@
+pub mod adaptive;
 pub mod adapters;
 pub mod aggregate;
 pub mod balance;
@@ -21,6 +22,7 @@ pub mod probe;
 pub mod proxy;
 pub mod reasoning_effort;
 pub mod reasoning_replay;
+pub mod session_affinity;
 pub mod settings;
 pub mod smart_route;
 pub mod streaming;

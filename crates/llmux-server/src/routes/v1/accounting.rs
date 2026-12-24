@@ -31,6 +31,13 @@ pub struct UsageAttribution {
     /// `(system_hash, first_user_hash)`，仅 Messages 入口计算；见 `cache_attr`。
     /// 只用于 P2 命中归因日志，不落库。
     pub prefix_hashes: Option<(u64, u64)>,
+    /// Adaptive aggregate sampling context. Defaults keep legacy callers and
+    /// equality tests unchanged.
+    pub adaptive_observation: bool,
+    pub adaptive_prefix_hash: Option<u64>,
+    pub adaptive_est_prompt_tokens: u32,
+    pub adaptive_uncached_est_tokens: u32,
+    pub adaptive_first_token_recorded: bool,
 }
 
 impl UsageAttribution {
@@ -49,6 +56,25 @@ impl UsageAttribution {
                 let mut attr = cell.borrow_mut();
                 attr.aggregate_alias = Some(alias.to_string());
                 attr.candidate_idx = Some(idx as i64);
+            })
+            .ok();
+    }
+
+    /// Record the adaptive first-frame / prompt context captured for a hit.
+    pub fn note_adaptive_context(
+        prefix_hash: Option<u64>,
+        est_prompt_tokens: u32,
+        uncached_est_tokens: u32,
+        first_token_recorded: bool,
+    ) {
+        USAGE_ATTRIBUTION
+            .try_with(|cell| {
+                let mut attr = cell.borrow_mut();
+                attr.adaptive_observation = true;
+                attr.adaptive_prefix_hash = prefix_hash;
+                attr.adaptive_est_prompt_tokens = est_prompt_tokens;
+                attr.adaptive_uncached_est_tokens = uncached_est_tokens;
+                attr.adaptive_first_token_recorded = first_token_recorded;
             })
             .ok();
     }
@@ -135,14 +161,26 @@ pub fn spawn_log_usage_ip(
             let decode_ms = latency_ms.saturating_sub(ttft);
             let tps = (decode_ms >= 500 && output_tokens >= 8)
                 .then(|| output_tokens as f64 / (decode_ms as f64 / 1000.0));
+            let now = std::time::Instant::now();
             if let Ok(mut reg) = llmux_core::perf::global().lock() {
-                reg.record(
-                    account.id,
-                    &model,
-                    ttft as f64,
-                    tps,
-                    std::time::Instant::now(),
-                );
+                if attribution.adaptive_observation {
+                    // Adaptive aggregate streams are sampled by the stream
+                    // tracker at terminal completion (first frame + decode TPS);
+                    // avoid recording the same sample twice here.
+                } else {
+                    reg.record(account.id, &model, ttft as f64, tps, now);
+                }
+            }
+        }
+        if attribution.adaptive_observation {
+            if let Some(prefix) = attribution.adaptive_prefix_hash {
+                let warm_tokens =
+                    (input_tokens + cache_read_input_tokens).clamp(0, i64::from(u32::MAX)) as u32;
+                if warm_tokens > 0 {
+                    if let Ok(mut aff) = llmux_core::session_affinity::global().lock() {
+                        aff.mark_warm(account.id, prefix, warm_tokens, std::time::Instant::now());
+                    }
+                }
             }
         }
     }

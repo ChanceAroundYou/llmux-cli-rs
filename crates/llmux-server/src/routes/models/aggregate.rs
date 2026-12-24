@@ -87,6 +87,22 @@ pub async fn aggregate_alias_payloads(state: &AppState) -> anyhow::Result<Value>
             .unwrap_or(Value::Array(vec![]));
         let pending_target = entry.and_then(|e| e.pending_target.map(|v| json!(v))).unwrap_or(Value::Null);
         let confirm_count = entry.map(|e| json!(e.confirm_count)).unwrap_or(json!(0));
+        let circuit_status = typed
+            .as_ref()
+            .and_then(|c| c.get(active))
+            .map(|c| {
+                router.adaptive.circuit_status(
+                    c.account_id,
+                    &c.model,
+                    std::time::Instant::now(),
+                )
+            })
+            .unwrap_or(llmux_core::adaptive::CircuitStatus {
+                state: llmux_core::adaptive::CircuitState::Closed,
+                open_remaining_secs: 0,
+                consecutive_opens: 0,
+            });
+        let circuit_state = circuit_status.state.as_str();
         out.push(json!({
             "id": row.id,
             "alias": row.alias,
@@ -97,15 +113,17 @@ pub async fn aggregate_alias_payloads(state: &AppState) -> anyhow::Result<Value>
             "upstream_api": row.upstream_api.clone().unwrap_or_else(|| "chat".to_string()),
             "first_byte_timeout_secs": row.first_byte_timeout_secs,
             "adaptive_split": row.adaptive_split.unwrap_or(0) != 0,
-            "adaptive_max_spill_pct": row.adaptive_max_spill_pct.unwrap_or(50).clamp(0, 90),
+            "adaptive_max_spill_pct": row.adaptive_max_spill_pct.unwrap_or(100).clamp(0, 100),
             "active": active,
             "locked": row.locked.unwrap_or(0),
             "last_status": last_status,
             "pending_target": pending_target,
             "confirm_count": confirm_count,
-            // 自适应分流的运行时状态：重启后重新积累，读不到时回填未分流。
-            "degraded": entry.map(|e| e.degraded).unwrap_or(false),
-            "split_acc": entry.map(|e| e.split_acc).unwrap_or(0.0),
+            // 软断路状态是运行时节点状态；degraded 保留为兼容字段，映射为 circuit != Closed。
+            "degraded": circuit_status.state != llmux_core::adaptive::CircuitState::Closed,
+            "split_acc": 0.0,
+            "circuit_state": circuit_state,
+            "circuit_open_remaining_secs": circuit_status.open_remaining_secs,
         }));
     }
     Ok(Value::Array(out))
@@ -382,7 +400,7 @@ pub async fn set_aggregate_alias(
         }
     };
 
-    // 性能自适应分流：默认关闭；最大分流比例 0–90（至少给慢节点留 10%）。
+    // 性能自适应分流：默认关闭；保留 0–100 兼容旧客户端（默认 100）。
     let adaptive_split = body
         .get("adaptive_split")
         .and_then(Value::as_bool)
@@ -390,8 +408,8 @@ pub async fn set_aggregate_alias(
     let adaptive_max_spill_pct = body
         .get("adaptive_max_spill_pct")
         .and_then(Value::as_i64)
-        .unwrap_or(50)
-        .clamp(0, 90);
+        .unwrap_or(100)
+        .clamp(0, 100);
 
     let Ok(targets) = super::RetiredTargets::load(&state.pool).await else {
         return crate::error::simple_error("Cannot check account categories", StatusCode::INTERNAL_SERVER_ERROR);

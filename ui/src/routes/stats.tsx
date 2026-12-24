@@ -97,6 +97,8 @@ interface AggregateOption {
   split_acc?: number;
   adaptive_split?: boolean;
   adaptive_max_spill_pct?: number;
+  circuit_state?: string;
+  circuit_open_remaining_secs?: number;
   candidates?: Array<{ account_id?: number; model?: string }>;
 }
 
@@ -499,7 +501,9 @@ export default function StatsPage() {
     degraded: !!selectedAggregate.degraded,
     splitAcc: Number(selectedAggregate.split_acc ?? 0),
     adaptiveSplit: !!selectedAggregate.adaptive_split,
-    adaptiveMaxSpillPct: Number(selectedAggregate.adaptive_max_spill_pct ?? 50),
+    adaptiveMaxSpillPct: 100,
+    circuitState: selectedAggregate.circuit_state ?? (selectedAggregate.degraded ? 'open' : 'closed'),
+    circuitOpenRemainingSecs: Number(selectedAggregate.circuit_open_remaining_secs ?? 0),
     candidates: selectedAggregate.candidates ?? [],
   } : undefined;
   const perfCandidates = useMemo(() => (selectedAggregate?.candidates ?? []).flatMap(c => {

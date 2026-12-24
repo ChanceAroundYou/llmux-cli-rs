@@ -9,6 +9,11 @@ export type RouteDecisionMode = 'shadow' | 'live';
 export type RouteDecisionReason =
   | 'primary'
   | 'spill'
+  | 'sticky_backup'
+  | 'circuit_open'
+  | 'concurrency_overflow'
+  | 'half_open_trial'
+  | 'first_token_escape'
   | 'failover'
   | 'recovery'
   | 'unavailable'
@@ -127,7 +132,12 @@ const COPY: Record<'zh' | 'en', Copy> = {
     },
     reasons: {
       primary: { label: '主候选', description: '主候选健康，按正常顺序处理。' },
-      spill: { label: '性能分流', description: '主候选较基线变慢，部分请求分流给下游。' },
+      spill: { label: '性能分流', description: '旧版按比例分流，已由自适应调度替代。' },
+      sticky_backup: { label: '会话粘性', description: '沿用该会话上次成交的备用候选，保持 KV 缓存命中。' },
+      circuit_open: { label: '软断路避让', description: '主候选处于软断路冷却，流量避让至备用候选。' },
+      concurrency_overflow: { label: '并发溢出', description: '主候选在途请求达到上限，本次分流至候选。' },
+      half_open_trial: { label: '半开试水', description: '主候选冷却结束，由单个流式请求试水验证。' },
+      first_token_escape: { label: '首帧逃生', description: '流式首帧超过逃生预算，已改派备用候选。' },
       failover: { label: '故障切换', description: '当前候选不可用，已切换到下一候选。' },
       recovery: { label: '已恢复', description: '主候选恢复，停止分流。' },
       unavailable: { label: '不可用', description: '没有可用候选，或配置来源已失效。' },
@@ -193,7 +203,12 @@ const COPY: Record<'zh' | 'en', Copy> = {
     },
     reasons: {
       primary: { label: 'Primary', description: 'Primary candidate is healthy and handles traffic.' },
-      spill: { label: 'Spill', description: 'Primary is slower than baseline; some traffic spills downstream.' },
+      spill: { label: 'Spill', description: 'Legacy percentage spill, replaced by adaptive routing.' },
+      sticky_backup: { label: 'Session sticky', description: 'Reuses the backup that completed this session to keep KV cache warm.' },
+      circuit_open: { label: 'Circuit cooldown', description: 'Primary is in soft-breaker cooldown; traffic goes to backups.' },
+      concurrency_overflow: { label: 'Concurrency overflow', description: 'Primary in-flight limit reached; this request spilled to a backup.' },
+      half_open_trial: { label: 'Half-open trial', description: 'Primary cooldown elapsed; a single streaming request is probing it.' },
+      first_token_escape: { label: 'First-frame escape', description: 'Streaming first frame exceeded the escape budget; rerouted to a backup.' },
       failover: { label: 'Failover', description: 'Active candidate was unavailable; switched to the next one.' },
       recovery: { label: 'Recovery', description: 'Primary recovered; spill stopped.' },
       unavailable: { label: 'Unavailable', description: 'No eligible candidate, or its configured source is stale.' },

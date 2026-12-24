@@ -1,7 +1,9 @@
-//! Bounded smart aggregate routing contract:
-//! shadow by default (observation only), explicit `LLMUX_SMART_ROUTING=live`
-//! override only after the existing adaptive split triggers, lock/protocol/
-//! cooldown constraints, and `/api/models/summary` route_decisions invalidation.
+//! Adaptive aggregate live/shadow contract:
+//! `adaptive_split=true` routes live by default; `LLMUX_SMART_ROUTING` only
+//! degrades to observation-only (`shadow`/`off`/`0`/`false`); soft Open spills
+//! to backups without moving active; concurrency overflow is observable; lock
+//! and delete invalidate decisions; `/api/models/summary` route_decisions is
+//! hash/metrics-only.
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
@@ -20,47 +22,31 @@ fn env_lock() -> &'static Mutex<()> {
 
 fn clear_smart_state() {
     smart_route::invalidate_all();
+    llmux_core::session_affinity::global()
+        .lock()
+        .unwrap()
+        .clear();
     *perf_global().lock().unwrap() = PerfRegistry::new();
 }
 
-fn seed_perf(samples: u64, speed: f64) {
-    let mut reg = PerfRegistry::new();
+/// Legacy degraded EWMA seed: under the removed ratio split this would have
+/// spilled requests. The adaptive planner must keep a Closed primary healthy
+/// until an actual slow signal / breaker opens.
+fn seed_degraded_primary(account_id: i64, model: &str) {
+    let mut reg = perf_global().lock().unwrap();
     let base = Instant::now() - Duration::from_secs(120);
-    // Primary: stable 500ms/40tps baseline, then a 40-second 3000ms/8tps
-    // degradation burst => severity above spill start.
     for i in 0..60 {
-        reg.record(1, "m0", 500.0, Some(40.0), base + Duration::from_secs(i));
+        reg.record(account_id, model, 500.0, Some(40.0), base + Duration::from_secs(i));
     }
     for i in 0..40 {
         reg.record(
-            1,
-            "m0",
+            account_id,
+            model,
             3000.0,
             Some(8.0),
             base + Duration::from_secs(60 + i),
         );
     }
-    // Secondary (original adaptive spill target) is healthy but slower.
-    for i in 0..20 {
-        reg.record(
-            2,
-            "m1",
-            900.0,
-            Some(30.0),
-            base + Duration::from_secs(80 + i),
-        );
-    }
-    // Tertiary is the fastest fresh candidate smart routing should suggest.
-    for i in 0..samples {
-        reg.record(
-            3,
-            "m2",
-            300.0,
-            Some(speed),
-            base + Duration::from_secs(80 + i),
-        );
-    }
-    *perf_global().lock().unwrap() = reg;
 }
 
 fn chat_body(text: &str) -> Value {
@@ -174,11 +160,7 @@ async fn aggregate_row(app: &axum::Router, cookie: &str, name: &str) -> Value {
         .unwrap_or_else(|| panic!("aggregate alias {name} missing: {body:?}"))
 }
 
-async fn chat(app: &axum::Router, key: &str, model: &str) -> String {
-    chat_with_cache(app, key, model, "default").await
-}
-
-async fn chat_with_cache(app: &axum::Router, key: &str, model: &str, cache: &str) -> String {
+async fn chat_prompt(app: &axum::Router, key: &str, model: &str, prompt: &str) -> String {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/v1/chat/completions")
@@ -187,8 +169,7 @@ async fn chat_with_cache(app: &axum::Router, key: &str, model: &str, cache: &str
         .body(Body::from(
             json!({
                 "model": model,
-                "prompt_cache_key": cache,
-                "messages": [{"role": "user", "content": "SMART-ROUTE-CONTRACT-PROMPT"}],
+                "messages": [{"role": "user", "content": prompt}],
                 "stream": false,
                 "max_tokens": 1
             })
@@ -221,9 +202,20 @@ async fn decision_for(app: &axum::Router, cookie: &str, alias: &str) -> Option<V
         .find(|d| d["alias"] == alias)
 }
 
+fn open_primary(state: &llmux_server::AppState, account_id: i64, model: &str) {
+    let now = Instant::now();
+    state
+        .aggregate_router
+        .lock()
+        .unwrap()
+        .adaptive
+        .circuit_mut(account_id, model, now)
+        .open_from_closed(now);
+}
+
 #[tokio::test]
-async fn shadow_default_live_opt_in_lock_invalidation_and_summary_contract() {
-    let _guard = env_lock().lock().unwrap();
+async fn adaptive_live_shadow_overflow_sticky_and_summary_contract() {
+    let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     clear_smart_state();
     std::env::remove_var(smart_route::SMART_ROUTING_ENV);
 
@@ -259,113 +251,174 @@ async fn shadow_default_live_opt_in_lock_invalidation_and_summary_contract() {
             "interval_secs": 300,
             "upstream_api": "chat",
             "adaptive_split": true,
-            "adaptive_max_spill_pct": 90
+            "adaptive_max_spill_pct": 100
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{saved:?}");
-    seed_perf(20, 80.0);
 
-    // Default/shadow: wait for a real adaptive spill to the original backup
-    // (candidate 1 / SECONDARY). Smart suggestion is candidate 2 / TERTIARY,
-    // but dispatch must remain unchanged and never hit TERTIARY.
-    let mut shadow_response = None;
-    for _ in 0..32 {
-        let text = chat(&app, key, "smart-route").await;
-        assert_ne!(text, "TERTIARY", "shadow mode must not alter dispatch");
-        if text == "SECONDARY" {
-            shadow_response = Some(text);
-            break;
-        }
-    }
-    assert_eq!(shadow_response.as_deref(), Some("SECONDARY"));
-    let shadow = decision_for(&app, &cookie, "smart-route")
-        .await
-        .expect("latest route decision");
-    assert_eq!(shadow["range"], Value::Null, "no invented keys");
-    assert_eq!(shadow["mode"], "shadow");
-    assert_eq!(shadow["gate"], "qualified");
-    assert_eq!(shadow["shadow_stats"]["qualified"], 1);
-    assert_eq!(shadow["shadow_stats"]["different"], 1);
-    assert_eq!(shadow["shadow_stats"]["compared"], 1);
-    assert_eq!(shadow["strategy"], "adaptive");
-    assert_eq!(shadow["reason"], "spill");
-    assert_eq!(shadow["selected_index"], 2, "shadow selection is the suggestion");
-    assert_eq!(shadow["planned_index"], 1, "actual plan exposes original spill target");
-    assert_ne!(shadow["selected_index"], shadow["planned_index"]);
-    assert!(shadow["active_index"] == 0);
-    assert!(shadow["reason_text"].as_str().unwrap().contains("影子"));
-    assert!(shadow["observed_at"].as_i64().is_some());
-    let candidates = shadow["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 3);
-    let shadow_candidate = candidates.iter().find(|c| c["index"] == 2).unwrap();
-    assert_eq!(shadow_candidate["selected"], true);
-    assert_eq!(shadow_candidate["shadow"], true);
-    assert_eq!(shadow_candidate["model"], "m2");
-    assert_eq!(shadow_candidate["account_id"], tertiary);
-    assert_eq!(shadow_candidate["account_alias"], "smart-t");
-    assert!(shadow_candidate["metrics"]["ttft_ms"].as_f64().is_some());
-    assert!(shadow_candidate["metrics"]["tokens_per_sec"].as_f64().is_some());
-    assert!(shadow_candidate["missing_samples"].is_array());
-    assert_eq!(
-        candidates.iter().filter(|c| c["selected"] == true).count(),
-        1
-    );
-    assert_eq!(candidates.iter().find(|c| c["index"] == 1).unwrap()["selected"], false);
-    assert!(shadow["samples"].as_u64().is_some());
-    assert!(shadow["missing_samples"].is_array());
-    let serialized = shadow.to_string();
-    assert!(!serialized.contains("SMART-ROUTE-CONTRACT-PROMPT"));
-
-    // Explicit live opt-in overrides the adaptive backup (candidate 1) with
-    // smart candidate 2 only when the spill triggers.
-    std::env::set_var(smart_route::SMART_ROUTING_ENV, "live");
-    for (samples, speed, expected) in [(4, 80.0, "insufficient_samples"), (20, 31.9, "low_gain")] {
-        seed_perf(samples, speed);
-        let mut observed = false;
-        for _ in 0..32 {
-            // Isolate affinity between fixtures: ~9% beats 8% jitter but not the 10% gate.
-            let text = chat_with_cache(&app, key, "smart-route", expected).await;
-            assert_ne!(text, "TERTIARY", "gate {expected} must keep original target");
-            if text == "SECONDARY" {
-                let d = decision_for(&app, &cookie, "smart-route").await.unwrap();
-                assert_eq!(d["gate"], expected);
-                assert_eq!(d["planned_index"], 1);
-                assert_eq!(d["shadow_stats"], shadow["shadow_stats"]);
-                observed = true;
-                break;
-            }
-        }
-        assert!(observed, "expected spill for {expected}");
-    }
-    seed_perf(20, 80.0);
-    let mut live_response = None;
-    for _ in 0..32 {
-        let text = chat(&app, key, "smart-route").await;
-        if text == "TERTIARY" {
-            live_response = Some(text);
-            break;
-        }
-        assert_ne!(text, "SECONDARY", "live smart routing should bypass slower backup");
-    }
-    assert_eq!(live_response.as_deref(), Some("TERTIARY"));
+    // 1) Default (env unset) is live adaptive: Closed primary receives traffic.
+    let prompt = "SMART-ROUTE-CONTRACT-PROMPT";
+    assert_eq!(chat_prompt(&app, key, "smart-route", prompt).await, "PRIMARY");
     let live = decision_for(&app, &cookie, "smart-route")
         .await
-        .expect("live route decision");
+        .expect("latest route decision");
+    let serialized = live.to_string();
+    assert!(!serialized.contains(prompt), "decision must not retain prompt text");
     assert_eq!(live["mode"], "live");
-    assert_eq!(live["reason"], "spill");
-    assert_eq!(live["selected_index"], 2);
-    assert_eq!(live["planned_index"], 2);
-    assert_eq!(live["active_index"], 0, "smart routing never changes active");
+    assert_eq!(live["strategy"], "adaptive");
+    assert_eq!(live["reason"], "primary");
+    assert!(live["reason_text"].as_str().unwrap().contains("主候选"));
+    assert_eq!(live["active_index"], 0);
+    assert_eq!(live["selected_index"], 0);
+    assert_eq!(live["planned_index"], 0);
+    assert!(live["observed_at"].as_i64().is_some());
+    assert_eq!(live.get("range"), None, "no invented keys");
+    assert_eq!(live.get("shadow_stats"), None, "no legacy shadow counters");
+    assert_eq!(live.get("gate"), None, "no legacy ratio gate");
     let live_candidates = live["candidates"].as_array().unwrap();
-    assert_eq!(live_candidates.iter().find(|c| c["index"] == 2).unwrap()["selected"], true);
-    assert_eq!(live_candidates.iter().find(|c| c["index"] == 1).unwrap()["selected"], false);
-    assert!(live_candidates.iter().all(|c| c.get("shadow").is_none()));
+    assert_eq!(live_candidates.len(), 3);
+    assert!(live["samples"].as_u64().is_some());
+    assert!(live["missing_samples"].is_array());
+    for (idx, c) in live_candidates.iter().enumerate() {
+        assert_eq!(c["index"], idx);
+        assert_eq!(c["selected"], idx == 0);
+        assert!(c.get("shadow").is_none(), "live must not mark shadow candidates");
+        assert!(c["metrics"]["ttft_ms"].is_null() || c["metrics"]["ttft_ms"].is_number());
+        assert!(c["metrics"]["tokens_per_sec"].is_null() || c["metrics"]["tokens_per_sec"].is_number());
+        assert!(c["missing_samples"].is_array());
+        assert_eq!(c["account_id"], json!([primary, secondary, tertiary][idx]));
+        assert_eq!(
+            c["account_alias"],
+            json!(["smart-p", "smart-s", "smart-t"][idx])
+        );
+    }
+
+    // Legacy severity degradation alone no longer causes ratio spills while Closed.
+    seed_degraded_primary(primary, "m0");
+    assert_eq!(chat_prompt(&app, key, "smart-route", prompt).await, "PRIMARY");
+    let primary_decision = decision_for(&app, &cookie, "smart-route").await.unwrap();
+    assert_eq!(primary_decision["reason"], "primary");
+    assert_eq!(primary_decision["selected_index"], 0);
+
+    // 2) Live Open circuit spills to backup #1 without moving active (no 3-confirm).
+    open_primary(&state, primary, "m0");
+    assert_eq!(chat_prompt(&app, key, "smart-route", prompt).await, "SECONDARY");
+    let open = decision_for(&app, &cookie, "smart-route").await.unwrap();
+    assert_eq!(open["mode"], "live");
+    assert_eq!(open["reason"], "circuit_open");
+    assert_eq!(open["active_index"], 0);
+    assert_eq!(open["selected_index"], 1, "first neutral backup wins scoring");
+    assert_eq!(open["planned_index"], 1);
+    let open_candidates = open["candidates"].as_array().unwrap();
+    assert_eq!(open_candidates.iter().find(|c| c["index"] == 1).unwrap()["selected"], true);
+    assert_eq!(open_candidates.iter().find(|c| c["index"] == 0).unwrap()["selected"], false);
     let row = aggregate_row(&app, &cookie, "smart-route").await;
     assert_eq!(row["active"], 0);
     assert_eq!(row["locked"], 0);
+    assert_eq!(row["degraded"], true);
+    assert_eq!(row["circuit_state"], "open");
+    assert!(row["circuit_open_remaining_secs"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(row["split_acc"], json!(0.0));
 
-    // Lock invalidates the old decision and freezes routing to active only.
+    // 3) Explicit shadow/off degrades to observation only: dispatch stays on the
+    // unchanged base order (PRIMARY) while the decision surfaces the suggested
+    // backup (candidate 1 / SECONDARY) for the dashboard.
+    for mode_env in ["shadow", "off"] {
+        std::env::set_var(smart_route::SMART_ROUTING_ENV, mode_env);
+        assert_eq!(
+            chat_prompt(&app, key, "smart-route", prompt).await,
+            "PRIMARY",
+            "{mode_env} must not alter dispatch"
+        );
+        let shadow = decision_for(&app, &cookie, "smart-route")
+            .await
+            .expect("shadow decision");
+        assert_eq!(shadow["mode"], "shadow");
+        assert_eq!(shadow["reason"], "circuit_open");
+        assert_eq!(shadow["selected_index"], 1, "display selection is the suggestion");
+        assert_eq!(shadow["planned_index"], 0, "actual plan stays on active");
+        assert_eq!(shadow["active_index"], 0);
+        assert!(shadow["reason_text"].as_str().unwrap().contains("影子"));
+        let candidates = shadow["candidates"].as_array().unwrap();
+        let suggested = candidates.iter().find(|c| c["index"] == 1).unwrap();
+        assert_eq!(suggested["selected"], true);
+        assert_eq!(suggested["shadow"], true);
+        assert_eq!(
+            candidates.iter().find(|c| c["index"] == 0).unwrap()["selected"],
+            false
+        );
+        assert_eq!(
+            candidates.iter().filter(|c| c["selected"] == true).count(),
+            1
+        );
+        assert_eq!(shadow.get("shadow_stats"), None);
+        assert_eq!(shadow.get("gate"), None);
+    }
+
+    // Explicit live/true/1 opt back into live dispatch (still Open → SECONDARY).
+    for mode_env in ["live", "true", "1"] {
+        std::env::set_var(smart_route::SMART_ROUTING_ENV, mode_env);
+        assert_eq!(
+            chat_prompt(&app, key, "smart-route", prompt).await,
+            "SECONDARY",
+            "{mode_env} should be live"
+        );
+        let d = decision_for(&app, &cookie, "smart-route").await.unwrap();
+        assert_eq!(d["mode"], "live");
+        assert_eq!(d["planned_index"], 1);
+    }
+    std::env::remove_var(smart_route::SMART_ROUTING_ENV);
+
+    // 4) Successful backup completion pins a >=32k conversation; once primary is
+    // Closed again, sticky backup beats primary while within the idle TTL.
+    let big_prompt = format!("STICKY-BACKUP-{}", "X".repeat(120_000));
+    assert_eq!(
+        chat_prompt(&app, key, "smart-route", &big_prompt).await,
+        "SECONDARY"
+    );
+    state.aggregate_router.lock().unwrap().adaptive.clear();
+    let closed = aggregate_row(&app, &cookie, "smart-route").await;
+    assert_eq!(closed["circuit_state"], "closed");
+    assert_eq!(closed["degraded"], false);
+    assert_eq!(chat_prompt(&app, key, "smart-route", &big_prompt).await, "SECONDARY");
+    let sticky = decision_for(&app, &cookie, "smart-route").await.unwrap();
+    assert_eq!(sticky["reason"], "sticky_backup");
+    assert_eq!(sticky["mode"], "live");
+    assert_eq!(sticky["active_index"], 0);
+    assert_eq!(sticky["selected_index"], 1);
+    assert_eq!(sticky["planned_index"], 1);
+
+    // 5) Closed primary at soft inflight cap overflows to backup without opening
+    // the breaker. Clear affinity so this is a fresh conversation.
+    llmux_core::session_affinity::global().lock().unwrap().clear();
+    let guards: Vec<_> = (0..4)
+        .map(|_| smart_route::begin_in_flight(primary, "m0"))
+        .collect();
+    assert_eq!(
+        smart_route::global_registry()
+            .lock()
+            .unwrap()
+            .in_flight_count(primary, "m0"),
+        4
+    );
+    assert_eq!(
+        chat_prompt(&app, key, "smart-route", "OVERFLOW-FRESH-PROMPT").await,
+        "SECONDARY"
+    );
+    let overflow = decision_for(&app, &cookie, "smart-route").await.unwrap();
+    assert_eq!(overflow["reason"], "concurrency_overflow");
+    assert_eq!(overflow["planned_index"], 1);
+    assert_eq!(overflow["active_index"], 0);
+    drop(guards);
+    let row = aggregate_row(&app, &cookie, "smart-route").await;
+    assert_eq!(row["active"], 0);
+    assert_eq!(row["circuit_state"], "closed");
+    assert_eq!(row["degraded"], false);
+
+    // 6) Lock disables the adaptive planner and invalidates the decision; even an
+    // Open circuit no longer moves traffic or fails over.
+    open_primary(&state, primary, "m0");
     let id = row["id"].clone();
     let (st, locked) = api(
         &app,
@@ -377,16 +430,24 @@ async fn shadow_default_live_opt_in_lock_invalidation_and_summary_contract() {
     .await;
     assert_eq!(st, StatusCode::OK, "{locked:?}");
     assert_eq!(decision_for(&app, &cookie, "smart-route").await, None);
-    for _ in 0..5 {
-        assert_eq!(chat(&app, key, "smart-route").await, "PRIMARY");
+    for _ in 0..3 {
+        assert_eq!(
+            chat_prompt(&app, key, "smart-route", "LOCKED-FRESH-PROMPT").await,
+            "PRIMARY"
+        );
     }
     let locked_decision = decision_for(&app, &cookie, "smart-route")
         .await
         .expect("locked route decision");
+    assert_eq!(locked_decision["mode"], "live");
+    assert_eq!(locked_decision["reason"], "primary");
+    assert!(locked_decision["reason_text"].as_str().unwrap().contains("锁定"));
     assert_eq!(locked_decision["selected_index"], 0);
     assert_eq!(locked_decision["planned_index"], 0);
-    assert_eq!(locked_decision["reason"], "primary");
     assert_eq!(locked_decision["candidates"].as_array().unwrap().len(), 3);
+    let row = aggregate_row(&app, &cookie, "smart-route").await;
+    assert_eq!(row["locked"], json!(1));
+    assert_eq!(row["active"], 0);
 
     // Delete invalidates the old decision too.
     let (st, deleted) = api(
@@ -399,6 +460,4 @@ async fn shadow_default_live_opt_in_lock_invalidation_and_summary_contract() {
     .await;
     assert_eq!(st, StatusCode::OK, "{deleted:?}");
     assert_eq!(decision_for(&app, &cookie, "smart-route").await, None);
-
-    std::env::remove_var(smart_route::SMART_ROUTING_ENV);
 }

@@ -74,10 +74,16 @@ export interface AggregateAlias {
   upstream_api?: string | null;
   /// 首字节超时（秒）。null = 走后端默认 30s（aggregate.rs 的 payload 用同一个字段名）。
   first_byte_timeout_secs?: number | null;
-  /// 性能自适应分流开关（默认关闭）。开启后主候选相对自身基线恶化时按比例向下一级分流。
+  /// 性能自适应调度开关（默认关闭）。开启后主候选拥塞、流式首包超时或软断路时避让到备用候选。
   adaptive_split?: boolean;
-  /// 最大分流比例（百分比，0–90，默认 50）。
+  /// 兼容列：后端默认 100；自适应调度不再按比例分流。
   adaptive_max_spill_pct?: number;
+  /// 软断路器运行时状态：closed | open | half_open。
+  circuit_state?: string;
+  circuit_open_remaining_secs?: number;
+  /// 兼容旧契约：等价于 circuit_state != closed 且 split_acc 恒为 0。
+  degraded?: boolean;
+  split_acc?: number;
   active: number;
   locked?: number | boolean | null;
   last_status: (boolean | null)[];

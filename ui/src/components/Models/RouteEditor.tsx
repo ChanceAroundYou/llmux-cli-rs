@@ -146,7 +146,7 @@ export function emptyAggregateDraft(alias = '', adaptiveSplit = false): Aggregat
     candidates: [{ account_id: '', model: '' }],
     firstByteTimeoutSecs: '',
     adaptiveSplit,
-    adaptiveMaxSpillPct: 50,
+    adaptiveMaxSpillPct: 100,
   };
 }
 
@@ -182,7 +182,7 @@ export function aggregateDraftFromRoute(agg: AggregateAlias): AggregateDraft {
     intervalSecs: (agg as any).interval_secs ?? undefined,
     firstByteTimeoutSecs: (agg as any).first_byte_timeout_secs ?? '',
     adaptiveSplit: !!(agg as any).adaptive_split,
-    adaptiveMaxSpillPct: (agg as any).adaptive_max_spill_pct ?? 50,
+    adaptiveMaxSpillPct: 100,
   };
 }
 
@@ -1055,18 +1055,9 @@ export function RouteEditor(props: RouteEditorProps) {
                 </div>
 
                 {strategy === 'adaptive' && (
-                  <div className="space-y-1.5 rounded-md border border-border p-2.5">
+                  <div className="space-y-1 rounded-md border border-border p-2.5">
                     <label className="text-xs font-bold text-muted-foreground uppercase">{tr('adaptiveSplitLabel')}</label>
                     <p className="text-xs text-muted-foreground">{tr('adaptiveHint')}</p>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="range" min={10} max={90} step={5}
-                        value={aggregate.adaptiveMaxSpillPct}
-                        onChange={e => setAggregate({ ...aggregate, adaptiveMaxSpillPct: Number(e.target.value) })}
-                        className="flex-1 accent-primary"
-                      />
-                      <span className="text-xs font-mono w-10 text-right">{aggregate.adaptiveMaxSpillPct}%</span>
-                    </div>
                   </div>
                 )}
 

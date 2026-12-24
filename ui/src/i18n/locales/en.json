@@ -411,8 +411,8 @@
       "directHint": "Bind a model and account or redirect to an existing route.",
       "fallback": "Failover",
       "fallbackHint": "Try candidates in priority order on failure.",
-      "adaptive": "Adaptive split",
-      "adaptiveHint": "Send some traffic to a backup when the primary slows down. You can set a limit.",
+      "adaptive": "Adaptive",
+      "adaptiveHint": "Spill 100% to a backup when the primary is congested or a streaming first frame times out, while keeping KV-cache affinity per session.",
       "next": "Configure targets"
     },
     "pagination": {

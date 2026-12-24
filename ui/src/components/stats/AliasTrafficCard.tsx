@@ -24,6 +24,8 @@ export interface AggregateRuntime {
   splitAcc: number;
   adaptiveSplit: boolean;
   adaptiveMaxSpillPct: number;
+  circuitState: string;
+  circuitOpenRemainingSecs: number;
   candidates: Array<{ account_id?: number; model?: string }>;
 }
 
@@ -128,18 +130,28 @@ export default function AliasTrafficCard({
                 ? t('common.on', { defaultValue: '开' })
                 : t('common.off', { defaultValue: '关' })}
             </span>
-            <span
-              className={`text-xs px-2 py-0.5 rounded border ${
-                aggregate.degraded
-                  ? 'border-warning/30 bg-warning/10 text-warning'
-                  : 'border-border text-muted-foreground'
-              }`}
-              title={`split_acc=${aggregate.splitAcc.toFixed(3)}`}
-            >
-              {aggregate.degraded
-                ? `${t('usage.aliasTraffic.spilling', { defaultValue: '分流中' })} · ${t('usage.aliasTraffic.spillCap', { defaultValue: '上限' })} ${aggregate.adaptiveMaxSpillPct}%`
-                : t('usage.aliasTraffic.noSpill', { defaultValue: '未分流' })}
-            </span>
+            {(() => {
+              const circuitState = aggregate.circuitState || (aggregate.degraded ? 'open' : 'closed');
+              const isOpen = circuitState === 'open';
+              const isTrial = circuitState === 'half_open';
+              const label = isOpen
+                ? `${t('usage.aliasTraffic.circuitOpen', { defaultValue: '避让冷却' })} ${aggregate.circuitOpenRemainingSecs}s`
+                : isTrial
+                  ? t('usage.aliasTraffic.circuitTrial', { defaultValue: '单并发试水中' })
+                  : t('usage.aliasTraffic.circuitClosed', { defaultValue: '正常' });
+              return (
+                <span
+                  className={`text-xs px-2 py-0.5 rounded border ${
+                    isOpen || isTrial
+                      ? 'border-warning/30 bg-warning/10 text-warning'
+                      : 'border-border text-muted-foreground'
+                  }`}
+                  title={`circuit_state=${circuitState} · split_acc=${aggregate.splitAcc.toFixed(3)}`}
+                >
+                  {t('usage.aliasTraffic.circuit', { defaultValue: '软断路' })}: {label}
+                </span>
+              );
+            })()}
           </>
         )}
       </div>

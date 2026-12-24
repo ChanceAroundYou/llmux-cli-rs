@@ -1,9 +1,10 @@
-//! Server-side data gathering for smart aggregate routing.
+//! Server-side data gathering for adaptive aggregate routing.
 //!
 //! All request identifiers are converted to one-way hashes before entering the
 //! core planner; raw headers/body fields are never stored or returned. Protocol
 //! eligibility reads only non-secret account endpoints (never API keys), and
-//! cooldown uses the existing bounded suspension table.
+//! cooldown uses the existing bounded suspension table. Perf anchors are seeded
+//! once per node from a read-only 7-day healthy `usage_logs` window.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -12,111 +13,47 @@ use axum::http::HeaderMap;
 use serde_json::Value;
 use sqlx::{QueryBuilder, Row, SqlitePool};
 
+use llmux_core::adaptive::PRIMARY_WARM_CACHE_TTL;
 use llmux_core::aggregate::AggregateCandidate;
-use llmux_core::perf::global as perf_global;
+use llmux_core::perf::{global as perf_global, PerfFreshView, SeedSample, SeedStats};
 use llmux_core::protocol::{self, AccountProtocolProfile, DownstreamMode, Protocol};
+use llmux_core::session_affinity::{
+    self, analyze_request, Ingress, RequestAnalysis, SessionPinRecord,
+};
 use llmux_core::smart_route::{
-    self, hash_hint, CandidateAvailability, CandidateSignals, RequestHints, RouteCandidate,
-    RoutePlan, RoutePlanInput, RouteStrategy,
+    self, CandidateAvailability, CandidateSignals, RequestHints, RouteCandidate, RoutePlan,
+    RoutePlanInput, RouteStrategy,
 };
 
 use crate::app::AppState;
 
-const SESSION_HEADERS: &[&str] = &[
-    "x-session-id",
-    "x-conversation-id",
-    "x-thread-id",
-    "x-client-session-id",
-    "x-session-affinity",
-    "session-id",
-];
-
-const CACHE_KEY_HEADERS: &[&str] = &["x-prompt-cache-key", "x-cache-key"];
-
-fn tagged_hint(tag: &[u8], bytes: &[u8]) -> u64 {
-    let mut buf = Vec::with_capacity(tag.len() + 1 + bytes.len());
-    buf.extend_from_slice(tag);
-    buf.push(0);
-    buf.extend_from_slice(bytes);
-    hash_hint(&buf)
-}
-
-fn tagged_value_hint(tag: &str, value: &Value) -> Option<u64> {
-    match value {
-        Value::String(s) if !s.is_empty() => Some(tagged_hint(tag.as_bytes(), s.as_bytes())),
-        Value::Number(n) => Some(tagged_hint(tag.as_bytes(), n.to_string().as_bytes())),
-        _ => None,
+fn affinity_ingress(ingress: Protocol) -> Ingress {
+    match ingress {
+        Protocol::Messages => Ingress::Messages,
+        Protocol::Responses => Ingress::Responses,
+        Protocol::Chat => Ingress::ChatCompletions,
     }
 }
 
-fn header_hint(headers: &HeaderMap, names: &[&str], tag: &str) -> Option<u64> {
-    for name in names {
-        if let Some(value) = headers.get(*name) {
-            let bytes = value.as_bytes();
-            if !bytes.is_empty() {
-                return Some(tagged_hint(tag.as_bytes(), bytes));
-            }
-        }
-    }
-    None
+/// Analyze one request into privacy-safe hashes/token estimates. The same
+/// analysis is used by the dispatch loop for first-frame stickiness/warm-prefix
+/// registrations and by the planner for pin lookup.
+pub fn analyze_for_ingress(
+    ingress: Protocol,
+    headers: &HeaderMap,
+    body: &Value,
+) -> RequestAnalysis {
+    analyze_request(affinity_ingress(ingress), headers, body)
 }
 
-fn field_hint(body: &Value, names: &[&str], tag: &str) -> Option<u64> {
-    for names_try in [body, body.get("metadata").unwrap_or(&Value::Null)] {
-        for name in names {
-            if let Some(v) = names_try.get(*name) {
-                if let Some(hash) = tagged_value_hint(&format!("{tag}:{name}"), v) {
-                    return Some(hash);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Hash privacy-sensitive request identifiers into bounded hints. Raw body or
-/// header content never leaves this function and is never logged.
-pub fn request_hints(headers: &HeaderMap, body: &Value) -> RequestHints {
-    let session = header_hint(headers, SESSION_HEADERS, "session")
-        .or_else(|| {
-            field_hint(
-                body,
-                &[
-                    "session_id",
-                    "conversation_id",
-                    "thread_id",
-                    "session",
-                    "user_id",
-                    "user",
-                ],
-                "session",
-            )
-        });
-
-    let explicit_cache = header_hint(headers, CACHE_KEY_HEADERS, "cache").or_else(|| {
-        field_hint(
-            body,
-            &[
-                "prompt_cache_key",
-                "cache_key",
-                "cache_salt",
-            ],
-            "cache",
-        )
-    });
-
-    let (system_hash, first_user_hash) = super::cache_attr::hashes(body);
-    let (request_seed, prefix_cache) = if system_hash == 0 && first_user_hash == 0 {
-        (1, None)
-    } else {
-        let mut raw = [0u8; 16];
-        raw[..8].copy_from_slice(&system_hash.to_le_bytes());
-        raw[8..].copy_from_slice(&first_user_hash.to_le_bytes());
-        let seed = hash_hint(&raw);
-        (seed, Some(tagged_hint(b"prefix", &raw)))
-    };
-
-    RequestHints::new(session, explicit_cache.or(prefix_cache), request_seed)
+/// Build core planner hints from an already-analyzed request. Raw identifiers
+/// never enter this struct.
+pub fn hints_for_analysis(analysis: &RequestAnalysis) -> RequestHints {
+    RequestHints::new(
+        analysis.conv_hash,
+        analysis.prefix_hash,
+        analysis.conv_hash.unwrap_or_else(|| analysis.request_seed()),
+    )
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -140,8 +77,9 @@ async fn load_accounts(
     let mut out = HashMap::new();
     for chunk in ids.chunks(400) {
         let mut qb: QueryBuilder<'_, sqlx::Sqlite> = QueryBuilder::new(
-            "SELECT id, alias, category, base_url, anthropic_base_url, chat_endpoint, \
-             responses_endpoint, messages_endpoint, default_protocol, is_active \
+            "SELECT id, alias, COALESCE(category, '') AS category, base_url, \
+             anthropic_base_url, chat_endpoint, responses_endpoint, \
+             messages_endpoint, default_protocol, COALESCE(is_active, 1) AS is_active \
              FROM accounts WHERE id IN (",
         );
         {
@@ -161,7 +99,10 @@ async fn load_accounts(
 
 /// Load traffic cooldown state. Query failure marks every candidate cooling
 /// (fail-closed), matching the existing cooldown guard.
-async fn load_cooling(pool: &SqlitePool, now_ms: i64) -> Result<HashMap<i64, HashSet<String>>, sqlx::Error> {
+async fn load_cooling(
+    pool: &SqlitePool,
+    now_ms: i64,
+) -> Result<HashMap<i64, HashSet<String>>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT account_id, model FROM model_probe_suspensions \
          WHERE traffic_suspended_until > ?",
@@ -198,9 +139,20 @@ fn availability_for(
                 messages_endpoint: row.messages_endpoint.as_deref(),
                 default_protocol: row.default_protocol.as_deref(),
             };
-            if llmux_core::adapters::Retirement::classify(profile.category, [profile.base_url,
-                profile.chat_endpoint, profile.responses_endpoint, profile.messages_endpoint, profile.anthropic_base_url])
-                .rejects(&candidate.model) { return false; }
+            if llmux_core::adapters::Retirement::classify(
+                profile.category,
+                [
+                    profile.base_url,
+                    profile.chat_endpoint,
+                    profile.responses_endpoint,
+                    profile.messages_endpoint,
+                    profile.anthropic_base_url,
+                ],
+            )
+            .rejects(&candidate.model)
+            {
+                return false;
+            }
             let target = protocol::target_protocol_profile(ingress, mode, &profile);
             protocol::supports_profile(&profile, target)
         })
@@ -209,7 +161,10 @@ fn availability_for(
         .get(&candidate.account_id)
         .map(|models| models.contains(&candidate.model))
         .unwrap_or(false);
-    CandidateAvailability { cooling_down, protocol_ok }
+    CandidateAvailability {
+        cooling_down,
+        protocol_ok,
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -219,9 +174,119 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Evaluate and record the latest bounded smart-routing decision for one
-/// aggregate dispatch. The caller applies `plan.live_target` only in live mode
-/// and only after the existing adaptive split produced a backup target.
+/// Read recent successful streaming rows for one `(account, model)` and turn
+/// them into perf seed samples. Bounded so a busy production node cannot load
+/// unbounded history into memory at first use.
+async fn load_seed_samples(
+    pool: &SqlitePool,
+    account_id: i64,
+    model: &str,
+    now_ms: i64,
+) -> Result<Vec<SeedSample>, sqlx::Error> {
+    const SEED_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    const MAX_SEED_ROWS: i64 = 5_000;
+    let since = now_ms.saturating_sub(SEED_WINDOW_MS);
+    let rows = sqlx::query(
+        "SELECT timestamp, ttft_ms, latency_ms, output_tokens \
+         FROM usage_logs \
+         WHERE account_id = ? AND model = ? AND is_stream = 1 AND success = 1 \
+           AND timestamp >= ? AND ttft_ms IS NOT NULL AND output_tokens >= 8 \
+           AND latency_ms - ttft_ms >= 500 \
+         ORDER BY timestamp DESC LIMIT ?",
+    )
+    .bind(account_id)
+    .bind(model)
+    .bind(since)
+    .bind(MAX_SEED_ROWS)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let timestamp: i64 = row.try_get("timestamp")?;
+        let ttft_ms: i64 = row.try_get("ttft_ms")?;
+        let latency_ms: i64 = row.try_get("latency_ms")?;
+        let output_tokens: i64 = row.try_get("output_tokens")?;
+        let decode_ms = latency_ms.saturating_sub(ttft_ms);
+        if ttft_ms <= 0 || decode_ms <= 0 || output_tokens <= 0 {
+            continue;
+        }
+        out.push(SeedSample {
+            at_secs: timestamp.div_euclid(1000),
+            ttft_ms: ttft_ms as f64,
+            tps: output_tokens as f64 * 1000.0 / decode_ms as f64,
+        });
+    }
+    Ok(out)
+}
+
+/// Seed every not-yet-initialized node from its 7-day healthy history. The
+/// PerfRegistry check is repeated after the async query so a concurrent live
+/// sample or another seeder can never be overwritten.
+async fn ensure_nodes_seeded(
+    pool: &SqlitePool,
+    alias: &str,
+    candidates: &[AggregateCandidate],
+    now: Instant,
+    now_ms: i64,
+) {
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        if !seen.insert((candidate.account_id, candidate.model.clone())) {
+            continue;
+        }
+        let needs = {
+            let guard = perf_global().lock().unwrap_or_else(|e| e.into_inner());
+            guard.needs_seeding(candidate.account_id, &candidate.model)
+        };
+        if !needs {
+            continue;
+        }
+        let samples = match load_seed_samples(
+            pool,
+            candidate.account_id,
+            &candidate.model,
+            now_ms,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    "🧠 [agg:{}] perf seed query failed for account {} model {}: {e} — neutral prior",
+                    alias,
+                    candidate.account_id,
+                    candidate.model
+                );
+                Vec::new()
+            }
+        };
+        let stats: SeedStats = {
+            let mut guard = perf_global().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.needs_seeding(candidate.account_id, &candidate.model) {
+                guard.seed_node(candidate.account_id, &candidate.model, &samples, now)
+            } else {
+                SeedStats::default()
+            }
+        };
+        if stats.windows_total > 0 || !samples.is_empty() {
+            tracing::debug!(
+                "🧠 [agg:{}] perf seeded node {}/{} windows={} healthy_windows={} healthy_samples={} anchor={}",
+                alias,
+                candidate.account_id,
+                candidate.model,
+                stats.windows_total,
+                stats.healthy_windows,
+                stats.healthy_samples,
+                stats.anchor_seeded
+            );
+        }
+    }
+}
+
+/// Evaluate and record the latest bounded adaptive routing decision for one
+/// aggregate dispatch. The dispatch loop applies `plan.order` in live mode;
+/// shadow mode returns the unchanged base order while still recording the
+/// observation-only suggestion.
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate_aggregate(
     state: &AppState,
@@ -230,18 +295,19 @@ pub async fn evaluate_aggregate(
     strategy: RouteStrategy,
     active: usize,
     locked: bool,
-    spill_triggered: bool,
-    original_target: Option<usize>,
     recovery: bool,
     ingress: Protocol,
     mode: DownstreamMode,
-    headers: &HeaderMap,
-    body: &Value,
+    streaming: bool,
+    adaptive_enabled: bool,
+    analysis: RequestAnalysis,
     observed_at: i64,
 ) -> RoutePlan {
     let len = candidates.len();
     let now = Instant::now();
     let smart_mode = smart_route::configured_mode();
+
+    ensure_nodes_seeded(&state.pool, alias, candidates, now, observed_at).await;
 
     let histories = state
         .aggregate_router
@@ -249,13 +315,18 @@ pub async fn evaluate_aggregate(
         .unwrap()
         .candidate_history(alias, len);
 
-    let perf_views: Vec<llmux_core::perf::PerfFreshView> = {
+    let (perf_views, healths): (Vec<PerfFreshView>, Vec<llmux_core::perf::NodeHealth>) = {
         let perf = perf_global();
         let guard = perf.lock().unwrap_or_else(|e| e.into_inner());
-        candidates
+        let views = candidates
             .iter()
             .map(|c| guard.fresh_view(c.account_id, &c.model, now))
-            .collect()
+            .collect();
+        let healths = candidates
+            .iter()
+            .map(|c| guard.node_health(c.account_id, &c.model, now))
+            .collect();
+        (views, healths)
     };
 
     let mut unique_ids: Vec<i64> = Vec::new();
@@ -266,10 +337,10 @@ pub async fn evaluate_aggregate(
         }
     }
 
-    // Availability SQL is only needed when smart routing can actually pick a
-    // backup: adaptive + unlocked + an existing spill trigger. Non-adaptive,
-    // locked, and no-spill dispatches keep the hot path free of these queries.
-    let needs_availability = strategy == RouteStrategy::Adaptive && !locked && spill_triggered;
+    // Availability SQL is needed whenever adaptive can actually choose a
+    // backup: adaptive + unlocked + at least one downstream candidate.
+    let needs_availability =
+        adaptive_enabled && strategy == RouteStrategy::Adaptive && !locked && active + 1 < len;
     let (accounts, cooling, availability_ok) = if needs_availability {
         let accounts = load_accounts(&state.pool, &unique_ids).await;
         let accounts_ok = accounts.is_ok();
@@ -279,7 +350,7 @@ pub async fn evaluate_aggregate(
         let cooling = cooling.unwrap_or_default();
         if !accounts_ok || !cooling_ok {
             tracing::warn!(
-                "🧠 [agg:{}] smart route availability lookup failed (accounts_ok={} cooling_ok={}) — fail-closed",
+                "🧠 [agg:{}] adaptive availability lookup failed (accounts_ok={} cooling_ok={}) — fail-closed",
                 alias,
                 accounts_ok,
                 cooling_ok
@@ -305,23 +376,63 @@ pub async fn evaluate_aggregate(
         .enumerate()
         .map(|(i, c)| {
             let availability = if !needs_availability {
-                // No backup selection can happen; treat the configured target as
-                // plan-eligible without adding availability queries to the hot path.
-                CandidateAvailability { cooling_down: false, protocol_ok: true }
+                CandidateAvailability {
+                    cooling_down: false,
+                    protocol_ok: true,
+                }
             } else if !availability_ok {
-                CandidateAvailability { cooling_down: true, protocol_ok: false }
+                CandidateAvailability {
+                    cooling_down: true,
+                    protocol_ok: false,
+                }
             } else {
                 availability_for(c, ingress, mode, &accounts, &cooling)
             };
             CandidateSignals {
                 performance: perf_views.get(i).copied().unwrap_or_default(),
+                health: healths.get(i).copied().unwrap_or_default(),
                 history: histories.get(i).copied().unwrap_or_default(),
                 availability,
             }
         })
         .collect();
 
-    let hints = request_hints(headers, body);
+    let (pin, primary_warm): (Option<SessionPinRecord>, bool) = {
+        let affinity = session_affinity::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pin = affinity.lookup_pin(alias, &analysis, now);
+        let primary_warm = active < len
+            && analysis.prefix_hash.is_some_and(|prefix| {
+                affinity
+                    .warm_cached_within(
+                        candidates[active].account_id,
+                        prefix,
+                        now,
+                        PRIMARY_WARM_CACHE_TTL,
+                    )
+                    .is_some_and(|cached| cached > 0)
+            });
+        (pin, primary_warm)
+    };
+
+    let mut router_guard = state.aggregate_router.lock().unwrap_or_else(|e| e.into_inner());
+    let mut smart_registry = smart_route::global_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let primary_inflight = if active < len {
+        smart_registry.in_flight_count(candidates[active].account_id, &candidates[active].model)
+    } else {
+        0
+    };
+    let mut breakers = llmux_core::adaptive::PrimaryCircuit::new(now);
+    let circuit = if active < len {
+        router_guard
+            .adaptive
+            .circuit_mut(candidates[active].account_id, &candidates[active].model, now)
+    } else {
+        &mut breakers
+    };
     let input = RoutePlanInput {
         alias,
         strategy,
@@ -329,17 +440,18 @@ pub async fn evaluate_aggregate(
         active,
         locked,
         recovery,
-        spill_triggered,
-        original_target,
+        streaming,
+        adaptive_enabled,
+        est_prompt_tokens: analysis.est_prompt_tokens,
+        pin,
+        primary_warm,
+        primary_inflight,
         candidates: &route_candidates,
         signals: &signals,
-        hints,
+        hints: hints_for_analysis(&analysis),
         observed_at,
         now,
+        circuit,
     };
-    let plan = smart_route::global_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .plan(input);
-    plan
+    smart_registry.plan(input)
 }
