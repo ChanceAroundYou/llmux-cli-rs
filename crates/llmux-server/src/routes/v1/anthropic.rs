@@ -449,7 +449,7 @@ async fn messages_inner(
             send_tui_request(&state.tui_tx, "/v1/messages", status.as_u16(), start, &model_resolution.target_model);
             if is_conversion {
                 return anthropic_to_openai_streaming(
-                    response,
+                    response.into(),
                     &model_resolution.target_model,
                     account,
                     state.pool.clone(),
@@ -462,7 +462,7 @@ async fn messages_inner(
                 .await;
             }
             return anthropic_streaming_passthrough(
-                response,
+                response.into(),
                 &model_resolution.target_model,
                 account,
                 state.pool.clone(),
@@ -933,7 +933,7 @@ fn sse_event_boundary(buf: &[u8]) -> Option<usize> {
 /// OpenAI/Responses SSE event that explicitly reports an upstream failure.
 /// Covered here instead of relying only on converter state so aggregate
 /// streaming never treats a later `[DONE]` as success after an error frame.
-fn openai_sse_event_failed(parsed: &Value) -> bool {
+pub(crate) fn openai_sse_event_failed(parsed: &Value) -> bool {
     if matches!(
         parsed.get("type").and_then(Value::as_str),
         Some("error" | "response.failed" | "response.error")
@@ -1015,7 +1015,7 @@ fn rewrite_usage_event(event: &[u8], prompt_tokens: i64) -> Vec<u8> {
 /// 流里带 usage 的事件会被改写成它，其余字节原样转发。**落库日志仍用上游原值**
 /// —— 那是上游实际计费口径，改它就等于篡改账单。
 pub(crate) async fn anthropic_streaming_passthrough(
-    response: reqwest::Response,
+    response: super::openai::UpstreamByteStream,
     model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
@@ -1120,6 +1120,9 @@ pub(crate) async fn anthropic_streaming_passthrough(
         } else {
             super::openai::StreamOutcome::Truncated
         };
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(usage.output_tokens, ttft_ms, latency_ms, done);
+        }
         super::openai::report_stream_outcome(tracker.as_ref(), outcome).await;
         spawn_log_usage_ip(
             pool.clone(),
@@ -1161,7 +1164,7 @@ pub(crate) async fn anthropic_streaming_passthrough(
 /// and forwards them to the client. Real usage is captured from the
 /// `include_usage` tail chunk (when the provider emits one) and logged.
 pub(crate) async fn anthropic_to_openai_streaming(
-    response: reqwest::Response,
+    response: super::openai::UpstreamByteStream,
     model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
@@ -1357,6 +1360,10 @@ pub(crate) async fn anthropic_to_openai_streaming(
         let empty_content = done && !converter.produced_output();
         let raw_truncated = !done || failed;
         let truncated = raw_truncated || empty_content;
+        let latency_ms = start.elapsed().as_millis() as i64;
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(output_tokens, ttft_ms, latency_ms, !truncated);
+        }
         if failed {
             super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Failed).await;
         } else if !truncated {
@@ -1371,7 +1378,6 @@ pub(crate) async fn anthropic_to_openai_streaming(
         if truncated {
             tracing::warn!("[stream:{model}] stream truncated: account={} chunks={chunks_received} empty={empty_content} overflow={overflow}", account.alias);
         }
-        let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage_ip(
             pool.clone(),
             account.clone(),
@@ -1404,7 +1410,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
 }
 
 pub(crate) async fn responses_to_anthropic_streaming(
-    response: reqwest::Response,
+    response: super::openai::UpstreamByteStream,
     model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
@@ -1503,6 +1509,9 @@ pub(crate) async fn responses_to_anthropic_streaming(
             );
         }
         let complete = conv.is_done() && !conv.is_failed();
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(output_tokens, ttft_ms, latency_ms, complete);
+        }
         if complete {
             super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Completed).await;
         } else if conv.is_failed() {
@@ -1609,7 +1618,7 @@ async fn feed_gemini_event(
 /// usage —— 与「Chat target」共用同一条回程，不再维护第二套 SSE 语义。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn gemini_to_anthropic_streaming(
-    response: reqwest::Response,
+    response: super::openai::UpstreamByteStream,
     model: &str,
     usage_model: &str,
     account: &adapters::Account,
@@ -1773,6 +1782,9 @@ pub(crate) async fn gemini_to_anthropic_streaming(
         }
         let empty_content = done && !converter.produced_output();
         let complete = done && failed.is_none() && !empty_content;
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(output_tokens, ttft_ms, latency_ms, complete);
+        }
         if failed.is_some() {
             super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Failed).await;
         } else if complete {

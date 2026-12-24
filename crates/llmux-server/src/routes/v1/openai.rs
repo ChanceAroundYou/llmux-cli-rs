@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::pin::Pin;
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -12,7 +13,7 @@ use axum::{
     Extension, Json,
 };
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{stream, Stream, StreamExt};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -38,6 +39,417 @@ use crate::app::{AppState, TuiEvent};
 use crate::middleware::{self, AuthContext};
 
 use super::helpers::{UsageAttribution, spawn_log_usage, spawn_log_usage_ip, normalize_base_url, send_tui_request};
+
+/// Transparent byte-stream wrapper for upstream streaming converters.
+///
+/// The adaptive first-frame gate may have already read a few raw chunks while
+/// looking for the first valid SSE frame. Those chunks are replayed first and
+/// the underlying `reqwest::Response` stream follows unchanged, so converters
+/// and stream capture never lose bytes.
+pub(crate) struct UpstreamByteStream {
+    prefix: VecDeque<Bytes>,
+    rest: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+}
+
+impl UpstreamByteStream {
+    pub(crate) fn from_response(response: reqwest::Response) -> Self {
+        Self {
+            prefix: VecDeque::new(),
+            rest: Box::pin(response.bytes_stream()),
+        }
+    }
+
+    pub(crate) fn from_parts(
+        prefix: Vec<Bytes>,
+        rest: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    ) -> Self {
+        Self {
+            prefix: prefix.into(),
+            rest,
+        }
+    }
+
+    pub(crate) fn bytes_stream(
+        self,
+    ) -> Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> {
+        if self.prefix.is_empty() {
+            self.rest
+        } else {
+            let replay = stream::iter(
+                self.prefix
+                    .into_iter()
+                    .map(|b| Ok::<Bytes, reqwest::Error>(b)),
+            );
+            Box::pin(replay.chain(self.rest))
+        }
+    }
+}
+
+impl From<reqwest::Response> for UpstreamByteStream {
+    fn from(response: reqwest::Response) -> Self {
+        Self::from_response(response)
+    }
+}
+
+/// Runtime state for one adaptive first-frame gate attempt. The deadline
+/// covers both waiting for response headers and reading the first valid frame.
+#[derive(Clone, Copy)]
+struct GateRuntime {
+    started: Instant,
+    deadline: tokio::time::Instant,
+    escape: llmux_core::adaptive::EscapeBudget,
+    uncached_est_tokens: u32,
+}
+
+enum GatedExecError {
+    Timeout,
+    Error(anyhow::Error),
+}
+
+fn is_header_timeout_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("no response headers within")
+}
+
+async fn execute_for_candidate(
+    request: &ProviderRequest,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<reqwest::Response, GatedExecError> {
+    match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, execute_provider_request(request)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(err)) if is_header_timeout_error(&err) => Err(GatedExecError::Timeout),
+            Ok(Err(err)) => Err(GatedExecError::Error(err)),
+            Err(_) => Err(GatedExecError::Timeout),
+        },
+        None => execute_provider_request(request)
+            .await
+            .map_err(GatedExecError::Error),
+    }
+}
+
+enum SseScan {
+    NeedMore,
+    Arrived,
+    Failed(String),
+}
+
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+fn sse_error_reason(value: &Value) -> String {
+    if let Some(reason) = llmux_core::proxy::responses::responses_failure(value) {
+        return reason;
+    }
+    let err = value
+        .get("error")
+        .filter(|v| !v.is_null())
+        .or_else(|| value.pointer("/response/error").filter(|v| !v.is_null()));
+    if let Some(err) = err {
+        if let Some(text) = err.as_str() {
+            if !text.is_empty() {
+                return text.chars().take(200).collect();
+            }
+        }
+        let code = err.get("code").and_then(Value::as_str);
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("message").and_then(Value::as_str));
+        match (code, message) {
+            (Some(code), Some(message)) => format!("{code}: {message}"),
+            (None, Some(message)) => message.chars().take(200).collect(),
+            (Some(code), None) => code.to_string(),
+            (None, None) => err.to_string().chars().take(200).collect(),
+        }
+    } else {
+        value
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|s| s.chars().take(200).collect())
+            .unwrap_or_else(|| value.to_string().chars().take(200).collect())
+    }
+}
+
+fn scan_standard_sse_frame(buf: &[u8]) -> SseScan {
+    let mut start = 0usize;
+    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel;
+        let line = &buf[start..end];
+        start = end + 1;
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let trimmed = trim_ascii(line);
+        if trimmed.is_empty() || trimmed.starts_with(b":") {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(b"data:") else {
+            continue;
+        };
+        let payload = trim_ascii(rest);
+        if payload.is_empty() {
+            continue;
+        }
+        let payload = String::from_utf8_lossy(payload);
+        if payload.trim() == "[DONE]" {
+            return SseScan::Failed("upstream sent [DONE] before first valid frame".to_string());
+        }
+        match serde_json::from_str::<Value>(&payload) {
+            Ok(value) => {
+                if super::anthropic::openai_sse_event_failed(&value) {
+                    return SseScan::Failed(sse_error_reason(&value));
+                }
+                return SseScan::Arrived;
+            }
+            Err(e) => return SseScan::Failed(format!("malformed first SSE frame: {e}")),
+        }
+    }
+    SseScan::NeedMore
+}
+
+fn scan_gemini_first_frame(buf: &[u8]) -> SseScan {
+    let mut start = 0usize;
+    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel;
+        let line = &buf[start..end];
+        start = end + 1;
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let trimmed = trim_ascii(line);
+        if trimmed.is_empty() || trimmed.starts_with(b":") {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(b"data:") else {
+            continue;
+        };
+        let payload = trim_ascii(rest);
+        if payload.is_empty() {
+            continue;
+        }
+        let payload = String::from_utf8_lossy(payload);
+        if payload.trim() == "[DONE]" {
+            continue;
+        }
+        match serde_json::from_str::<Value>(&payload) {
+            Ok(value) => {
+                let value = llmux_core::code_assist::unwrap_stream_chunk(&value);
+                if let Some(reason) = llmux_core::code_assist::failure_reason(&value) {
+                    return SseScan::Failed(reason);
+                }
+                return SseScan::Arrived;
+            }
+            Err(_) => return SseScan::NeedMore,
+        }
+    }
+    // Some Gemini endpoints emit a bare JSON object rather than SSE framing.
+    let trimmed = trim_ascii(buf);
+    if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        if let Ok(value) = serde_json::from_slice::<Value>(trimmed) {
+            let value = llmux_core::code_assist::unwrap_stream_chunk(&value);
+            if let Some(reason) = llmux_core::code_assist::failure_reason(&value) {
+                return SseScan::Failed(reason);
+            }
+            return SseScan::Arrived;
+        }
+    }
+    SseScan::NeedMore
+}
+
+enum FirstFrameRead {
+    Arrived {
+        prefix: Vec<Bytes>,
+        rest: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    },
+    UpstreamError {
+        reason: String,
+    },
+    Eof {
+        reason: String,
+    },
+    ReadError {
+        reason: String,
+    },
+    Timeout,
+}
+
+const FIRST_FRAME_MAX_BYTES: usize = 256 * 1024;
+
+async fn read_first_stream_frame(
+    response: reqwest::Response,
+    deadline: tokio::time::Instant,
+    gemini: bool,
+) -> FirstFrameRead {
+    let mut rest: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        Box::pin(response.bytes_stream());
+    let mut prefix: Vec<Bytes> = Vec::new();
+    let mut scan: Vec<u8> = Vec::with_capacity(4096);
+    loop {
+        match tokio::time::timeout_at(deadline, rest.next()).await {
+            Err(_) => return FirstFrameRead::Timeout,
+            Ok(None) => {
+                return FirstFrameRead::Eof {
+                    reason: "upstream stream ended before first valid frame".to_string(),
+                };
+            }
+            Ok(Some(Err(e))) => {
+                return FirstFrameRead::ReadError {
+                    reason: e.to_string(),
+                };
+            }
+            Ok(Some(Ok(chunk))) => {
+                prefix.push(chunk.clone());
+                scan.extend_from_slice(&chunk);
+                let result = if gemini {
+                    scan_gemini_first_frame(&scan)
+                } else {
+                    scan_standard_sse_frame(&scan)
+                };
+                match result {
+                    SseScan::NeedMore => {
+                        if scan.len() > FIRST_FRAME_MAX_BYTES {
+                            return FirstFrameRead::UpstreamError {
+                                reason: format!(
+                                    "first stream frame exceeded {} bytes without a valid data payload",
+                                    FIRST_FRAME_MAX_BYTES
+                                ),
+                            };
+                        }
+                    }
+                    SseScan::Arrived => return FirstFrameRead::Arrived { prefix, rest },
+                    SseScan::Failed(reason) => return FirstFrameRead::UpstreamError { reason },
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_stream_escape_timeout(
+    state: &AppState,
+    alias: &str,
+    i: usize,
+    active: usize,
+    account: &adapters::Account,
+    model: &str,
+    gate: &GateRuntime,
+    trial: &mut Option<llmux_core::adaptive::TrialToken>,
+    anchor_attempted: &mut bool,
+    last_error: &mut Option<String>,
+    failed_candidates: &mut usize,
+    next_candidate: Option<usize>,
+) {
+    let now = Instant::now();
+    let elapsed_ms = gate.started.elapsed().as_secs_f64() * 1000.0;
+    if let Ok(mut reg) = llmux_core::perf::global().lock() {
+        reg.record_first_token_timeout(
+            account.id,
+            model,
+            elapsed_ms,
+            gate.uncached_est_tokens,
+            now,
+        );
+    }
+    if i == active {
+        let admitted = elapsed_ms
+            >= gate.escape.effective_base_ms + gate.escape.prefill_allowance_ms
+            || trial.is_some();
+        if admitted {
+            state
+                .aggregate_router
+                .lock()
+                .unwrap()
+                .adaptive
+                .circuit_mut(account.id, model, now)
+                .open_or_extend(now);
+            *trial = None;
+            tracing::info!(
+                "⛔ [agg:{}] 主候选 #{} ({}/{}) 流式首包超时达到排队阈值 → 软断路 Open",
+                alias,
+                i,
+                account.alias,
+                model
+            );
+        }
+        *anchor_attempted = false;
+    }
+    llmux_core::smart_route::note_first_token_escape(
+        alias,
+        i,
+        next_candidate,
+        elapsed_ms as u64,
+        gate.escape.budget_ms as u64,
+    );
+    tracing::info!(
+        "⏱️ [agg:{}] 候选 #{} ({}/{}) 流式首包超时 ({:.1}s > 预算 {:.1}s, 未缓存≈{:.1}k) → 切换下一候选",
+        alias,
+        i,
+        account.alias,
+        model,
+        elapsed_ms / 1000.0,
+        gate.escape.budget_ms / 1000.0,
+        f64::from(gate.uncached_est_tokens) / 1000.0
+    );
+    *last_error = Some(format!(
+        "Candidate {} ({}) streaming first frame timeout after {:.1}s (budget {:.1}s)",
+        i,
+        account.alias,
+        elapsed_ms / 1000.0,
+        gate.escape.budget_ms / 1000.0
+    ));
+    *failed_candidates += 1;
+}
+
+fn settle_trial_failure(
+    state: &AppState,
+    account_id: i64,
+    model: &str,
+    trial: &mut Option<llmux_core::adaptive::TrialToken>,
+) {
+    if let Some(token) = trial.take() {
+        let now = Instant::now();
+        state
+            .aggregate_router
+            .lock()
+            .unwrap()
+            .adaptive
+            .circuit_mut(account_id, model, now)
+            .settle_trial(token, false, now);
+    }
+}
+
+fn release_unused_trial(
+    state: &AppState,
+    account_id: i64,
+    model: &str,
+    trial: &mut Option<llmux_core::adaptive::TrialToken>,
+) {
+    if let Some(token) = trial.take() {
+        let now = Instant::now();
+        state
+            .aggregate_router
+            .lock()
+            .unwrap()
+            .adaptive
+            .circuit_mut(account_id, model, now)
+            .release_trial(token, now);
+    }
+}
+
+#[derive(Clone)]
+struct AdaptiveHitMeta {
+    analysis: llmux_core::session_affinity::RequestAnalysis,
+    uncached_est_tokens: u32,
+    first_frame_excess_ms: Option<f64>,
+    adaptive_enabled: bool,
+    live_adaptive: bool,
+}
 
 /// How the upstream response must be translated back to the client protocol.
 /// Shared by the ordinary and aggregate dispatchers so both use the same
@@ -618,7 +1030,7 @@ pub(crate) async fn dispatch_with_conversion(
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
                 return match back {
                     Back::Passthrough => gemini_pro_chat_streaming(
-                        response,
+                        response.into(),
                         &model_name,
                         provider_request.logged_model(&effective_model),
                         account,
@@ -629,7 +1041,7 @@ pub(crate) async fn dispatch_with_conversion(
                     )
                     .await,
                     Back::MessagesFromChat => super::anthropic::gemini_to_anthropic_streaming(
-                        response,
+                        response.into(),
                         &model_name,
                         provider_request.logged_model(&effective_model),
                         account,
@@ -734,9 +1146,9 @@ pub(crate) async fn dispatch_with_conversion(
         match (back, streaming) {
             (Back::Passthrough, true) => {
                 if is_anthropic {
-                    return super::anthropic::anthropic_streaming_passthrough(response, &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
+                    return super::anthropic::anthropic_streaming_passthrough(response.into(), &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
                 }
-                return openai_streaming_passthrough(response, &model_name, account, state.pool.clone(), start, super::helpers::diagnostic_body(&forward_body), None).await;
+                return openai_streaming_passthrough(response.into(), &model_name, account, state.pool.clone(), start, super::helpers::diagnostic_body(&forward_body), None).await;
             }
             (Back::Passthrough, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -776,7 +1188,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::ChatFromResponses, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return responses_to_chat_streaming(response, &model_name, account, state.pool.clone(), start, None).await;
+                return responses_to_chat_streaming(response.into(), &model_name, account, state.pool.clone(), start, None).await;
             }
             (Back::ChatFromResponses, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -811,7 +1223,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::ResponsesFromChat, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return chat_to_responses_streaming(response, &model_name, account, state.pool.clone(), start, custom_tools.clone(), None).await;
+                return chat_to_responses_streaming(response.into(), &model_name, account, state.pool.clone(), start, custom_tools.clone(), None).await;
             }
             (Back::ResponsesFromChat, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -845,7 +1257,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::ResponsesFromMessages, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return anthropic_to_responses_streaming(response, &model_name, account, state.pool.clone(), start, None).await;
+                return anthropic_to_responses_streaming(response.into(), &model_name, account, state.pool.clone(), start, None).await;
             }
             (Back::ResponsesFromMessages, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -871,7 +1283,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::ChatFromMessages, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return anthropic_fallback_streaming(response, &model_name, account, state.pool.clone(), start, None).await;
+                return anthropic_fallback_streaming(response.into(), &model_name, account, state.pool.clone(), start, None).await;
             }
             (Back::ChatFromMessages, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -899,7 +1311,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::MessagesFromResponses, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return super::anthropic::responses_to_anthropic_streaming(response, &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
+                return super::anthropic::responses_to_anthropic_streaming(response.into(), &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
             }
             (Back::MessagesFromResponses, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -935,7 +1347,7 @@ pub(crate) async fn dispatch_with_conversion(
             (Back::MessagesFromChat, true) => {
                 { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return super::anthropic::anthropic_to_openai_streaming(response, &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
+                return super::anthropic::anthropic_to_openai_streaming(response.into(), &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
             }
             (Back::MessagesFromChat, false) => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
@@ -1287,7 +1699,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     // 此前只要最终落到下游就推进计数，所以一次 30 分钟的限流休息就能把主候选挤下线。
     let mut anchor_attempted = false;
     let mut hit_index: Option<usize> = None;
-    let mut hit_stream_resp: Option<reqwest::Response> = None;
+    let mut hit_stream_resp: Option<UpstreamByteStream> = None;
+    let mut hit_trial: Option<llmux_core::adaptive::TrialToken> = None;
+    let mut hit_adaptive: Option<AdaptiveHitMeta> = None;
     let mut hit_data: Option<Value> = None;
     let mut hit_account: Option<adapters::Account> = None;
     // 命中候选的 usage 改写值（只有 Messages ingress + 被标记账户才有）。
@@ -1300,57 +1714,25 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     // 锁定 = 硬钉：只发锁定的那个候选，失败就如实报错。以前锁只冻结「迁移」，
     // 单次请求失败仍会顺着列表往下故障转移 —— 下游看到的模型照样换来换去，
     // 锁形同虚设（2026-10-31 用户明确要求「失败也不切换」）。
-    let last = if agg.locked { (active + 1).min(len) } else { len };
-    // 性能自适应分流：仅在开关打开且未锁定时，把本请求的**起点**换成下游候选。
-    // 其余候选顺序不变，失败转移 / 冷却 / stale / anchor 语义全部沿用；绝不改 active。
-    // 见 `AggregateRouter::split_roll` 与 `llmux_core::perf`。
-    let mut order: Vec<usize> = (active..last).collect();
+    // 自适应主节点软断路 / 粘性路由 / 溢出切换的完整顺序由 core planner
+    // 给出；硬失败 3-confirm 迁移、冷却与 stale 跳过语义保持不变。
+    let analysis = super::smart_route::analyze_for_ingress(ingress, &headers, &body);
+    let strategy = if agg.adaptive_split {
+        llmux_core::smart_route::RouteStrategy::Adaptive
+    } else {
+        llmux_core::smart_route::RouteStrategy::Fallback
+    };
     let was_degraded = state
         .aggregate_router
         .lock()
         .unwrap()
         .is_degraded(&alias);
-    let mut split_target: Option<usize> = None;
-    if agg.adaptive_split && !agg.locked && active + 1 < last {
-        let severity = {
-            let cand = &agg.candidates[active];
-            match llmux_core::perf::global().lock() {
-                Ok(reg) => reg.severity(cand.account_id, &cand.model, Instant::now()),
-                Err(_) => 1.0,
-            }
-        };
-        let target = state.aggregate_router.lock().unwrap().split_roll(
-            &alias,
-            active,
-            len,
-            severity,
-            agg.adaptive_max_spill_pct as f64 / 100.0,
-            &agg.candidates,
-        );
-        if let Some(t) = target {
-            split_target = Some(t);
-            order.retain(|&x| x != t);
-            order.insert(0, t);
-            tracing::debug!(
-                "🔀 [agg:{}] 性能分流 → 候选 {} ({}) | sev={:.2}",
-                alias,
-                t,
-                agg.candidates[t].model,
-                severity
-            );
-        }
-    }
     let recovered = was_degraded
         && !state
             .aggregate_router
             .lock()
             .unwrap()
             .is_degraded(&alias);
-    let strategy = if agg.adaptive_split {
-        llmux_core::smart_route::RouteStrategy::Adaptive
-    } else {
-        llmux_core::smart_route::RouteStrategy::Fallback
-    };
     let smart_plan = super::smart_route::evaluate_aggregate(
         &state,
         &alias,
@@ -1358,39 +1740,31 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         strategy,
         active,
         agg.locked,
-        split_target.is_some(),
-        split_target,
         recovered,
         ingress,
         mode,
-        &headers,
-        &body,
+        streaming,
+        agg.adaptive_split,
+        analysis,
         super::smart_route::now_ms(),
     )
     .await;
-    // Live smart routing may only replace the backup target when the existing
-    // adaptive split actually triggered. Shadow mode never changes dispatch.
-    if let Some(t) = smart_plan.live_target {
-        order.retain(|&x| x != t);
-        order.insert(0, t);
+    let order = smart_plan.order.clone();
+    let smart_mode = smart_plan.decision.mode;
+    let live_adaptive = smart_mode == llmux_core::smart_route::SmartRouteMode::Live;
+    let mut unconsumed_trial = smart_plan.trial;
+    if agg.adaptive_split {
         tracing::debug!(
-            "🧠 [agg:{}] live smart target={} planned={:?} reason={}",
+            "🧠 [agg:{}] mode={:?} order={:?} planned={:?} reason={}",
             alias,
-            t,
-            smart_plan.planned_target,
-            smart_plan.decision.reason.as_str()
-        );
-    } else if let Some(t) = smart_plan.shadow_target {
-        tracing::debug!(
-            "🧠 [agg:{}] shadow suggestion={} planned={:?} reason={}",
-            alias,
-            t,
+            smart_mode,
+            order,
             smart_plan.planned_target,
             smart_plan.decision.reason.as_str()
         );
     }
     let mut in_flight_guard: Option<llmux_core::smart_route::InFlightGuard> = None;
-    for i in order {
+    for (pos, &i) in order.iter().enumerate() {
         // A guard from a failed previous candidate ends before any skip checks or
         // waits for the next candidate; the stream handoff moves it into tracker.
         drop(in_flight_guard.take());
@@ -1528,6 +1902,66 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         UsageAttribution::note_aggregate_candidate(&alias, i);
         last_attempt = Some(i);
         if i == active { anchor_attempted = true; }
+        let adaptive_enabled = agg.adaptive_split && !agg.locked;
+        let gate_now = Instant::now();
+        let cached_est = if adaptive_enabled {
+            analysis
+                .prefix_hash
+                .and_then(|prefix| {
+                    llmux_core::session_affinity::global()
+                        .lock()
+                        .ok()
+                        .and_then(|aff| aff.lookup_warm(cand.account_id, prefix, gate_now))
+                        .map(|rec| rec.cached_tokens)
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let uncached_est_tokens = if adaptive_enabled {
+            analysis.est_prompt_tokens.saturating_sub(cached_est.min(analysis.est_prompt_tokens))
+        } else {
+            0
+        };
+        let gate_health = llmux_core::perf::global()
+            .lock()
+            .ok()
+            .map(|reg| reg.node_health(cand.account_id, &cand.model, gate_now))
+            .unwrap_or_default();
+        let alias_timeout_ms = provider_request
+            .first_byte_timeout_secs
+            .map(|secs| secs as f64 * 1000.0);
+        let has_later = order[pos + 1..].iter().any(|&j| {
+            smart_plan
+                .candidate_usable
+                .get(j)
+                .copied()
+                .unwrap_or_else(|| {
+                    crate::routes::v1::helpers::stale_candidate_reason(&agg.candidates[j]).is_none()
+                })
+        });
+        let gate_candidate =
+            streaming && adaptive_enabled && live_adaptive && has_later;
+        let gate = gate_candidate.then(|| {
+            let escape = llmux_core::adaptive::escape_budget(
+                &gate_health,
+                uncached_est_tokens,
+                alias_timeout_ms,
+            );
+            GateRuntime {
+                started: gate_now,
+                deadline: tokio::time::Instant::now()
+                    + std::time::Duration::from_secs_f64(escape.budget_ms.max(1.0) / 1000.0),
+                escape,
+                uncached_est_tokens,
+            }
+        });
+        let gate_deadline = gate.as_ref().map(|g| g.deadline);
+        let mut candidate_trial = if i == active {
+            unconsumed_trial.take()
+        } else {
+            None
+        };
         // Track bounded in-flight concurrency through this upstream call and,
         // for streaming hits, until the streaming task finishes (outer guard).
         in_flight_guard = Some(llmux_core::smart_route::begin_in_flight(
@@ -1536,19 +1970,45 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         ));
         // `Option` because a failed response must be read (`.text()` moves it)
         // before the Messages-fallback retry can install a replacement.
-        let mut response = Some(match execute_provider_request(&provider_request).await {
+        let mut response = Some(match execute_for_candidate(&provider_request, gate_deadline).await {
             Ok(r) => r,
-            Err(e) => {
+            Err(GatedExecError::Timeout) => {
+                if let Some(capture) = request_capture.take() {
+                    capture
+                        .finish(None, None, Some("streaming first frame timeout".to_string()))
+                        .await;
+                }
+                drop(in_flight_guard.take());
+                let gate = gate.expect("gated timeout must carry gate runtime");
+                let next_candidate = order.get(pos + 1).copied();
+                handle_stream_escape_timeout(
+                    &state,
+                    &alias,
+                    i,
+                    active,
+                    &account,
+                    &cand.model,
+                    &gate,
+                    &mut candidate_trial,
+                    &mut anchor_attempted,
+                    &mut last_error,
+                    &mut failed_candidates,
+                    next_candidate,
+                );
+                continue;
+            }
+            Err(GatedExecError::Error(e)) => {
                 if let Some(capture) = request_capture.take() {
                     capture.finish(None, None, Some(e.to_string())).await;
                 }
-                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                    last_error = Some(format!("Provider request failed: {e}"));
-                    if let Some(tx) = &state.tui_tx {
-                        let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: 0, message: format!("Network error: {e}") });
-                    }
-                    failed_candidates += 1;
-                    continue;
+                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                last_error = Some(format!("Provider request failed: {e}"));
+                if let Some(tx) = &state.tui_tx {
+                    let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: 0, message: format!("Network error: {e}") });
+                }
+                failed_candidates += 1;
+                continue;
             }
         });
         let mut status = response.as_ref().expect("response just built").status();
@@ -1564,12 +2024,38 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                     account = llmux_core::adapters::Account { codex_auth_json: new_json, ..account.clone() };
                     let mut retry = build_target_request(&account, target, &forward_body, &anthropic_beta);
                     retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
-                    match execute_provider_request(&retry).await {
+                    match execute_for_candidate(&retry, gate_deadline).await {
                         Ok(r) => { status = r.status(); response = Some(r); provider_request = retry; }
-                        Err(e) => {
+                        Err(GatedExecError::Timeout) => {
+                            if let Some(capture) = request_capture.take() {
+                                capture
+                                    .finish(None, None, Some("streaming first frame timeout".to_string()))
+                                    .await;
+                            }
+                            drop(in_flight_guard.take());
+                            let gate = gate.expect("gated timeout must carry gate runtime");
+                            let next_candidate = order.get(pos + 1).copied();
+                            handle_stream_escape_timeout(
+                                &state,
+                                &alias,
+                                i,
+                                active,
+                                &account,
+                                &cand.model,
+                                &gate,
+                                &mut candidate_trial,
+                                &mut anchor_attempted,
+                                &mut last_error,
+                                &mut failed_candidates,
+                                next_candidate,
+                            );
+                            continue;
+                        }
+                        Err(GatedExecError::Error(e)) => {
                             if let Some(capture) = request_capture.take() {
                                 capture.finish(None, None, Some(e.to_string())).await;
                             }
+                            settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
                             state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                             last_error = Some(format!("Codex retry request failed: {e}"));
                             failed_candidates += 1;
@@ -1579,6 +2065,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 }
                 Err(e) => {
                     // refresh 失败 = 凭据彻底失效。别的候选还能试 —— continue 让 failover 继续。
+                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
                     state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                     last_error = Some(format!("Codex token refresh failed for {}: {e}（凭据失效，请重新登录）", account.alias));
                     failed_candidates += 1;
@@ -1606,12 +2093,38 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                     {
                         Ok(mut retry) => {
                             retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
-                            match execute_provider_request(&retry).await {
+                            match execute_for_candidate(&retry, gate_deadline).await {
                                 Ok(r) => { status = r.status(); response = Some(r); provider_request = retry; }
-                                Err(e) => {
+                                Err(GatedExecError::Timeout) => {
+                                    if let Some(capture) = request_capture.take() {
+                                        capture
+                                            .finish(None, None, Some("streaming first frame timeout".to_string()))
+                                            .await;
+                                    }
+                                    drop(in_flight_guard.take());
+                                    let gate = gate.expect("gated timeout must carry gate runtime");
+                                    let next_candidate = order.get(pos + 1).copied();
+                                    handle_stream_escape_timeout(
+                                        &state,
+                                        &alias,
+                                        i,
+                                        active,
+                                        &account,
+                                        &cand.model,
+                                        &gate,
+                                        &mut candidate_trial,
+                                        &mut anchor_attempted,
+                                        &mut last_error,
+                                        &mut failed_candidates,
+                                        next_candidate,
+                                    );
+                                    continue;
+                                }
+                                Err(GatedExecError::Error(e)) => {
                                     if let Some(capture) = request_capture.take() {
                                         capture.finish(None, None, Some(e.to_string())).await;
                                     }
+                                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
                                     state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                                     last_error = Some(format!("Gemini Pro retry request failed: {e}"));
                                     failed_candidates += 1;
@@ -1620,6 +2133,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                             }
                         }
                         Err(e) => {
+                            settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
                             state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                             last_error = Some(format!("Gemini Pro request rebuild failed after 401: {e}"));
                             failed_candidates += 1;
@@ -1628,6 +2142,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                     }
                 }
                 Err(e) => {
+                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
                     state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                     last_error = Some(format!("Gemini Pro token refresh failed for {}: {e}（请重新登录）", account.alias));
                     failed_candidates += 1;
@@ -1641,6 +2156,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 last_error = Some(super::media::NO_VISION.into());
                 failed_candidates += 1;
                 if i == active { anchor_attempted = false; }
+                release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
                 continue;
             }
             if let Some(capture) = request_capture.take() {
@@ -1672,12 +2188,14 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 );
                 // 请求侧的拒绝不是「这个候选坏了」→ 撤掉刚才那一笔尝试记录。
                 if i == active { anchor_attempted = false; }
+                release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
                 failed_candidates += 1;
                 continue;
             }
             if is_retryable_status(status.as_u16()) {
                 // 429 → 记冷却，见 anthropic.rs 同处注释。
                 super::helpers::note_upstream_throttle(&state.pool, account.id, &cand.model, &error_body).await;
+                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
                 state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                 if let Some(tx) = &state.tui_tx {
                     let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: status.as_u16(), message: error_body.clone() });
@@ -1698,7 +2216,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                     Ok((fb_body, fb_back)) => {
                         let mut fb_request = build_target_request(&account, Protocol::Messages, &fb_body, &anthropic_beta);
                         fb_request.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
-                        match execute_provider_request(&fb_request).await {
+                        match execute_for_candidate(&fb_request, gate_deadline).await {
                             Ok(fb_response) if fb_response.status().is_success() => {
                                 status = fb_response.status();
                                 response = Some(fb_response);
@@ -1711,7 +2229,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                                 alias,
                                 fb_response.status()
                             ),
-                            Err(e) => tracing::warn!("↩️ [agg:{}] /v1/messages fallback failed: {e}", alias),
+                            Err(GatedExecError::Error(e)) => tracing::warn!("↩️ [agg:{}] /v1/messages fallback failed: {e}", alias),
+                            Err(GatedExecError::Timeout) => tracing::warn!("↩️ [agg:{}] /v1/messages fallback timed out", alias),
                         }
                     }
                     Err(e) => tracing::warn!("↩️ [agg:{}] Messages conversion failed: {e}", alias),
@@ -1719,6 +2238,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             }
             if !status.is_success() {
                 tracing::warn!("🔀 [agg:{}] Account {} (id={}) failed ({}) — trying next (non-retryable): {}", alias, account.alias, account.id, status.as_u16(), error_body.chars().take(200).collect::<String>());
+                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
                 state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                 failed_candidates += 1;
                 continue;
@@ -1732,15 +2252,171 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             // Gemini Pro 只实现了 /v1/chat/completions 的流式回译；Messages/Responses
             // 流式入口在这里明确失败，而不是把 Gemini SSE 原样吐给客户端。
             if gemini_upstream_agg && !matches!(back, Back::Passthrough) {
+                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
                 state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
                 last_error = Some("Gemini Pro 账户目前只支持 /v1/chat/completions 的流式入口".to_string());
                 failed_candidates += 1;
                 continue;
             }
+            let mut stream_resp: Option<UpstreamByteStream> = None;
+            let mut first_frame_excess_ms: Option<f64> = None;
+            if let Some(gate) = gate.as_ref() {
+                match read_first_stream_frame(response, gate.deadline, gemini_upstream_agg).await {
+                    FirstFrameRead::Arrived { prefix, rest } => {
+                        let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let now = Instant::now();
+                        let health_after = if let Ok(mut reg) = llmux_core::perf::global().lock() {
+                            reg.record_first_token(
+                                account.id,
+                                &cand.model,
+                                ttft_ms,
+                                gate.uncached_est_tokens,
+                                now,
+                            );
+                            reg.node_health(account.id, &cand.model, now)
+                        } else {
+                            gate_health
+                        };
+                        if i == active {
+                            let opened = state
+                                .aggregate_router
+                                .lock()
+                                .unwrap()
+                                .adaptive
+                                .observe_first_token(
+                                    account.id,
+                                    &cand.model,
+                                    ttft_ms,
+                                    gate.uncached_est_tokens,
+                                    health_after,
+                                    now,
+                                );
+                            if opened {
+                                tracing::info!(
+                                    "⛔ [agg:{}] 主候选 #{} ({}/{}) 首帧排队过慢 → 软断路 Open",
+                                    alias,
+                                    i,
+                                    account.alias,
+                                    cand.model
+                                );
+                            }
+                        }
+                        let prefill_ms =
+                            f64::from(gate.uncached_est_tokens) * 1000.0 / 2200.0;
+                        let excess_ms = (ttft_ms - prefill_ms).max(0.0);
+                        first_frame_excess_ms = Some(excess_ms);
+                        if adaptive_enabled {
+                            if let Ok(mut aff) =
+                                llmux_core::session_affinity::global().lock()
+                            {
+                                aff.pin_session(
+                                    &alias,
+                                    &analysis,
+                                    account.id,
+                                    &cand.model,
+                                    now,
+                                );
+                                aff.preupdate_warm(account.id, &analysis, now);
+                            }
+                            UsageAttribution::note_adaptive_context(
+                                analysis.prefix_hash,
+                                analysis.est_prompt_tokens,
+                                gate.uncached_est_tokens,
+                                true,
+                            );
+                        }
+                        stream_resp = Some(UpstreamByteStream::from_parts(prefix, rest));
+                    }
+                    FirstFrameRead::Timeout => {
+                        drop(in_flight_guard.take());
+                        let next_candidate = order.get(pos + 1).copied();
+                        handle_stream_escape_timeout(
+                            &state,
+                            &alias,
+                            i,
+                            active,
+                            &account,
+                            &cand.model,
+                            gate,
+                            &mut candidate_trial,
+                            &mut anchor_attempted,
+                            &mut last_error,
+                            &mut failed_candidates,
+                            next_candidate,
+                        );
+                        if candidate_trial.is_some() {
+                            settle_trial_failure(
+                                &state,
+                                account.id,
+                                &cand.model,
+                                &mut candidate_trial,
+                            );
+                        }
+                        continue;
+                    }
+                    FirstFrameRead::UpstreamError { reason } => {
+                        settle_trial_failure(
+                            &state,
+                            account.id,
+                            &cand.model,
+                            &mut candidate_trial,
+                        );
+                        state
+                            .aggregate_router
+                            .lock()
+                            .unwrap()
+                            .note_candidate_failure(&alias, i, len);
+                        last_error = Some(format!(
+                            "Candidate {i} ({}) returned failed first stream frame: {reason}",
+                            account.alias
+                        ));
+                        failed_candidates += 1;
+                        continue;
+                    }
+                    FirstFrameRead::Eof { reason } | FirstFrameRead::ReadError { reason } => {
+                        settle_trial_failure(
+                            &state,
+                            account.id,
+                            &cand.model,
+                            &mut candidate_trial,
+                        );
+                        state
+                            .aggregate_router
+                            .lock()
+                            .unwrap()
+                            .note_candidate_failure(&alias, i, len);
+                        last_error = Some(format!(
+                            "Candidate {i} ({}) stream ended before first frame: {reason}",
+                            account.alias
+                        ));
+                        failed_candidates += 1;
+                        continue;
+                    }
+                }
+            } else {
+                stream_resp = Some(UpstreamByteStream::from_response(response));
+                if adaptive_enabled {
+                    UsageAttribution::note_adaptive_context(
+                        analysis.prefix_hash,
+                        analysis.est_prompt_tokens,
+                        uncached_est_tokens,
+                        false,
+                    );
+                }
+            }
+            if adaptive_enabled {
+                hit_adaptive = Some(AdaptiveHitMeta {
+                    analysis,
+                    uncached_est_tokens,
+                    first_frame_excess_ms,
+                    adaptive_enabled,
+                    live_adaptive,
+                });
+            }
             // 发出去的那档被接受了 → 记下来（与普通 dispatcher 同）。
             // 聚合候选成功由流任务在实际终态确认后上报（见 AggregateStreamTracker）。
             provider_request.effort.record_success();
-            hit_index = Some(i); hit_account = Some(account.clone()); hit_stream_resp = Some(response); hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_upstream_model = provider_request.upstream_model.clone(); hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
+            hit_index = Some(i); hit_account = Some(account.clone()); hit_trial = candidate_trial.take(); hit_stream_resp = stream_resp; hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_upstream_model = provider_request.upstream_model.clone(); hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
         }
         let body_bytes = match response.bytes().await {
             Ok(b) => b,
@@ -1804,9 +2480,18 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             }
         }
         let latency_ms = start.elapsed().as_millis() as i64;
+        if adaptive_enabled {
+            let now = Instant::now();
+            if let Ok(mut aff) = llmux_core::session_affinity::global().lock() {
+                aff.pin_session(&alias, &analysis, account.id, &cand.model, now);
+                let warm_tokens = (pt + cr).clamp(0, i64::from(u32::MAX)) as u32;
+                aff.overwrite_warm(account.id, &analysis, warm_tokens, now);
+            }
+        }
         spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&cand_effective_model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
         provider_request.effort.record_success();
         state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
+        release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
         let override_tokens = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id));
         hit_index = Some(i); hit_account = Some(account); hit_data = Some(converted); hit_usage_override = override_tokens; break;
     }
@@ -1829,6 +2514,30 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         if let Some(guard) = in_flight_guard.take() {
             tracker_entry.set_in_flight(guard);
         }
+        if let Some(token) = unconsumed_trial.take() {
+            let now = Instant::now();
+            let active_cand = &agg.candidates[active];
+            state
+                .aggregate_router
+                .lock()
+                .unwrap()
+                .adaptive
+                .circuit_mut(active_cand.account_id, &active_cand.model, now)
+                .release_trial(token, now);
+        }
+        if let Some(meta) = hit_adaptive.take() {
+            tracker_entry.set_adaptive(
+                meta.adaptive_enabled,
+                meta.live_adaptive,
+                meta.analysis,
+                meta.uncached_est_tokens,
+                meta.first_frame_excess_ms,
+                active,
+                account.id,
+                cand_model.clone(),
+            );
+        }
+        tracker_entry.set_trial(hit_trial.take());
         let tracker = Some(tracker_entry);
         return match back {
             Back::Passthrough if hit_gemini => {
@@ -1856,6 +2565,17 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             Back::ResponsesFromChat => chat_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, custom_tools.clone(), tracker).await,
             Back::ResponsesFromMessages => anthropic_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, tracker).await,
         };
+    }
+    if let Some(token) = unconsumed_trial.take() {
+        let now = Instant::now();
+        let active_cand = &agg.candidates[active];
+        state
+            .aggregate_router
+            .lock()
+            .unwrap()
+            .adaptive
+            .circuit_mut(active_cand.account_id, &active_cand.model, now)
+            .release_trial(token, now);
     }
     if let Some(hit) = hit_index {
         let switched = state.aggregate_router
@@ -2005,7 +2725,7 @@ async fn coerce_nonstreaming_sse(
 }
 
 async fn responses_to_chat_streaming(
-    response: reqwest::Response,
+    response: UpstreamByteStream,
     model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
@@ -2091,6 +2811,10 @@ async fn responses_to_chat_streaming(
         let (prompt_tokens, completion_tokens) = converter.usage_tokens();
         let (cache_read, cache_create) = converter.usage_cache();
         let complete = converter.is_done() && !converter.is_failed();
+        let latency_ms = start.elapsed().as_millis() as i64;
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(completion_tokens, ttft_ms, latency_ms, complete);
+        }
         if complete {
             report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
         } else if converter.is_failed() {
@@ -2100,7 +2824,6 @@ async fn responses_to_chat_streaming(
         } else {
             report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
         }
-        let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage_ip(pool.clone(), account.clone(), model.clone(), account.provider_id.clone(), prompt_tokens, completion_tokens, cache_read, cache_create, latency_ms, complete, if complete { None } else if converter.is_failed() { Some("Upstream SSE reported a failure event".to_string()) } else { Some(format!("Responses upstream ended without terminal event after {chunks} chunks")) }, ttft_ms, true, client_ip, api_key_id, attribution.clone())
     });
     let body = Body::from_stream(ReceiverStream::new(rx));
@@ -2111,7 +2834,7 @@ async fn responses_to_chat_streaming(
 /// chunk is translated by `ChatToResponsesConverter` and forwarded immediately,
 /// so `stream=true` stays streaming across the protocol boundary.
 async fn chat_to_responses_streaming(
-    response: reqwest::Response,
+    response: UpstreamByteStream,
     model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
@@ -2219,6 +2942,10 @@ async fn chat_to_responses_streaming(
         let (prompt_tokens, completion_tokens) = converter.usage_tokens();
         let (cache_read, cache_create) = converter.usage_cache();
         let complete = converter.is_done() && !converter.is_failed();
+        let latency_ms = start.elapsed().as_millis() as i64;
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(completion_tokens, ttft_ms, latency_ms, complete);
+        }
         if complete {
             report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
         } else if converter.is_failed() {
@@ -2228,7 +2955,6 @@ async fn chat_to_responses_streaming(
         } else {
             report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
         }
-        let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage_ip(
             pool.clone(),
             account.clone(),
@@ -2266,7 +2992,7 @@ async fn chat_to_responses_streaming(
 
 /// Stream an Anthropic Messages SSE upstream to a Responses client.
 async fn anthropic_to_responses_streaming(
-    response: reqwest::Response,
+    response: UpstreamByteStream,
     model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
@@ -2366,6 +3092,10 @@ async fn anthropic_to_responses_streaming(
         let (prompt_tokens, completion_tokens) = converter.usage_tokens();
         let (cache_read, cache_create) = converter.usage_cache();
         let complete = converter.is_done() && !converter.is_failed();
+        let latency_ms = start.elapsed().as_millis() as i64;
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(completion_tokens, ttft_ms, latency_ms, complete);
+        }
         if complete {
             report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
         } else if converter.is_failed() {
@@ -2375,7 +3105,6 @@ async fn anthropic_to_responses_streaming(
         } else {
             report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
         }
-        let latency_ms = start.elapsed().as_millis() as i64;
         spawn_log_usage_ip(
             pool.clone(),
             account.clone(),
@@ -2764,7 +3493,7 @@ async fn openai_dispatch(
             provider_request.effort.record_success();
             send_tui_request(&state.tui_tx, normalized_uri.path(), status.as_u16(), start, &model_resolution.target_model);
             return openai_streaming_passthrough(
-                response,
+                response.into(),
                 &model_resolution.target_model,
                 account,
                 state.pool.clone(),
@@ -3273,7 +4002,7 @@ fn observe_and_should_forward(event_text: &str, acc: &mut StreamAccounting) -> b
 /// finish_reason without tail usage) are extracted so `ag` (agnes-2.5-flash)
 /// truncations are no longer invisible (`output_tokens` 0 + `success=1`).
 async fn openai_streaming_passthrough(
-    response: reqwest::Response,
+    response: UpstreamByteStream,
     model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
@@ -3411,6 +4140,10 @@ async fn openai_streaming_passthrough(
         // success. It must be booked (and logged) as itself, otherwise
         // `server_is_overloaded` looks exactly like a dead connection.
         let final_truncated = truncated || empty_content || acc.failed;
+        let latency_ms = start.elapsed().as_millis() as i64;
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(completion_tokens, acc.ttft_ms, latency_ms, !final_truncated);
+        }
         if acc.failed {
             report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
         } else if final_truncated {
@@ -3424,7 +4157,6 @@ async fn openai_streaming_passthrough(
         }
         let overflow = llmux_core::context::lookup_context_length(&model)
             .is_some_and(|limit| (prompt_tokens as u64) > limit);
-        let latency_ms = start.elapsed().as_millis() as i64;
 
         // One INFO line per stream, deliberately body-free. `usage=(…)` is the
         // early-warning signal for accounting loss (a stream that completed but
@@ -3546,7 +4278,7 @@ fn drain_complete_utf8_lines(buffer: &mut Vec<u8>) -> Vec<String> {
 /// `usage_model` 是实际上游模型（effort 选中的变体），只用于 usage_logs。
 #[allow(clippy::too_many_arguments)]
 async fn gemini_pro_chat_streaming(
-    response: reqwest::Response,
+    response: UpstreamByteStream,
     model: &str,
     usage_model: &str,
     account: &adapters::Account,
@@ -3661,17 +4393,6 @@ async fn gemini_pro_chat_streaming(
                 return;
             }
         }
-        if acc.failed {
-            report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
-        } else if final_truncated {
-            if tx.is_closed() {
-                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
-            } else {
-                report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
-            }
-        } else {
-            report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
-        }
         let empty_content = acc.produced_nothing();
         let (prompt_tokens, completion_tokens) = match &acc.last_usage {
             Some(u) => stream_usage_tokens(u),
@@ -3683,6 +4404,25 @@ async fn gemini_pro_chat_streaming(
             .map(|u| cache_usage_from_openai(u))
             .unwrap_or((0, 0));
         let latency_ms = start.elapsed().as_millis() as i64;
+        if let Some(tracker) = tracker.as_ref() {
+            tracker.note_metrics(
+                completion_tokens,
+                acc.ttft_ms,
+                latency_ms,
+                !final_truncated && !acc.failed,
+            );
+        }
+        if acc.failed {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Failed).await;
+        } else if final_truncated {
+            if tx.is_closed() {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
+            } else {
+                report_stream_outcome(tracker.as_ref(), StreamOutcome::Truncated).await;
+            }
+        } else {
+            report_stream_outcome(tracker.as_ref(), StreamOutcome::Completed).await;
+        }
         let account_error = if acc.failed {
             Some(format!(
                 "upstream failed: {}",
@@ -4527,7 +5267,7 @@ async fn anthropic_fallback_response(
     }
 
     if streaming {
-        Some(anthropic_fallback_streaming(response, model, account, state.pool.clone(), start, None).await)
+        Some(anthropic_fallback_streaming(response.into(), model, account, state.pool.clone(), start, None).await)
     } else {
         let bytes = match response.bytes().await {
             Ok(b) => b,
@@ -4564,7 +5304,7 @@ async fn anthropic_fallback_response(
 /// Stream an Anthropic `/v1/messages` SSE response, translating each event to
 /// OpenAI chat.completion.chunk SSE frames.
 async fn anthropic_fallback_streaming(
-    response: reqwest::Response,
+    response: UpstreamByteStream,
     model: &str,
     account: &adapters::Account,
     pool: sqlx::SqlitePool,
@@ -4646,6 +5386,17 @@ async fn anthropic_fallback_streaming(
                                 return;
                             }
                         }
+                        let (prompt, completion) = {
+                            let u = usage.unwrap_or_default();
+                            (
+                                u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0),
+                                u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0),
+                            )
+                        };
+                        let latency_ms = start.elapsed().as_millis() as i64;
+                        if let Some(tracker) = tracker.as_ref() {
+                            tracker.note_metrics(completion, ttft_ms, latency_ms, !failed);
+                        }
                         report_stream_outcome(
                             tracker.as_ref(),
                             if failed {
@@ -4655,13 +5406,6 @@ async fn anthropic_fallback_streaming(
                             },
                         )
                         .await;
-                        let (prompt, completion) = {
-                            let u = usage.unwrap_or_default();
-                            (
-                                u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0),
-                                u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0),
-                            )
-                        };
                         spawn_log_usage_ip(
                             pool.clone(),
                             account.clone(),
@@ -4671,7 +5415,7 @@ async fn anthropic_fallback_streaming(
                             completion,
                             0,
                             0,
-                            start.elapsed().as_millis() as i64,
+                            latency_ms,
                             !failed,
                             if failed { Some("Upstream Anthropic SSE reported an error event".to_string()) } else { None },
                             ttft_ms, true, client_ip, api_key_id, attribution.clone()

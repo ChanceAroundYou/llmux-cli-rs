@@ -1,11 +1,12 @@
-//! 聚合别名性能自适应分流（Spill Valve）的合约测试。
+//! 聚合别名 Adaptive 调度配置与软断路由的合约测试。
 //!
-//! 钉住的四条行为：
-//!   1. 开关与最大比例按别名保存、回读；默认关闭，比例夹到 0–90。
-//!   2. 开关关闭 / 没有可信基线时，100% 走主候选（不改变现有派发语义）。
-//!   3. 主候选相对自身基线恶化时，一部分请求先走下游候选；**不改变 active**（请求侧
-//!      锚点没被试过，不能推进 3-confirm）。
-//!   4. 基线恢复后自动回切到主候选。
+//! 钉住的行为：
+//!   1. 开关与兼容字段 `adaptive_max_spill_pct` 按别名保存、回读；默认关闭，
+//!      分流上限默认 100 并夹到 0–100（新调度不再按比例分流）。
+//!   2. 开关关闭 / 主节点 Closed 时走主候选（不改变既有派发语义）。
+//!   3. 主节点软断路 Open 时流量转到备用，**不改变 active**（软断路不推进 3-confirm）。
+//!   4. 聚合列表暴露 `circuit_state` / `circuit_open_remaining_secs` / `degraded`
+//!      与兼容字段 `split_acc=0.0`。
 //!   5. 性能样本只收流式成功请求，非流式 / 失败请求不污染基线。
 
 use axum::{
@@ -196,7 +197,7 @@ async fn adaptive_split_contract() {
     let _perf_guard = perf_lock();
     config_roundtrip().await;
     disabled_and_healthy_stay_on_primary().await;
-    degraded_spills_then_recovers().await;
+    open_circuit_spills_without_migrating_then_recovers().await;
     only_streaming_success_feeds_baseline().await;
 }
 
@@ -220,7 +221,7 @@ async fn config_roundtrip() {
     assert_eq!(row["adaptive_split"], json!(true), "{row:?}");
     assert_eq!(row["adaptive_max_spill_pct"], json!(70), "{row:?}");
 
-    // 更新时省略配置字段 → 显式关掉，比例回落默认 50（不是沿用旧值）。
+    // 更新时省略配置字段 → 显式关掉，比例回落默认 100（不是沿用旧值）。
     save_aggregate(&app, &cookie, json!({
         "alias": "split-cfg",
         "candidates": candidates,
@@ -229,9 +230,13 @@ async fn config_roundtrip() {
     .await;
     let row = aggregate_row(&app, &cookie, "split-cfg").await;
     assert_eq!(row["adaptive_split"], json!(false), "{row:?}");
-    assert_eq!(row["adaptive_max_spill_pct"], json!(50), "{row:?}");
+    assert_eq!(row["adaptive_max_spill_pct"], json!(100), "{row:?}");
+    assert_eq!(row["circuit_state"], json!("closed"), "{row:?}");
+    assert_eq!(row["circuit_open_remaining_secs"], json!(0), "{row:?}");
+    assert_eq!(row["degraded"], json!(false), "{row:?}");
+    assert_eq!(row["split_acc"], json!(0.0), "{row:?}");
 
-    // 上限 90：至少给慢主候选留 10% 流量，基线才能继续更新、才能恢复。
+    // 兼容旧客户端的比例字段：允许 0–100，超出上限夹到 100。
     save_aggregate(&app, &cookie, json!({
         "alias": "split-cfg",
         "candidates": candidates,
@@ -241,7 +246,18 @@ async fn config_roundtrip() {
     }))
     .await;
     let row = aggregate_row(&app, &cookie, "split-cfg").await;
-    assert_eq!(row["adaptive_max_spill_pct"], json!(90), "{row:?}");
+    assert_eq!(row["adaptive_max_spill_pct"], json!(100), "{row:?}");
+
+    save_aggregate(&app, &cookie, json!({
+        "alias": "split-cfg",
+        "candidates": candidates,
+        "upstream_api": "chat",
+        "adaptive_split": true,
+        "adaptive_max_spill_pct": -5,
+    }))
+    .await;
+    let row = aggregate_row(&app, &cookie, "split-cfg").await;
+    assert_eq!(row["adaptive_max_spill_pct"], json!(0), "{row:?}");
 }
 
 // --- 2. 开关关闭 / 无基线：不分流 -----------------------------------------------
@@ -285,7 +301,7 @@ async fn disabled_and_healthy_stay_on_primary() {
 
 // --- 3. 恶化时分流、恢复后回切 ---------------------------------------------------
 
-async fn degraded_spills_then_recovers() {
+async fn open_circuit_spills_without_migrating_then_recovers() {
     clear_perf();
     let base = spawn_mock().await;
     let state = llmux_server::test_state().await;
@@ -302,27 +318,36 @@ async fn degraded_spills_then_recovers() {
         ],
         "upstream_api": "chat",
         "adaptive_split": true,
-        "adaptive_max_spill_pct": 50,
     }))
     .await;
 
-    seed_degraded(primary, "primary-model");
-    let mut spilled = 0;
-    let mut primary_hits = 0;
-    for _ in 0..40 {
-        match chat(&app, "sk-split-on", "split-on").await.as_str() {
-            "SECONDARY" => spilled += 1,
-            "PRIMARY" => primary_hits += 1,
-            other => panic!("意外回复：{other}"),
-        }
+    // Closed 主候选：全部走主候选，旧比例字段不再制造随机分流。
+    for _ in 0..10 {
+        assert_eq!(chat(&app, "sk-split-on", "split-on").await, "PRIMARY");
     }
-    assert!(spilled >= 10, "基线恶化后应分流，实际 {spilled}/40");
-    assert!(primary_hits >= 10, "上限 50% 应给主候选留流量，实际 {primary_hits}/40");
 
-    // 聚合列表要把运行时迟滞状态与分流累加器带给前端，卡片才能显示「分流中」。
+    // 打开主节点软断路：所有后续请求转备用候选，主候选保留兜底。
+    let opened_at = Instant::now();
+    state
+        .aggregate_router
+        .lock()
+        .unwrap()
+        .adaptive
+        .circuit_mut(primary, "primary-model", opened_at)
+        .open_from_closed(opened_at);
+    for _ in 0..20 {
+        assert_eq!(chat(&app, "sk-split-on", "split-on").await, "SECONDARY");
+    }
+
+    // 聚合列表要把运行时软断路状态带给前端；兼容字段 degraded / split_acc 仍在。
     let aggregate = aggregate_row(&app, &cookie, "split-on").await;
     assert_eq!(aggregate["degraded"], json!(true), "{aggregate:?}");
-    assert!(aggregate["split_acc"].as_f64().is_some());
+    assert_eq!(aggregate["circuit_state"], json!("open"), "{aggregate:?}");
+    assert!(
+        aggregate["circuit_open_remaining_secs"].as_u64().unwrap_or(0) > 0,
+        "Open 冷却应报告剩余秒数：{aggregate:?}"
+    );
+    assert_eq!(aggregate["split_acc"], json!(0.0), "{aggregate:?}");
 
     // 真实聚合请求要把客户端别名与命中的候选下标一起落库，统计页才能按别名看流量走向。
     let mut rows: Vec<(Option<String>, Option<i64>)> = Vec::new();
@@ -333,12 +358,12 @@ async fn degraded_spills_then_recovers() {
         .fetch_all(&state.pool)
         .await
         .unwrap();
-        if rows.len() >= 40 {
+        if rows.len() >= 30 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(rows.len(), 40, "40 次聚合请求各落一行归属");
+    assert_eq!(rows.len(), 30, "10 次主候选 + 20 次备用候选各落一行归属");
     assert!(
         rows.iter().all(|(model, _)| model.as_deref() == Some("split-on")),
         "requested_model 应是客户端请求的聚合别名：{rows:?}"
@@ -346,18 +371,22 @@ async fn degraded_spills_then_recovers() {
     let mut indices: Vec<i64> = rows.iter().filter_map(|(_, idx)| *idx).collect();
     indices.sort_unstable();
     indices.dedup();
-    assert_eq!(indices, vec![0, 1], "分流期间两个候选都应被记到：{rows:?}");
+    assert_eq!(indices, vec![0, 1], "软断路前后两个候选都应被记到：{rows:?}");
 
-    // 分流不推进 active：库里的 active_idx 仍是 0。
+    // 软断路不推进 active：库里的 active_idx 仍是 0。
     let active: i64 = sqlx::query_scalar("SELECT active_idx FROM aggregate_aliases WHERE alias = 'split-on'")
         .fetch_one(&state.pool)
         .await
         .unwrap();
-    assert_eq!(active, 0, "性能分流不能改 active 指针");
+    assert_eq!(active, 0, "性能软断路不能改 active 指针");
 
-    // 基线恢复（清掉旧样本 = severity 回到 1）→ 后续请求全部回主候选。
-    clear_perf();
-    for _ in 0..20 {
+    // 运行时状态恢复 Closed（真实恢复由 HalfOpen 试水覆盖在独立契约里）→ 回主候选。
+    state.aggregate_router.lock().unwrap().adaptive.clear();
+    let aggregate = aggregate_row(&app, &cookie, "split-on").await;
+    assert_eq!(aggregate["circuit_state"], json!("closed"), "{aggregate:?}");
+    assert_eq!(aggregate["degraded"], json!(false), "{aggregate:?}");
+    assert_eq!(aggregate["split_acc"], json!(0.0), "{aggregate:?}");
+    for _ in 0..10 {
         assert_eq!(chat(&app, "sk-split-on", "split-on").await, "PRIMARY");
     }
 }

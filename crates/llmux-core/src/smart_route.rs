@@ -1,11 +1,10 @@
-//! Bounded smart routing decisions for aggregate aliases.
+//! Adaptive aggregate routing decisions with bounded, privacy-safe state.
 //!
-//! Default mode is **shadow**: decisions are computed and exposed through
-//! `/api/models/summary` (`route_decisions`) but never change dispatch.
-//! `LLMUX_SMART_ROUTING=live` enables overriding the backup target, and only
-//! after the existing adaptive split has triggered. Locked routes, stale
-//! candidates, cooldown/failure/protocol-rejected candidates and spill caps
-//! are always respected.
+//! `adaptive_split=true` enables the full real-time planner (primary-node
+//! soft circuit breaker, session cache stickiness, multi-backup scoring and
+//! streaming first-frame escape). `LLMUX_SMART_ROUTING` only provides an
+//! explicit `shadow`/`off` observation-only degradation; unset/live/1/true all
+//! run live on adaptive routes.
 //!
 //! Privacy boundary: this module accepts only pre-hashed request hints and
 //! numeric aggregates. It never stores prompt text, session IDs, cache keys,
@@ -16,8 +15,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::adaptive::{
+    self, AdaptiveCandidate, AdaptivePlan, AdaptiveReason, AdaptiveSignals, CircuitState,
+    PrimaryCircuit, TrialToken,
+};
 use crate::aggregate::CandidateHistory;
-use crate::perf::PerfFreshView;
+use crate::perf::{NodeHealth, PerfFreshView};
+use crate::session_affinity::SessionPinRecord;
+
+pub use crate::session_affinity::hash_hint;
 
 pub const SMART_ROUTING_ENV: &str = "LLMUX_SMART_ROUTING";
 
@@ -25,19 +31,10 @@ pub const SMART_ROUTING_ENV: &str = "LLMUX_SMART_ROUTING";
 pub const MAX_DECISION_ROUTES: usize = 256;
 pub const MAX_DECISION_CANDIDATES: usize = 64;
 pub const MAX_EVALUATED_CANDIDATES: usize = 16;
-pub const MAX_AFFINITY_ENTRIES: usize = 2048;
+pub const MAX_AFFINITY_ENTRIES: usize = crate::session_affinity::MAX_AFFINITY_ENTRIES;
 pub const MAX_INFLIGHT_KEYS: usize = 512;
 pub const AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
 pub const BUCKET_COUNT: u8 = 16;
-
-const DEFAULT_TTFT_MS: f64 = 2_000.0;
-const DEFAULT_DECODE_MS: f64 = 8_000.0;
-const OUTPUT_TOKENS_ESTIMATE: f64 = 512.0;
-const JITTER_FRACTION: f64 = 0.08;
-const SESSION_BONUS: f64 = 0.15;
-const CACHE_BONUS: f64 = 0.08;
-const SUCCESS_PENALTY_SCALE: f64 = 1.5;
-const INFLIGHT_PENALTY_STEP: f64 = 0.15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,13 +52,12 @@ impl SmartRouteMode {
     }
 }
 
-/// Parse the explicit opt-in. Missing, `shadow`, `0`, `false`, `off`, and
-/// unknown values all stay in shadow mode; only `live`/`1`/`true`/`on` enables
-/// dispatch changes.
+/// Missing/unset defaults to Live; only explicit `off`/`shadow`/`0`/`false`
+/// degrade observation-only.
 pub fn mode_from_value(raw: Option<&str>) -> SmartRouteMode {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("live") | Some("1") | Some("true") | Some("on") => SmartRouteMode::Live,
-        _ => SmartRouteMode::Shadow,
+        Some("off") | Some("shadow") | Some("0") | Some("false") => SmartRouteMode::Shadow,
+        _ => SmartRouteMode::Live,
     }
 }
 
@@ -91,22 +87,28 @@ impl RouteStrategy {
 #[serde(rename_all = "snake_case")]
 pub enum RouteDecisionReason {
     Primary,
-    Spill,
+    StickyBackup,
+    CircuitOpen,
+    ConcurrencyOverflow,
+    HalfOpenTrial,
+    FirstTokenEscape,
     Failover,
     Recovery,
     Unavailable,
-    NoSample,
 }
 
 impl RouteDecisionReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Primary => "primary",
-            Self::Spill => "spill",
+            Self::StickyBackup => "sticky_backup",
+            Self::CircuitOpen => "circuit_open",
+            Self::ConcurrencyOverflow => "concurrency_overflow",
+            Self::HalfOpenTrial => "half_open_trial",
+            Self::FirstTokenEscape => "first_token_escape",
             Self::Failover => "failover",
             Self::Recovery => "recovery",
             Self::Unavailable => "unavailable",
-            Self::NoSample => "no_sample",
         }
     }
 }
@@ -149,32 +151,11 @@ pub struct ShadowStats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SwitchGate { SameTarget, InsufficientSamples, LowGain, Qualified }
-
-// Use unadjusted latency for the gate: affinity, load and jitter influence
-// ranking, but must never be reported as measured or predicted time saved.
-fn estimate(view: PerfFreshView) -> Option<f64> {
-    if view.complete_samples < crate::perf::SWITCH_SAMPLES { return None; }
-    let ttft = view.ttft_ms?;
-    let tps = view.tokens_per_sec?;
-    if !(ttft > 0.0 && tps > 0.0 && tps.is_finite()) { return None; }
-    let cost = ttft + OUTPUT_TOKENS_ESTIMATE * 1000.0 / tps;
-    cost.is_finite().then_some(cost)
-}
-
-fn compare_backup(signals: &[CandidateSignals], original: usize, best: Option<usize>)
-    -> (SwitchGate, Option<f64>)
-{
-    let cost = |i: usize| estimate(signals.get(i)?.performance);
-    let Some(best) = best else { return (SwitchGate::InsufficientSamples, None); };
-    let (Some(base), Some(next)) = (cost(original), cost(best)) else {
-        return (SwitchGate::InsufficientSamples, None);
-    };
-    let gain = base - next;
-    let gate = if original == best { SwitchGate::SameTarget }
-        else if gain >= 250.0 && gain >= base * 0.10 { SwitchGate::Qualified }
-        else { SwitchGate::LowGain };
-    (gate, Some(gain))
+pub enum SwitchGate {
+    SameTarget,
+    InsufficientSamples,
+    LowGain,
+    Qualified,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,18 +174,13 @@ pub struct RouteDecision {
     pub reason: RouteDecisionReason,
     pub reason_text: String,
     pub active_index: Option<usize>,
-    /// Display selection: in live mode the planned dispatch target; in shadow
-    /// mode the shadow-suggested target (`None` when no suggestion exists).
-    /// This is a planning decision, not evidence that the upstream request
-    /// succeeded.
+    /// Display selection: live planned dispatch target or shadow suggestion.
     pub selected_index: Option<usize>,
     /// Actual dispatch-plan target in the current mode (before upstream
-    /// outcome). In shadow mode this is the unchanged original plan target and
-    /// can differ from `selected_index` (the shadow suggestion).
+    /// outcome). In shadow mode this is the unchanged original plan target.
     pub planned_index: Option<usize>,
     pub candidates: Vec<RouteDecisionCandidate>,
     pub samples: Option<u32>,
-    /// Metric keys missing for the planned target; `[]` means complete.
     #[serde(default)]
     pub missing_samples: Vec<String>,
     pub observed_at: i64,
@@ -222,12 +198,15 @@ pub struct RequestHints {
 
 impl RequestHints {
     pub const fn none() -> Self {
-        Self { session: None, cache: None, bucket: 0, seed: 0 }
+        Self {
+            session: None,
+            cache: None,
+            bucket: 0,
+            seed: 0,
+        }
     }
 
     /// Build hints from already-hashed values. Hash `0` is treated as absent.
-    /// `request_seed` deterministically assigns this request to a bucket and
-    /// drives small per-candidate jitter so near-ties spread across candidates.
     pub fn new(session: Option<u64>, cache: Option<u64>, request_seed: u64) -> Self {
         let session = session.filter(|v| *v != 0);
         let cache = cache.filter(|v| *v != 0);
@@ -250,16 +229,6 @@ impl RequestHints {
     }
 }
 
-/// Stable one-way hash for an external identifier before it enters the core.
-pub fn hash_hint(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    mix64(h ^ bytes.len() as u64)
-}
-
 fn mix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -279,13 +248,19 @@ pub struct CandidateAvailability {
 
 impl Default for CandidateAvailability {
     fn default() -> Self {
-        Self { cooling_down: false, protocol_ok: true }
+        Self {
+            cooling_down: false,
+            protocol_ok: true,
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CandidateSignals {
+    /// Legacy fresh EWMA view retained for the stats/decision payload.
     pub performance: PerfFreshView,
+    /// First-token/decode health view consumed by the adaptive planner.
+    pub health: NodeHealth,
     pub history: CandidateHistory,
     pub availability: CandidateAvailability,
 }
@@ -305,14 +280,23 @@ pub struct RoutePlanInput<'a> {
     pub active: usize,
     pub locked: bool,
     pub recovery: bool,
-    /// True only when the existing adaptive split produced a backup target.
-    pub spill_triggered: bool,
-    pub original_target: Option<usize>,
+    /// True when the request downsteam is streaming (half-open trials and
+    /// first-frame escape only apply to streaming).
+    pub streaming: bool,
+    /// True when `adaptive_split` is enabled for this aggregate route.
+    pub adaptive_enabled: bool,
+    pub est_prompt_tokens: u32,
+    /// Session pin hit for this request's conversation key, if any.
+    pub pin: Option<SessionPinRecord>,
+    /// Whether the primary node has a warm prefix within 120s.
+    pub primary_warm: bool,
+    pub primary_inflight: u32,
     pub candidates: &'a [RouteCandidate<'a>],
     pub signals: &'a [CandidateSignals],
     pub hints: RequestHints,
     pub observed_at: i64,
     pub now: Instant,
+    pub circuit: &'a mut PrimaryCircuit,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,24 +306,23 @@ pub struct RoutePlan {
     pub smart_target: Option<usize>,
     /// Shadow-mode suggestion (never applied to dispatch).
     pub shadow_target: Option<usize>,
-    /// Live-mode override to apply only when the adaptive split triggered.
+    /// Live-mode override to apply when it differs from `active`.
     pub live_target: Option<usize>,
-    /// Target before any smart override (unchanged adaptive/fallback plan).
+    /// Target before any smart override.
     pub original_plan_target: Option<usize>,
     /// Target the dispatch loop will actually start from in the current mode.
     pub planned_target: Option<usize>,
     /// Mode-aware display selection (`planned_target` live, `shadow_target` shadow).
     pub selected_index: Option<usize>,
-}
-
-type AffinityKey = (String, u64);
-
-#[derive(Debug, Clone, Copy)]
-struct AffinityRecord {
-    candidate: usize,
-    account_id: i64,
-    model_hash: u64,
-    last_used: Instant,
+    /// Actual candidate attempt order for dispatch.
+    pub order: Vec<usize>,
+    /// HalfOpen single-stream trial lease acquired by this plan, if any.
+    pub trial: Option<TrialToken>,
+    /// Primary node circuit state after planning.
+    pub primary_state: CircuitState,
+    /// Whether each candidate is potentially reachable (source exists,
+    /// protocol supported, not cooling down) at plan time.
+    pub candidate_usable: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -351,8 +334,6 @@ struct InFlightKey {
 #[derive(Debug)]
 pub struct SmartRouteRegistry {
     decisions: HashMap<String, RouteDecision>,
-    sessions: HashMap<AffinityKey, AffinityRecord>,
-    caches: HashMap<AffinityKey, AffinityRecord>,
     in_flight: HashMap<InFlightKey, u32>,
 }
 
@@ -366,8 +347,6 @@ impl SmartRouteRegistry {
     pub fn new() -> Self {
         Self {
             decisions: HashMap::new(),
-            sessions: HashMap::new(),
-            caches: HashMap::new(),
             in_flight: HashMap::new(),
         }
     }
@@ -380,12 +359,13 @@ impl SmartRouteRegistry {
         self.decisions.len()
     }
 
+    /// Legacy compatibility counters; affinity now lives in session_affinity.
     pub fn session_affinity_count(&self) -> usize {
-        self.sessions.len()
+        0
     }
 
     pub fn cache_affinity_count(&self) -> usize {
-        self.caches.len()
+        0
     }
 
     pub fn in_flight_key_count(&self) -> usize {
@@ -394,7 +374,10 @@ impl SmartRouteRegistry {
 
     pub fn in_flight_count(&self, account_id: i64, model: &str) -> u32 {
         self.in_flight
-            .get(&InFlightKey { account_id, model_hash: model_hash(model) })
+            .get(&InFlightKey {
+                account_id,
+                model_hash: model_hash(model),
+            })
             .copied()
             .unwrap_or(0)
     }
@@ -422,20 +405,47 @@ impl SmartRouteRegistry {
         }
     }
 
-    /// Remove the latest decision and affinity state for one route. Called when
-    /// an alias/aggregate is saved, rebound, renamed or deleted.
     pub fn invalidate_alias(&mut self, alias: &str) {
         self.decisions.remove(alias);
-        self.sessions.retain(|(a, _), _| a != alias);
-        self.caches.retain(|(a, _), _| a != alias);
+        crate::session_affinity::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_alias(alias);
     }
 
-    /// Remove all decisions and affinity hints (account/config-wide changes).
     pub fn invalidate_all(&mut self) {
         self.decisions.clear();
-        self.sessions.clear();
-        self.caches.clear();
         self.in_flight.clear();
+        crate::session_affinity::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub fn note_first_token_escape(
+        &mut self,
+        alias: &str,
+        failed_candidate: usize,
+        next_candidate: Option<usize>,
+        elapsed_ms: u64,
+        budget_ms: u64,
+    ) {
+        let Some(decision) = self.decisions.get_mut(alias) else {
+            return;
+        };
+        decision.reason = RouteDecisionReason::FirstTokenEscape;
+        decision.reason_text = match next_candidate {
+            Some(next) => format!(
+                "流式首帧超时：候选 #{failed_candidate} 等待 {:.1}s > 预算 {:.1}s，逃生切换到候选 #{next}",
+                elapsed_ms as f64 / 1000.0,
+                budget_ms as f64 / 1000.0
+            ),
+            None => format!(
+                "流式首帧超时：候选 #{failed_candidate} 等待 {:.1}s > 预算 {:.1}s，无后续候选",
+                elapsed_ms as f64 / 1000.0,
+                budget_ms as f64 / 1000.0
+            ),
+        };
     }
 
     fn store_decision(&mut self, alias: &str, decision: RouteDecision) {
@@ -456,210 +466,137 @@ impl SmartRouteRegistry {
         self.decisions.insert(alias.to_string(), decision);
     }
 
-    fn prune_affinity(map: &mut HashMap<AffinityKey, AffinityRecord>, now: Instant) {
-        map.retain(|_, r| now.saturating_duration_since(r.last_used) <= AFFINITY_TTL);
-        while map.len() >= MAX_AFFINITY_ENTRIES {
-            let oldest = map
-                .iter()
-                .min_by(|a, b| {
-                    a.1.last_used
-                        .cmp(&b.1.last_used)
-                        .then_with(|| a.0.cmp(&b.0))
-                })
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(key) => {
-                    map.remove(&key);
-                }
-                None => break,
-            }
-        }
+    fn usable_signals(signals: &CandidateSignals, stale_source: bool) -> bool {
+        !stale_source
+            && signals.availability.protocol_ok
+            && !signals.availability.cooling_down
+            && signals.history.last_status != Some(false)
     }
 
-    fn record_affinity(
-        map: &mut HashMap<AffinityKey, AffinityRecord>,
-        key: Option<AffinityKey>,
-        record: AffinityRecord,
-        now: Instant,
-    ) {
-        let Some(key) = key else { return };
-        Self::prune_affinity(map, now);
-        map.insert(key, record);
-    }
-
-    fn lookup_affinity<'a>(
-        map: &'a HashMap<AffinityKey, AffinityRecord>,
-        key: Option<&AffinityKey>,
-        now: Instant,
-    ) -> Option<&'a AffinityRecord> {
-        let key = key?;
-        map.get(key)
-            .filter(|r| now.saturating_duration_since(r.last_used) <= AFFINITY_TTL)
-    }
-
-    /// Compute and record the bounded route decision. `live_target` is only
-    /// populated in live mode when the existing adaptive split triggered and a
-    /// smart backup was chosen among eligible downstream candidates.
+    /// Compute and record the bounded route decision.
     pub fn plan(&mut self, input: RoutePlanInput<'_>) -> RoutePlan {
         let len = input.candidates.len();
         let active = input.active;
         let active_index = (len > 0 && active < len).then_some(active);
 
-        let mut order: Vec<usize> = Vec::new();
-        if len > 0 && active < len {
+        let base_order: Vec<usize> = if len > 0 && active < len {
             if input.locked {
-                order.push(active);
+                vec![active]
             } else {
-                order.extend(active..len);
+                (active..len).collect()
             }
-        }
-
-        let session_key = input
-            .hints
-            .session
-            .map(|h| (input.alias.to_string(), h));
-        let cache_key = input.hints.cache.map(|h| (input.alias.to_string(), h));
-
-        let smart_target = if input.locked
-            || !input.spill_triggered
-            || len == 0
-            || active + 1 >= len
-        {
-            None
         } else {
-            let session_record = Self::lookup_affinity(&self.sessions, session_key.as_ref(), input.now);
-            let cache_record = Self::lookup_affinity(&self.caches, cache_key.as_ref(), input.now);
-            let mut best: Option<(usize, f64)> = None;
-            for i in (active + 1..len).take(MAX_EVALUATED_CANDIDATES) {
-                let candidate = &input.candidates[i];
-                let signals = input.signals.get(i).copied().unwrap_or_default();
-                if candidate.stale_source
-                    || !signals.availability.protocol_ok
-                    || signals.availability.cooling_down
-                    || signals.history.last_status == Some(false)
-                    || (signals.history.attempts > 0 && signals.history.successes == 0)
-                    || !signals.performance.has_any()
-                {
-                    continue;
-                }
-                let mh = model_hash(candidate.model);
-                let session_match = session_record
-                    .map(|r| {
-                        r.candidate == i
-                            && r.account_id == candidate.account_id
-                            && r.model_hash == mh
-                    })
-                    .unwrap_or(false);
-                let cache_match = cache_record
-                    .map(|r| {
-                        r.candidate == i
-                            && r.account_id == candidate.account_id
-                            && r.model_hash == mh
-                    })
-                    .unwrap_or(false);
-                let inflight = self
-                    .in_flight
-                    .get(&InFlightKey { account_id: candidate.account_id, model_hash: mh })
-                    .copied()
-                    .unwrap_or(0);
-                let score = candidate_score(
-                    signals.performance,
-                    signals.history,
-                    inflight,
-                    session_match,
-                    cache_match,
-                    input.hints.seed,
-                    i,
-                    candidate.account_id,
-                );
-                if best.map(|(_, b)| score < b).unwrap_or(true) {
-                    best = Some((i, score));
-                }
-            }
-            best.map(|(i, _)| i)
+            Vec::new()
         };
 
-        let original_target = if !input.locked && input.spill_triggered {
-            input
-                .original_target
-                .filter(|&t| t > active && t < len)
-        } else {
-            None
-        };
-        if let Some(target) = original_target {
-            order.retain(|&x| x != target);
-            order.insert(0, target);
+        let use_adaptive = input.adaptive_enabled
+            && input.strategy == RouteStrategy::Adaptive
+            && !input.locked
+            && len > 0
+            && active < len
+            && active + 1 < len;
+
+        let mut adaptive_plan: Option<AdaptivePlan> = None;
+        let mut adaptive_order: Vec<usize> = Vec::new();
+        if use_adaptive {
+            let adaptive_candidates: Vec<AdaptiveCandidate<'_>> = input
+                .candidates
+                .iter()
+                .map(|c| AdaptiveCandidate {
+                    account_id: c.account_id,
+                    model: c.model,
+                    stale_source: c.stale_source,
+                })
+                .collect();
+            let adaptive_signals: Vec<AdaptiveSignals> = input
+                .signals
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let c = input.candidates.get(i);
+                    AdaptiveSignals {
+                        health: s.health,
+                        success_rate: s.history.success_rate.unwrap_or(1.0),
+                        last_failed: s.history.last_status == Some(false),
+                        protocol_ok: s.availability.protocol_ok,
+                        cooling_down: s.availability.cooling_down,
+                        inflight: c
+                            .map(|c| self.in_flight_count(c.account_id, c.model))
+                            .unwrap_or(0),
+                    }
+                })
+                .collect();
+            // Shadow observation must not consume the live HalfOpen trial lease
+            // or otherwise mutate circuit state.
+            let mut shadow_circuit;
+            let circuit: &mut PrimaryCircuit = if input.mode == SmartRouteMode::Shadow {
+                shadow_circuit = input.circuit.clone();
+                &mut shadow_circuit
+            } else {
+                input.circuit
+            };
+            let plan = adaptive::plan_adaptive_order(adaptive::AdaptivePlanInput {
+                alias: input.alias,
+                active,
+                candidates: &adaptive_candidates,
+                signals: &adaptive_signals,
+                streaming: input.streaming,
+                est_prompt_tokens: input.est_prompt_tokens,
+                pin: input.pin,
+                primary_warm: input.primary_warm,
+                primary_inflight: input.primary_inflight,
+                request_seed: input.hints.seed(),
+                now: input.now,
+                circuit,
+            });
+            adaptive_order = plan.order.clone();
+            adaptive_plan = Some(plan);
         }
 
-        let first_eligible = |order: &[usize]| {
-            order.iter().copied().find(|&i| {
-                let Some(candidate) = input.candidates.get(i) else {
-                    return false;
-                };
-                let signals = input.signals.get(i).copied().unwrap_or_default();
-                !candidate.stale_source
-                    && signals.availability.protocol_ok
-                    && !signals.availability.cooling_down
-            })
+        let dispatch_order = match (use_adaptive, input.mode) {
+            (true, SmartRouteMode::Live) => adaptive_order.clone(),
+            _ => base_order.clone(),
         };
-        let original_plan_target = first_eligible(&order);
-
-        // Keep the counters on the existing bounded decision entry, so eviction
-        // and configuration invalidation cannot leave orphaned statistics.
-        let mut shadow_stats = self.decision_for(input.alias).and_then(|d| d.shadow_stats);
-        let mut gate = None;
-        let mut estimated_gain_ms = None;
-        if let Some(original) = original_target.filter(|_| input.strategy == RouteStrategy::Adaptive) {
-            let (result, gain) = compare_backup(input.signals, original, smart_target);
-            gate = Some(result);
-            estimated_gain_ms = gain;
-            if input.mode == SmartRouteMode::Shadow {
-                let stats = shadow_stats.get_or_insert_with(ShadowStats::default);
-                stats.spills += 1;
-                stats.compared += u64::from(gain.is_some());
-                stats.different += u64::from(smart_target.is_some_and(|i| i != original));
-                if result == SwitchGate::Qualified {
-                    stats.qualified += 1;
-                    stats.estimated_saved_ms = stats.estimated_saved_ms
-                        .saturating_add(gain.unwrap_or_default().round() as u64);
-                }
-                // Sample cumulative counters only on real spills, never on ordinary requests.
-                if stats.spills.is_power_of_two() || stats.spills % 100 == 0 {
-                    tracing::info!(route = input.alias, spills = stats.spills,
-                        compared = stats.compared, different = stats.different,
-                        qualified = stats.qualified, estimated_saved_ms = stats.estimated_saved_ms,
-                        "smart routing shadow totals");
-                }
-            }
-        }
-        let live_target = smart_target.filter(|_| input.mode == SmartRouteMode::Live
-            && gate == Some(SwitchGate::Qualified));
-        if let Some(target) = live_target {
-            order.retain(|&x| x != target);
-            order.insert(0, target);
-        }
-        let planned_target = first_eligible(&order);
-        let shadow_target = if input.mode == SmartRouteMode::Shadow {
+        let original_plan_target = first_eligible(&base_order, &input);
+        let planned_target = first_eligible(&dispatch_order, &input);
+        let smart_target = adaptive_plan.as_ref().and_then(|p| p.planned_target);
+        let shadow_target = if input.mode == SmartRouteMode::Shadow && use_adaptive {
             smart_target
         } else {
             None
         };
-        // Shadow mode exposes the observation-only recommendation as the UI
-        // selection while `planned_index` preserves the unchanged dispatch
-        // target. Live mode's selection is its planned dispatch target.
         let selected_index = match input.mode {
-            SmartRouteMode::Shadow => shadow_target,
+            SmartRouteMode::Shadow => shadow_target.or(planned_target),
             SmartRouteMode::Live => planned_target,
         };
+        let live_target = if input.mode == SmartRouteMode::Live && use_adaptive {
+            planned_target.filter(|&t| t != active)
+        } else {
+            None
+        };
 
-        let reason = if planned_target.is_none() {
+        let reason = if planned_target.is_none() && (adaptive_plan.is_none() || smart_target.is_none())
+        {
             RouteDecisionReason::Unavailable
-        } else if input.spill_triggered {
-            if smart_target.is_some() {
-                RouteDecisionReason::Spill
-            } else {
-                RouteDecisionReason::NoSample
+        } else if let Some(plan) = adaptive_plan.as_ref() {
+            let mut reason = adaptive_reason(plan.reason);
+            if input.mode == SmartRouteMode::Live {
+                if reason == RouteDecisionReason::Primary && planned_target != Some(active) {
+                    reason = RouteDecisionReason::Failover;
+                } else if reason == RouteDecisionReason::Primary
+                    && input.recovery
+                    && planned_target == Some(active)
+                {
+                    reason = RouteDecisionReason::Recovery;
+                } else if reason == RouteDecisionReason::HalfOpenTrial
+                    && planned_target != Some(active)
+                {
+                    reason = RouteDecisionReason::Failover;
+                }
+            } else if reason == RouteDecisionReason::Primary && plan.planned_target.is_none() {
+                reason = RouteDecisionReason::Unavailable;
             }
+            reason
         } else if input.recovery && planned_target == active_index {
             RouteDecisionReason::Recovery
         } else if planned_target != active_index {
@@ -667,13 +604,33 @@ impl SmartRouteRegistry {
         } else {
             RouteDecisionReason::Primary
         };
+        let reason = if planned_target.is_none() && adaptive_plan.is_none() {
+            RouteDecisionReason::Unavailable
+        } else {
+            reason
+        };
 
-        let mut reason_text = reason_text(reason, input.mode, input.locked, input.strategy, smart_target);
-        if let (SmartRouteMode::Shadow, false, Some(target)) =
-            (input.mode, reason == RouteDecisionReason::Spill, smart_target)
-        {
-            reason_text.push_str(&format!("；影子建议备用候选 #{target}（仅观察，不改派发）"));
-        }
+        let reason_text = reason_text(reason, input.mode, input.locked, input.strategy);
+        let trial = if input.mode == SmartRouteMode::Live {
+            adaptive_plan.as_ref().and_then(|p| p.trial)
+        } else {
+            None
+        };
+        let primary_state = adaptive_plan
+            .as_ref()
+            .map(|p| p.primary_state)
+            .unwrap_or_else(|| input.circuit.state_at(input.now));
+        let candidate_usable: Vec<bool> = input
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let signals = input.signals.get(i).copied().unwrap_or_default();
+                !c.stale_source
+                    && signals.availability.protocol_ok
+                    && !signals.availability.cooling_down
+            })
+            .collect();
 
         let mut display_indices: Vec<usize> = (0..len.min(MAX_DECISION_CANDIDATES)).collect();
         if let Some(sel) = selected_index {
@@ -702,13 +659,15 @@ impl SmartRouteRegistry {
                 account_id: Some(candidate.account_id),
                 account_alias: candidate.account_alias.map(ToOwned::to_owned),
                 model: candidate.model.to_string(),
-                shadow: (input.mode == SmartRouteMode::Shadow
-                    && smart_target == Some(i))
-                .then_some(true),
+                shadow: (input.mode == SmartRouteMode::Shadow && shadow_target == Some(i))
+                    .then_some(true),
                 selected: selected_index == Some(i),
                 metrics: Some(RouteCandidateMetrics {
-                    ttft_ms: signals.performance.ttft_ms,
-                    tokens_per_sec: signals.performance.tokens_per_sec,
+                    ttft_ms: signals.performance.ttft_ms.or(signals.health.fast_ttft),
+                    tokens_per_sec: signals
+                        .performance
+                        .tokens_per_sec
+                        .or(signals.health.fast_tps),
                     success_rate: signals.history.success_rate,
                     samples: Some(signals.performance.samples),
                 }),
@@ -722,7 +681,10 @@ impl SmartRouteRegistry {
         };
 
         let decision = RouteDecision {
-            shadow_stats, gate, original_index: original_target, estimated_gain_ms,
+            shadow_stats: None,
+            gate: None,
+            original_index: original_plan_target,
+            estimated_gain_ms: None,
             alias: input.alias.to_string(),
             strategy: input.strategy,
             mode: input.mode,
@@ -737,19 +699,6 @@ impl SmartRouteRegistry {
             observed_at: input.observed_at,
         };
 
-        if let Some(selected) = planned_target {
-            if let Some(candidate) = input.candidates.get(selected) {
-                let record = AffinityRecord {
-                    candidate: selected,
-                    account_id: candidate.account_id,
-                    model_hash: model_hash(candidate.model),
-                    last_used: input.now,
-                };
-                Self::record_affinity(&mut self.sessions, session_key, record, input.now);
-                Self::record_affinity(&mut self.caches, cache_key, record, input.now);
-            }
-        }
-
         self.store_decision(input.alias, decision.clone());
 
         RoutePlan {
@@ -760,7 +709,42 @@ impl SmartRouteRegistry {
             original_plan_target,
             planned_target,
             selected_index,
+            order: dispatch_order,
+            trial,
+            primary_state,
+            candidate_usable,
         }
+    }
+}
+
+fn adaptive_reason(reason: AdaptiveReason) -> RouteDecisionReason {
+    match reason {
+        AdaptiveReason::Primary => RouteDecisionReason::Primary,
+        AdaptiveReason::StickyBackup => RouteDecisionReason::StickyBackup,
+        AdaptiveReason::CircuitOpen => RouteDecisionReason::CircuitOpen,
+        AdaptiveReason::ConcurrencyOverflow => RouteDecisionReason::ConcurrencyOverflow,
+        AdaptiveReason::HalfOpenTrial => RouteDecisionReason::HalfOpenTrial,
+        AdaptiveReason::Failover => RouteDecisionReason::Failover,
+        AdaptiveReason::Recovery => RouteDecisionReason::Recovery,
+        AdaptiveReason::Unavailable => RouteDecisionReason::Unavailable,
+    }
+}
+
+fn first_eligible(order: &[usize], input: &RoutePlanInput<'_>) -> Option<usize> {
+    order.iter().copied().find(|&i| {
+        let Some(candidate) = input.candidates.get(i) else {
+            return false;
+        };
+        let signals = input.signals.get(i).copied().unwrap_or_default();
+        SmartRouteRegistry::usable_for_plan(candidate, signals)
+    })
+}
+
+impl SmartRouteRegistry {
+    fn usable_for_plan(candidate: &RouteCandidate<'_>, signals: CandidateSignals) -> bool {
+        !candidate.stale_source
+            && signals.availability.protocol_ok
+            && !signals.availability.cooling_down
     }
 }
 
@@ -769,39 +753,41 @@ fn reason_text(
     mode: SmartRouteMode,
     locked: bool,
     strategy: RouteStrategy,
-    smart_target: Option<usize>,
 ) -> String {
-    match reason {
-        RouteDecisionReason::Primary if locked => "路由已锁定：仅按当前主候选计划".to_string(),
+    let base = match reason {
+        RouteDecisionReason::Primary if locked => "路由已锁定：仅按当前主候选计划",
         RouteDecisionReason::Primary => {
             if matches!(strategy, RouteStrategy::Adaptive) {
-                "主候选健康，按主候选计划".to_string()
+                "主候选健康，按主候选计划"
             } else {
-                "按当前主候选计划".to_string()
+                "按当前主候选计划"
             }
         }
-        RouteDecisionReason::Spill if mode == SmartRouteMode::Shadow => {
-            "原自适应分流已触发；影子智能建议在合格备用候选中选择（未改变实际派发）".to_string()
+        RouteDecisionReason::StickyBackup => {
+            "命中会话缓存粘性：保持在已成交备份候选，避免跨节点冷重算"
         }
-        RouteDecisionReason::Spill => {
-            "原自适应分流已触发；仅在满足样本和收益门槛时切换备用候选".to_string()
+        RouteDecisionReason::CircuitOpen => {
+            "主节点软断路冷却中：优先使用备用候选，主候选保留兜底"
         }
-        RouteDecisionReason::Failover => {
-            "靠前候选不可用，计划故障转移到后续合格候选".to_string()
+        RouteDecisionReason::ConcurrencyOverflow => {
+            "主节点在途并发达到软上限：主动溢出到备用候选（未打开断路器）"
         }
-        RouteDecisionReason::Recovery => {
-            "主候选已从降级恢复，按主候选计划".to_string()
+        RouteDecisionReason::HalfOpenTrial => {
+            "主节点冷却结束：本流式请求作为单并发试水，验证恢复"
         }
+        RouteDecisionReason::FirstTokenEscape => {
+            "流式首帧超时：已在首 token 前逃生切换下一候选"
+        }
+        RouteDecisionReason::Failover => "靠前候选不可用，计划故障转移到后续合格候选",
+        RouteDecisionReason::Recovery => "主候选已恢复，按主候选计划",
         RouteDecisionReason::Unavailable => {
-            "没有可计划的候选（失效、冷却、协议不支持或锁定）".to_string()
+            "没有可计划的候选（失效、冷却、协议不支持或锁定）"
         }
-        RouteDecisionReason::NoSample => {
-            if let Some(target) = smart_target {
-                format!("原自适应分流已触发；智能候选 #{target} 无可用覆盖，回退原分流计划")
-            } else {
-                "原自适应分流已触发，但合格备用候选缺少新鲜性能样本".to_string()
-            }
-        }
+    };
+    if mode == SmartRouteMode::Shadow {
+        format!("{base}；影子模式：仅供观察，不改派发")
+    } else {
+        base.to_string()
     }
 }
 
@@ -819,53 +805,6 @@ fn missing_keys(performance: &PerfFreshView, history: &CandidateHistory) -> Vec<
     missing
 }
 
-fn candidate_score(
-    performance: PerfFreshView,
-    history: CandidateHistory,
-    in_flight: u32,
-    session_match: bool,
-    cache_match: bool,
-    seed: u64,
-    candidate_index: usize,
-    account_id: i64,
-) -> f64 {
-    let ttft = performance
-        .ttft_ms
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(DEFAULT_TTFT_MS);
-    let decode = performance
-        .tokens_per_sec
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|tps| OUTPUT_TOKENS_ESTIMATE / tps * 1000.0)
-        .unwrap_or(DEFAULT_DECODE_MS);
-    let mut cost = ttft + decode;
-
-    let success_rate = history
-        .success_rate
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(0.0, 1.0))
-        .unwrap_or(1.0);
-    cost *= 1.0 + (1.0 - success_rate) * SUCCESS_PENALTY_SCALE;
-
-    let inflight_mult = 1.0 + (in_flight.min(8) as f64) * INFLIGHT_PENALTY_STEP;
-    cost *= inflight_mult;
-
-    let mut bonus = 0.0;
-    if session_match {
-        bonus += SESSION_BONUS;
-    }
-    if cache_match {
-        bonus += CACHE_BONUS;
-    }
-    cost *= 1.0 - bonus.min(0.30);
-
-    let jitter_input = seed
-        ^ ((candidate_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        ^ ((account_id as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
-    let jitter = (mix64(jitter_input) as f64 / u64::MAX as f64) * JITTER_FRACTION;
-    cost * (1.0 + jitter)
-}
-
 static GLOBAL: LazyLock<Arc<Mutex<SmartRouteRegistry>>> =
     LazyLock::new(|| Arc::new(Mutex::new(SmartRouteRegistry::new())));
 
@@ -880,6 +819,25 @@ pub fn snapshot_decisions() -> Vec<RouteDecision> {
     let mut out: Vec<RouteDecision> = registry.decisions.values().cloned().collect();
     out.sort_by(|a, b| a.alias.cmp(&b.alias));
     out
+}
+
+/// Record a first-frame escape on the latest route decision so the dashboard
+/// can surface `first_token_escape` immediately.
+pub fn note_first_token_escape(
+    alias: &str,
+    failed_candidate: usize,
+    next_candidate: Option<usize>,
+    elapsed_ms: u64,
+    budget_ms: u64,
+) {
+    let mut registry = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    registry.note_first_token_escape(
+        alias,
+        failed_candidate,
+        next_candidate,
+        elapsed_ms,
+        budget_ms,
+    );
 }
 
 pub fn invalidate_alias(alias: &str) {
@@ -908,12 +866,19 @@ impl InFlightGuard {
         account_id: i64,
         model: &str,
     ) -> Self {
-        let key = InFlightKey { account_id, model_hash: model_hash(model) };
+        let key = InFlightKey {
+            account_id,
+            model_hash: model_hash(model),
+        };
         let armed = {
             let mut state = registry.lock().unwrap_or_else(|e| e.into_inner());
             state.acquire_inflight_key(key)
         };
-        Self { registry, key, armed }
+        Self {
+            registry,
+            key,
+            armed,
+        }
     }
 
     pub fn is_tracked(&self) -> bool {
@@ -938,707 +903,308 @@ pub fn begin_in_flight(account_id: i64, model: &str) -> InFlightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_affinity::SessionPinRecord;
 
-    fn candidate(account_id: i64, model: &str) -> RouteCandidate<'_> {
-        RouteCandidate {
-            account_id,
-            account_alias: Some("acc"),
-            model,
-            stale_source: false,
-        }
-    }
-
-    fn perf(ttft: f64, tps: f64) -> PerfFreshView {
-        PerfFreshView { ttft_ms: Some(ttft), tokens_per_sec: Some(tps), complete_samples: 5, samples: 5 }
-    }
-
-    fn healthy_signals(ttft: f64, tps: f64) -> CandidateSignals {
-        CandidateSignals {
-            performance: perf(ttft, tps),
-            history: CandidateHistory {
-                last_status: Some(true),
-                attempts: 5,
-                successes: 5,
-                success_rate: Some(1.0),
+    fn candidates<'a>() -> Vec<RouteCandidate<'a>> {
+        vec![
+            RouteCandidate {
+                account_id: 1,
+                account_alias: Some("primary"),
+                model: "m0",
+                stale_source: false,
             },
-            availability: CandidateAvailability::default(),
-        }
+            RouteCandidate {
+                account_id: 2,
+                account_alias: Some("b1"),
+                model: "m1",
+                stale_source: false,
+            },
+            RouteCandidate {
+                account_id: 3,
+                account_alias: Some("b2"),
+                model: "m2",
+                stale_source: false,
+            },
+        ]
     }
 
-    #[test]
-    fn env_mode_is_shadow_by_default_and_live_only_on_explicit_values() {
-        assert_eq!(mode_from_value(None), SmartRouteMode::Shadow);
-        for raw in ["", "shadow", "0", "false", "off", "no", "anything"] {
-            assert_eq!(mode_from_value(Some(raw)), SmartRouteMode::Shadow, "{raw}");
-        }
-        for raw in ["live", "LIVE", " 1 ", "true", "true", "on"] {
-            assert_eq!(mode_from_value(Some(raw)), SmartRouteMode::Live, "{raw}");
-        }
+    fn signals(len: usize) -> Vec<CandidateSignals> {
+        vec![CandidateSignals::default(); len]
     }
 
-    #[test]
-    fn shadow_never_overrides_and_exposes_observation_only_suggestion() {
-        let mut registry = SmartRouteRegistry::new();
-        let candidates = [candidate(1, "m0"), candidate(2, "m1"), candidate(3, "m2")];
-        let signals = [
-            healthy_signals(200.0, 100.0),
-            healthy_signals(300.0, 90.0),
-            healthy_signals(100.0, 200.0),
-        ];
-        let plan = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Shadow,
-            active: 0,
+    fn plan(
+        registry: &mut SmartRouteRegistry,
+        circuit: &mut PrimaryCircuit,
+        active: usize,
+        mode: SmartRouteMode,
+        adaptive_enabled: bool,
+        now: Instant,
+        pin: Option<SessionPinRecord>,
+        streaming: bool,
+    ) -> RoutePlan {
+        let now = now;
+        let c = candidates();
+        let s = signals(c.len());
+        let len = c.len();
+        let _ = len;
+        let now_seed = 7;
+        registry.plan(RoutePlanInput {
+            alias: "G",
+            strategy: if adaptive_enabled {
+                RouteStrategy::Adaptive
+            } else {
+                RouteStrategy::Fallback
+            },
+            mode,
+            active,
             locked: false,
             recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::none(),
-            observed_at: 10,
-            now: Instant::now(),
-        });
-        assert_eq!(plan.live_target, None, "shadow must not change dispatch");
-        assert_eq!(plan.smart_target, Some(2));
-        assert_eq!(plan.shadow_target, Some(2));
-        assert_eq!(plan.original_plan_target, Some(1));
-        assert_eq!(plan.planned_target, Some(1), "actual plan stays original spill target");
-        assert_ne!(plan.original_plan_target, plan.shadow_target, "test covers divergent suggestion");
-        assert_eq!(plan.decision.selected_index, Some(2), "shadow selection is the suggestion");
-        assert_eq!(plan.decision.planned_index, Some(1), "planned index exposes original dispatch target");
-        assert_eq!(plan.decision.mode, SmartRouteMode::Shadow);
-        assert_eq!(plan.decision.reason, RouteDecisionReason::Spill);
-        let shadow: Vec<_> = plan
-            .decision
-            .candidates
-            .iter()
-            .filter(|c| c.shadow == Some(true))
-            .collect();
-        assert_eq!(shadow.len(), 1);
-        assert_eq!(shadow[0].index, 2);
-        assert!(shadow[0].selected);
-        assert!(plan.decision.candidates.iter().all(|c| !c.selected || c.index == 2));
+            streaming,
+            adaptive_enabled,
+            est_prompt_tokens: 60_000,
+            pin,
+            primary_warm: false,
+            primary_inflight: 0,
+            candidates: &c,
+            signals: &s,
+            hints: RequestHints::new(None, None, now_seed),
+            observed_at: 1,
+            now,
+            circuit,
+        })
     }
 
     #[test]
-    fn gain_gate_requires_absolute_savings_and_samples_on_both_sides() {
-        let mut signals = [healthy_signals(500., 1024.), healthy_signals(300., 1024.)];
-        assert_eq!(compare_backup(&signals, 0, Some(1)), (SwitchGate::LowGain, Some(200.)));
-        signals[1].performance.ttft_ms = Some(250.);
-        assert_eq!(compare_backup(&signals, 0, Some(1)), (SwitchGate::Qualified, Some(250.)));
-        assert_eq!(compare_backup(&signals, 0, Some(0)), (SwitchGate::SameTarget, Some(0.)));
-        signals[0].performance.complete_samples = 4;
-        assert_eq!(compare_backup(&signals, 0, Some(1)), (SwitchGate::InsufficientSamples, None));
+    fn unset_mode_defaults_live_and_explicit_shadow_degrades() {
+        assert_eq!(mode_from_value(None), SmartRouteMode::Live);
+        assert_eq!(mode_from_value(Some("live")), SmartRouteMode::Live);
+        assert_eq!(mode_from_value(Some("1")), SmartRouteMode::Live);
+        assert_eq!(mode_from_value(Some("true")), SmartRouteMode::Live);
+        assert_eq!(mode_from_value(Some("shadow")), SmartRouteMode::Shadow);
+        assert_eq!(mode_from_value(Some("off")), SmartRouteMode::Shadow);
     }
 
     #[test]
-    fn replay_shadow_then_live_with_sample_and_gain_gates() {
+    fn adaptive_live_returns_primary_then_backups_and_shadow_keeps_base_order() {
+        let now = Instant::now();
+        let mut circuit = PrimaryCircuit::new(now);
         let mut registry = SmartRouteRegistry::new();
-        let candidates = [candidate(1, "main"), candidate(2, "backup"), candidate(3, "fast")];
-        let mut replay = |alias: &str, mode, n, gain, spill: bool| {
-            let mut signals = [healthy_signals(300., 30.), healthy_signals(2500., 1024.),
-                               healthy_signals(2500. - gain, 1024.)];
-            signals[2].performance.complete_samples = n;
-            registry.plan(RoutePlanInput {
-                alias, strategy: RouteStrategy::Adaptive, mode, active: 0, locked: false,
-                recovery: false, spill_triggered: spill, original_target: spill.then_some(1),
-                candidates: &candidates, signals: &signals, hints: RequestHints::none(),
-                observed_at: 1, now: Instant::now(),
-            })
+        let live = plan(
+            &mut registry,
+            &mut circuit,
+            0,
+            SmartRouteMode::Live,
+            true,
+            now,
+            None,
+            true,
+        );
+        assert_eq!(live.decision.reason, RouteDecisionReason::Primary);
+        assert_eq!(live.order, vec![0, 1, 2]);
+        assert_eq!(live.planned_target, Some(0));
+
+        let shadow = plan(
+            &mut registry,
+            &mut circuit,
+            0,
+            SmartRouteMode::Shadow,
+            true,
+            now,
+            None,
+            true,
+        );
+        assert_eq!(shadow.order, vec![0, 1, 2]);
+        assert_eq!(shadow.decision.selected_index, Some(0));
+    }
+
+    #[test]
+    fn adaptive_live_orders_sticky_backup_first_with_active_tail() {
+        let now = Instant::now();
+        let mut circuit = PrimaryCircuit::new(now);
+        let mut registry = SmartRouteRegistry::new();
+        let pin = SessionPinRecord {
+            account_id: 3,
+            model_hash: hash_hint(b"m2"),
+            last_hit_at: now - Duration::from_secs(60),
+            est_tokens: 80_000,
         };
-        use SmartRouteMode::{Shadow, Live};
-        for (n, gain) in [(4, 1200.), (5, 280.), (5, 300.)] {
-            assert_eq!(replay("a", Shadow, n, gain, true).planned_target, Some(1));
-        }
-        assert_eq!(replay("b", Shadow, 5, 300., true).decision.shadow_stats.unwrap().spills, 1);
-        let stats = replay("a", Shadow, 5, 300., false).decision.shadow_stats.unwrap();
-        assert_eq!((stats.spills, stats.compared, stats.different, stats.qualified, stats.estimated_saved_ms),
-                   (3, 2, 3, 1, 300));
-        assert_eq!(replay("a", Live, 4, 1200., true).live_target, None);
-        assert_eq!(replay("a", Live, 5, 280., true).live_target, None);
-        let live = replay("a", Live, 5, 300., true);
-        assert_eq!(live.live_target, Some(2));
-        assert_eq!(live.decision.shadow_stats, Some(stats));
-        registry.invalidate_alias("a");
-        assert!(registry.decision_for("a").is_none());
+        let lp = plan(
+            &mut registry,
+            &mut circuit,
+            0,
+            SmartRouteMode::Live,
+            true,
+            now,
+            Some(pin),
+            true,
+        );
+        assert_eq!(lp.decision.reason, RouteDecisionReason::StickyBackup);
+        assert_eq!(lp.order[0], 2);
+        assert_eq!(*lp.order.last().unwrap(), 0);
+        assert_eq!(lp.planned_target, Some(2));
     }
 
     #[test]
-    fn live_applies_only_when_spill_triggered() {
-        let candidates = [candidate(1, "m0"), candidate(2, "m1"), candidate(3, "m2")];
-        let signals = [
-            healthy_signals(200.0, 100.0),
-            healthy_signals(300.0, 90.0),
-            healthy_signals(100.0, 200.0),
-        ];
+    fn shadow_mode_suggests_without_changing_order_or_selected_dispatch() {
+        let now = Instant::now();
+        let mut circuit = PrimaryCircuit::new(now);
         let mut registry = SmartRouteRegistry::new();
-        let no_spill = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
+        circuit.open_from_closed(now);
+        let sp = plan(
+            &mut registry,
+            &mut circuit,
+            0,
+            SmartRouteMode::Shadow,
+            true,
+            now,
+            None,
+            true,
+        );
+        // Observation-only suggestion puts a backup first, but actual order stays base.
+        assert_eq!(sp.decision.reason, RouteDecisionReason::CircuitOpen);
+        assert_eq!(sp.order, vec![0, 1, 2]);
+        assert_eq!(sp.planned_target, Some(0));
+        assert_ne!(sp.shadow_target, Some(0));
+        assert_eq!(sp.selected_index, sp.shadow_target);
+    }
+
+    #[test]
+    fn half_open_trial_token_only_returned_in_live_mode() {
+        let now = Instant::now();
+        let mut circuit = PrimaryCircuit::new(now);
+        circuit.open_from_closed(now);
+        let later = now + Duration::from_secs(91);
+        let mut registry = SmartRouteRegistry::new();
+        let live = plan(
+            &mut registry,
+            &mut circuit,
+            0,
+            SmartRouteMode::Live,
+            true,
+            later,
+            None,
+            true,
+        );
+        assert_eq!(live.decision.reason, RouteDecisionReason::HalfOpenTrial);
+        assert!(live.trial.is_some());
+        assert_eq!(live.order[0], 0);
+        assert_eq!(live.primary_state, CircuitState::HalfOpen);
+
+        let mut circuit2 = PrimaryCircuit::new(now);
+        circuit2.open_from_closed(now);
+        let shadow = plan(
+            &mut registry,
+            &mut circuit2,
+            0,
+            SmartRouteMode::Shadow,
+            true,
+            later,
+            None,
+            true,
+        );
+        assert!(shadow.trial.is_none());
+        // Shadow must not acquire/consume the live trial lease.
+        assert_eq!(circuit2.state_at(later), CircuitState::Open);
+    }
+
+    #[test]
+    fn hard_failure_active_moves_plan_to_failover_without_adaptive() {
+        let now = Instant::now();
+        let mut circuit = PrimaryCircuit::new(now);
+        let mut registry = SmartRouteRegistry::new();
+        let c = candidates();
+        let mut s = signals(3);
+        s[1].availability.cooling_down = true;
+        let lp = registry.plan(RoutePlanInput {
+            alias: "G",
+            strategy: RouteStrategy::Fallback,
             mode: SmartRouteMode::Live,
-            active: 0,
+            active: 1,
             locked: false,
             recovery: false,
-            spill_triggered: false,
-            original_target: None,
-            candidates: &candidates,
-            signals: &signals,
+            streaming: false,
+            adaptive_enabled: false,
+            est_prompt_tokens: 1000,
+            pin: None,
+            primary_warm: false,
+            primary_inflight: 0,
+            candidates: &c,
+            signals: &s,
             hints: RequestHints::none(),
             observed_at: 1,
-            now: Instant::now(),
+            now,
+            circuit: &mut circuit,
         });
-        assert_eq!(no_spill.live_target, None);
-        assert_eq!(no_spill.decision.selected_index, Some(0));
-        assert_eq!(no_spill.decision.reason, RouteDecisionReason::Primary);
-
-        let spill = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::none(),
-            observed_at: 2,
-            now: Instant::now(),
-        });
-        assert_eq!(spill.live_target, Some(2));
-        assert_eq!(spill.original_plan_target, Some(1));
-        assert_eq!(spill.planned_target, Some(2));
-        assert_eq!(spill.decision.selected_index, Some(2));
-        assert_eq!(spill.decision.planned_index, Some(2));
-        assert_eq!(spill.decision.reason, RouteDecisionReason::Spill);
-        assert!(spill.decision.candidates.iter().all(|c| !c.selected || c.index == 2));
+        assert_eq!(lp.decision.reason, RouteDecisionReason::Failover);
+        assert_eq!(lp.planned_target, Some(2));
+        assert_eq!(lp.order, vec![1, 2]);
     }
 
     #[test]
-    fn live_is_disabled_when_locked_and_never_mutates_active() {
-        let candidates = [candidate(1, "m0"), candidate(2, "m1"), candidate(3, "m2")];
-        let signals = [
-            healthy_signals(400.0, 50.0),
-            healthy_signals(300.0, 90.0),
-            healthy_signals(100.0, 200.0),
-        ];
+    fn locked_route_keeps_only_active_and_never_uses_circuit() {
+        let now = Instant::now();
+        let mut circuit = PrimaryCircuit::new(now);
+        circuit.open_from_closed(now);
         let mut registry = SmartRouteRegistry::new();
-        let plan = registry.plan(RoutePlanInput {
-            alias: "a",
+        let c = candidates();
+        let s = signals(3);
+        let lp = registry.plan(RoutePlanInput {
+            alias: "G",
             strategy: RouteStrategy::Adaptive,
             mode: SmartRouteMode::Live,
             active: 0,
             locked: true,
             recovery: false,
-            spill_triggered: true,
-            original_target: Some(2),
-            candidates: &candidates,
-            signals: &signals,
+            streaming: true,
+            adaptive_enabled: true,
+            est_prompt_tokens: 100_000,
+            pin: None,
+            primary_warm: false,
+            primary_inflight: 9,
+            candidates: &c,
+            signals: &s,
             hints: RequestHints::none(),
-            observed_at: 3,
-            now: Instant::now(),
+            observed_at: 1,
+            now,
+            circuit: &mut circuit,
         });
-        assert_eq!(plan.live_target, None);
-        assert_eq!(plan.smart_target, None);
-        assert_eq!(plan.decision.selected_index, Some(0));
-        assert_eq!(plan.decision.active_index, Some(0));
+        assert_eq!(lp.order, vec![0]);
+        assert_eq!(lp.decision.reason, RouteDecisionReason::Primary);
+        assert!(lp.trial.is_none());
     }
 
     #[test]
-    fn stale_failed_cooling_and_protocol_rejected_candidates_are_excluded() {
-        let stale = RouteCandidate { stale_source: true, ..candidate(2, "m1") };
-        let candidates = [
-            candidate(1, "m0"),
-            stale,
-            candidate(3, "m2"),
-            candidate(4, "m3"),
-            candidate(5, "m4"),
-            candidate(6, "m5"),
-        ];
-        let signals = [
-            healthy_signals(500.0, 40.0),
-            healthy_signals(1.0, 10_000.0),
-            CandidateSignals {
-                performance: perf(1.0, 10_000.0),
-                history: CandidateHistory {
-                    last_status: Some(false),
-                    attempts: 4,
-                    successes: 0,
-                    success_rate: Some(0.0),
-                },
-                availability: CandidateAvailability::default(),
-            },
-            CandidateSignals {
-                performance: perf(1.0, 10_000.0),
-                history: CandidateHistory::default(),
-                availability: CandidateAvailability { cooling_down: true, protocol_ok: true },
-            },
-            CandidateSignals {
-                performance: perf(1.0, 10_000.0),
-                history: CandidateHistory::default(),
-                availability: CandidateAvailability { cooling_down: false, protocol_ok: false },
-            },
-            healthy_signals(250.0, 100.0),
-        ];
-        let mut registry = SmartRouteRegistry::new();
-        let plan = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::none(),
-            observed_at: 4,
-            now: Instant::now(),
-        });
-        assert_eq!(plan.smart_target, Some(5));
-        // The stale original is ineligible; do not bypass normal failover
-        // to chase a slower backup.
-        assert_eq!(plan.decision.gate, Some(SwitchGate::LowGain));
-        assert_eq!(plan.live_target, None);
-        assert_eq!(plan.decision.selected_index, Some(0));
-    }
-
-    #[test]
-    fn no_fresh_sample_reports_no_sample_and_keeps_original_plan() {
-        let candidates = [candidate(1, "m0"), candidate(2, "m1"), candidate(3, "m2")];
-        let signals = [
-            healthy_signals(200.0, 100.0),
-            CandidateSignals::default(),
-            CandidateSignals {
-                performance: PerfFreshView::default(),
-                history: CandidateHistory {
-                    last_status: Some(true),
-                    attempts: 2,
-                    successes: 2,
-                    success_rate: Some(1.0),
-                },
-                availability: CandidateAvailability::default(),
-            },
-        ];
-        let mut registry = SmartRouteRegistry::new();
-        let plan = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::none(),
-            observed_at: 5,
-            now: Instant::now(),
-        });
-        assert_eq!(plan.smart_target, None);
-        assert_eq!(plan.live_target, None);
-        assert_eq!(plan.decision.reason, RouteDecisionReason::NoSample);
-        assert_eq!(plan.decision.selected_index, Some(1));
-        assert!(plan.decision.missing_samples.contains(&"ttft_ms".to_string()));
-        assert!(plan.decision.missing_samples.contains(&"tokens_per_sec".to_string()));
-    }
-
-    #[test]
-    fn all_unavailable_route_has_unavailable_reason_and_no_selected() {
-        let candidates = [candidate(1, "m0"), candidate(2, "m1")];
-        let signals = [
-            CandidateSignals {
-                performance: perf(100.0, 100.0),
-                history: CandidateHistory::default(),
-                availability: CandidateAvailability { cooling_down: true, protocol_ok: true },
-            },
-            CandidateSignals {
-                performance: perf(100.0, 100.0),
-                history: CandidateHistory::default(),
-                availability: CandidateAvailability { cooling_down: false, protocol_ok: false },
-            },
-        ];
-        let mut registry = SmartRouteRegistry::new();
-        let plan = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Fallback,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: false,
-            original_target: None,
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::none(),
-            observed_at: 6,
-            now: Instant::now(),
-        });
-        assert_eq!(plan.decision.reason, RouteDecisionReason::Unavailable);
-        assert_eq!(plan.decision.selected_index, None);
-        assert_eq!(plan.decision.active_index, Some(0));
-    }
-
-    #[test]
-    fn session_and_cache_affinity_favor_previous_candidate_within_staleness_bounds() {
-        let candidates = [candidate(1, "m0"), candidate(2, "m1"), candidate(3, "m2")];
-        // First establish affinity with a clear win, then test a near tie.
-        let signals = [
-            healthy_signals(500.0, 40.0),
-            healthy_signals(245.0, 100.0),
-            healthy_signals(240.0, 150.0),
-        ];
-        let hints = RequestHints::new(Some(77), Some(88), 9);
-        let mut registry = SmartRouteRegistry::new();
-        let first = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &signals,
-            hints,
-            observed_at: 7,
-            now: Instant::now(),
-        });
-        assert_eq!(first.smart_target, Some(2));
-        assert_eq!(registry.session_affinity_count(), 1);
-        assert_eq!(registry.cache_affinity_count(), 1);
-
+    fn first_token_escape_updates_latest_decision_and_invalidation_clears() {
         let now = Instant::now();
-        let mut sticky_signals = signals;
-        sticky_signals[2] = healthy_signals(265.0, 95.0);
-        let second = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &sticky_signals,
-            hints,
-            observed_at: 8,
-            now: now + Duration::from_secs(1),
-        });
-        assert_eq!(second.smart_target, Some(2), "affinity sticks within a near tie");
-        assert_eq!(second.decision.gate, Some(SwitchGate::LowGain));
-        assert_eq!(second.decision.selected_index, Some(1), "affinity cannot override the gain gate");
-
-        // Expired affinity no longer affects scoring.
-        let expired = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &sticky_signals,
-            hints,
-            observed_at: 9,
-            now: now + AFFINITY_TTL + Duration::from_secs(2),
-        });
-        assert_eq!(expired.smart_target, Some(1), "without affinity candidate 1 is faster");
+        let mut circuit = PrimaryCircuit::new(now);
+        let mut registry = SmartRouteRegistry::new();
+        let _ = plan(
+            &mut registry,
+            &mut circuit,
+            0,
+            SmartRouteMode::Live,
+            true,
+            now,
+            None,
+            true,
+        );
+        registry.note_first_token_escape("G", 0, Some(1), 15_100, 15_000);
+        let d = registry.decision_for("G").unwrap();
+        assert_eq!(d.reason, RouteDecisionReason::FirstTokenEscape);
+        assert!(d.reason_text.contains("候选 #0"));
+        registry.invalidate_alias("G");
+        assert!(registry.decision_for("G").is_none());
     }
 
     #[test]
-    fn request_buckets_and_jitter_spread_near_ties_deterministically() {
-        let candidates = [candidate(1, "m0"), candidate(2, "m1"), candidate(3, "m2")];
-        let signals = [
-            healthy_signals(200.0, 100.0),
-            healthy_signals(200.5, 99.9),
-            healthy_signals(200.8, 99.8),
-        ];
-        let make = |seed: u64| {
-            let mut registry = SmartRouteRegistry::new();
-            let plan = registry.plan(RoutePlanInput {
-                alias: "a",
-                strategy: RouteStrategy::Adaptive,
-                mode: SmartRouteMode::Live,
-                active: 0,
-                locked: false,
-                recovery: false,
-                spill_triggered: true,
-                original_target: Some(1),
-                candidates: &candidates,
-                signals: &signals,
-                hints: RequestHints::new(None, None, seed),
-                observed_at: 10,
-                now: Instant::now(),
-            });
-            plan.smart_target.unwrap()
-        };
-        let first = make(123);
-        let same = make(123);
-        assert_eq!(first, same, "same request seed is deterministic");
-        let mut picked = std::collections::BTreeSet::new();
-        for seed in 0..64 {
-            picked.insert(make(seed));
-        }
-        assert!(picked.len() > 1, "buckets should spread near-ties, got {picked:?}");
-        assert_eq!(RequestHints::new(None, None, 5).bucket, RequestHints::new(None, None, 5).bucket);
-    }
-
-    #[test]
-    fn concurrency_is_bounded_and_penalizes_in_flight_candidates() {
+    fn in_flight_guard_counts_and_releases_per_node() {
         let registry = Arc::new(Mutex::new(SmartRouteRegistry::new()));
-        let mut guards = Vec::new();
-        for _ in 0..4 {
-            guards.push(InFlightGuard::acquire(registry.clone(), 2, "m1"));
-        }
-        assert_eq!(registry.lock().unwrap().in_flight_count(2, "m1"), 4);
-        // In-flight pressure makes candidate 2 less attractive than its raw
-        // metrics suggest.
-        let candidates = [candidate(1, "m0"), candidate(2, "m1"), candidate(3, "m2")];
-        let signals = [
-            healthy_signals(500.0, 50.0),
-            healthy_signals(300.0, 100.0),
-            healthy_signals(360.0, 95.0),
-        ];
-        let plan = registry.lock().unwrap().plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::none(),
-            observed_at: 11,
-            now: Instant::now(),
-        });
-        assert_eq!(plan.smart_target, Some(2));
-        assert_eq!(registry.lock().unwrap().in_flight_count(2, "m1"), 4);
-        guards.pop();
-        assert_eq!(registry.lock().unwrap().in_flight_count(2, "m1"), 3);
-        drop(guards);
-        assert_eq!(registry.lock().unwrap().in_flight_count(2, "m1"), 0);
-        assert_eq!(registry.lock().unwrap().in_flight_key_count(), 0);
-    }
-
-    #[test]
-    fn all_state_bounds_hold_under_overflow() {
-        let mut registry = SmartRouteRegistry::new();
-        let candidates = [candidate(1, "m0"), candidate(2, "m1")];
-        let signals = [healthy_signals(200.0, 100.0), healthy_signals(150.0, 120.0)];
-        for i in 0..(MAX_DECISION_ROUTES + 32) {
-            let alias = format!("alias-{i}");
-            registry.plan(RoutePlanInput {
-                alias: &alias,
-                strategy: RouteStrategy::Fallback,
-                mode: SmartRouteMode::Live,
-                active: 0,
-                locked: false,
-                recovery: false,
-                spill_triggered: true,
-                original_target: Some(1),
-                candidates: &candidates,
-                signals: &signals,
-                hints: RequestHints::new(Some(i as u64 + 1), Some(i as u64 + 1001), i as u64),
-                observed_at: i as i64,
-                now: Instant::now(),
-            });
-        }
-        assert_eq!(registry.decision_count(), MAX_DECISION_ROUTES);
-        assert!(registry.session_affinity_count() <= MAX_AFFINITY_ENTRIES);
-        assert!(registry.cache_affinity_count() <= MAX_AFFINITY_ENTRIES);
-
-        // Same alias with new session hashes cannot grow affinity beyond bound.
-        for i in 0..(MAX_AFFINITY_ENTRIES + 50) {
-            registry.plan(RoutePlanInput {
-                alias: "single-alias",
-                strategy: RouteStrategy::Fallback,
-                mode: SmartRouteMode::Live,
-                active: 0,
-                locked: false,
-                recovery: false,
-                spill_triggered: true,
-                original_target: Some(1),
-                candidates: &candidates,
-                signals: &signals,
-                hints: RequestHints::new(Some(i as u64 + 1), Some(i as u64 + 5001), i as u64),
-                observed_at: 1000 + i as i64,
-                now: Instant::now(),
-            });
-        }
-        assert!(registry.session_affinity_count() <= MAX_AFFINITY_ENTRIES);
-        assert!(registry.cache_affinity_count() <= MAX_AFFINITY_ENTRIES);
-
-        let guard_registry = Arc::new(Mutex::new(SmartRouteRegistry::new()));
-        let mut guards = Vec::new();
-        for i in 0..(MAX_INFLIGHT_KEYS + 25) {
-            guards.push(InFlightGuard::acquire(
-                guard_registry.clone(),
-                1,
-                &format!("model-{i}"),
-            ));
-        }
-        let state = guard_registry.lock().unwrap();
-        assert_eq!(state.in_flight_key_count(), MAX_INFLIGHT_KEYS);
-    }
-
-    #[test]
-    fn decision_payload_is_capped_and_keeps_selected_candidate() {
-        let mut registry = SmartRouteRegistry::new();
-        let models: Vec<String> = (0..(MAX_DECISION_CANDIDATES + 12))
-            .map(|i| format!("model-{i}"))
-            .collect();
-        let candidates: Vec<RouteCandidate<'_>> = models
-            .iter()
-            .enumerate()
-            .map(|(i, m)| RouteCandidate {
-                account_id: i as i64 + 1,
-                account_alias: None,
-                model: m,
-                stale_source: false,
-            })
-            .collect();
-        let mut signals = vec![healthy_signals(100.0, 100.0); candidates.len()];
-        for signal in &mut signals[1..=MAX_EVALUATED_CANDIDATES] {
-            signal.availability.protocol_ok = false;
-        }
-        let target = candidates.len() - 1;
-        let plan = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(target),
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::none(),
-            observed_at: 12,
-            now: Instant::now(),
-        });
-        assert!(plan.live_target.is_none());
-        assert!(plan.decision.candidates.len() <= MAX_DECISION_CANDIDATES);
-        assert_eq!(plan.decision.selected_index, Some(target));
-        assert_eq!(plan.decision.planned_index, Some(target));
-        assert!(plan
-            .decision
-            .candidates
-            .iter()
-            .any(|c| c.index == target && c.selected));
-    }
-
-    #[test]
-    fn invalidation_clears_old_decision_and_affinity() {
-        let mut registry = SmartRouteRegistry::new();
-        let candidates = [candidate(1, "m0"), candidate(2, "m1")];
-        let signals = [healthy_signals(100.0, 100.0), healthy_signals(90.0, 100.0)];
-        registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Fallback,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::new(Some(4), Some(5), 6),
-            observed_at: 13,
-            now: Instant::now(),
-        });
-        registry.plan(RoutePlanInput {
-            alias: "b",
-            strategy: RouteStrategy::Fallback,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: false,
-            original_target: None,
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::none(),
-            observed_at: 14,
-            now: Instant::now(),
-        });
-        assert!(registry.decision_for("a").is_some());
-        assert!(registry.decision_for("b").is_some());
-        registry.invalidate_alias("a");
-        assert!(registry.decision_for("a").is_none());
-        assert!(registry.decision_for("b").is_some());
-        assert_eq!(registry.session_affinity_count(), 0);
-        assert_eq!(registry.cache_affinity_count(), 0);
-        registry.invalidate_all();
-        assert_eq!(registry.decision_count(), 0);
-        assert!(registry.decision_for("b").is_none());
-    }
-
-    #[test]
-    fn reason_text_and_serialization_contain_no_raw_request_content() {
-        let mut registry = SmartRouteRegistry::new();
-        let candidates = [candidate(1, "m0"), candidate(2, "m1")];
-        let signals = [healthy_signals(100.0, 100.0), healthy_signals(90.0, 100.0)];
-        let secret_session = 0xDEAD_BEEF_u64;
-        let secret_cache = 0xCAFE_BABE_u64;
-        let plan = registry.plan(RoutePlanInput {
-            alias: "a",
-            strategy: RouteStrategy::Adaptive,
-            mode: SmartRouteMode::Live,
-            active: 0,
-            locked: false,
-            recovery: false,
-            spill_triggered: true,
-            original_target: Some(1),
-            candidates: &candidates,
-            signals: &signals,
-            hints: RequestHints::new(Some(secret_session), Some(secret_cache), 42),
-            observed_at: 15,
-            now: Instant::now(),
-        });
-        let json = serde_json::to_string(&plan.decision).unwrap();
-        assert!(!json.contains("raw prompt"));
-        assert!(!json.contains(&secret_session.to_string()));
-        assert!(!json.contains(&secret_cache.to_string()));
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["alias"], "a");
-        assert_eq!(value["strategy"], "adaptive");
-        assert_eq!(value["mode"], "live");
-        assert_eq!(value["reason"], "spill");
-        assert_eq!(value["selected_index"], 1);
-        assert_eq!(value["planned_index"], 1);
-        assert!(value["reason_text"].is_string());
-        assert!(value["missing_samples"].is_array());
-        assert_eq!(value["candidates"][0]["metrics"]["success_rate"], 1.0);
-    }
-
-    #[test]
-    fn history_is_bounded_to_outcome_window() {
-        use crate::aggregate::{AggregateRouter, OUTCOME_WINDOW};
-        let mut router = AggregateRouter::default();
-        for _ in 0..40 {
-            router.note_candidate_failure("a", 1, 2);
-        }
-        router.note_candidate_success("a", 1, 2);
-        let history = router.candidate_history("a", 2);
-        assert_eq!(history[1].attempts as usize, OUTCOME_WINDOW);
-        assert_eq!(history[1].successes, 1);
-        assert!(history[1].success_rate.unwrap() < 0.1);
-        assert_eq!(history[0].attempts, 0);
-        assert_eq!(history[0].success_rate, None);
+        let g1 = InFlightGuard::acquire(registry.clone(), 5, "m");
+        let g2 = InFlightGuard::acquire(registry.clone(), 5, "m");
+        assert_eq!(registry.lock().unwrap().in_flight_count(5, "m"), 2);
+        drop(g1);
+        assert_eq!(registry.lock().unwrap().in_flight_count(5, "m"), 1);
+        drop(g2);
+        assert_eq!(registry.lock().unwrap().in_flight_count(5, "m"), 0);
     }
 }
