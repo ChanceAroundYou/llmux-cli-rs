@@ -826,7 +826,13 @@ impl StreamCapture {
             return None;
         }
         if self.dropped == 0 {
-            return Some(String::from_utf8_lossy(&self.head).into_owned());
+            if self.tail.is_empty() {
+                return Some(String::from_utf8_lossy(&self.head).into_owned());
+            }
+            let mut bytes = Vec::with_capacity(self.len());
+            bytes.extend_from_slice(&self.head);
+            bytes.extend_from_slice(&self.tail);
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
         }
         let mut out = String::with_capacity(self.len() + 48);
         out.push_str(&String::from_utf8_lossy(&self.head));
