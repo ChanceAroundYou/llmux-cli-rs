@@ -497,7 +497,28 @@ export default function Accounts() {
     });
   }, [accounts, accountSearch, accountFilter]);
 
-  const visibleIds = useMemo(() => new Set(filteredAccounts.map(a => a.id)), [filteredAccounts]);
+  const [viewportIds, setViewportIds] = useState<Set<number>>(() => new Set());
+  useEffect(() => {
+    const cards = document.querySelectorAll<HTMLElement>('[data-account-card]');
+    if (typeof IntersectionObserver === 'undefined') {
+      setViewportIds(new Set(filteredAccounts.map(a => a.id)));
+      return;
+    }
+    setViewportIds(new Set());
+    const observer = new IntersectionObserver(changes => {
+      setViewportIds(previous => {
+        const next = new Set(previous);
+        for (const change of changes) {
+          const id = Number((change.target as HTMLElement).dataset.accountCard);
+          if (change.isIntersecting) next.add(id); else next.delete(id);
+        }
+        return next;
+      });
+    });
+    cards.forEach(card => observer.observe(card));
+    return () => observer.disconnect();
+  }, [filteredAccounts, isLoading]);
+  const visibleIds = useMemo(() => new Set(filteredAccounts.filter(a => viewportIds.has(a.id)).map(a => a.id)), [filteredAccounts, viewportIds]);
   useEffect(() => {
     const sync = () => queue.sync(accounts, undefined, document.hidden ? new Set() : visibleIds);
     sync();
@@ -559,6 +580,48 @@ export default function Accounts() {
         </div>
       )}
     </>;
+  }
+
+  function renderAccountFields<T extends typeof formData>(data: T, setData: (value: T) => void,
+    showKey: boolean, setShowKey: React.Dispatch<React.SetStateAction<boolean>>,
+    fixed: FixedCategory | null, editing: boolean) {
+    return <>
+      <div className="space-y-1.5">
+        <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.alias')}</label>
+        <Input type="text" required value={data.alias} disabled={isValidating}
+          onChange={e => setData({ ...data, alias: e.target.value })}
+          placeholder={editing ? undefined : t('accounts.aliasPlaceholder')} />
+      </div>
+      <div className="space-y-1.5">
+        <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.category', 'Account category')}</label>
+        <select value={data.category} disabled={isValidating}
+          onChange={e => setData({ ...data, category: e.target.value as AccountCategory })}
+          className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm">
+          {ACCOUNT_CATEGORIES.map(category => <option key={category} value={category}>{t(`accounts.categoryOptions.${category}`, category)}</option>)}
+        </select>
+      </div>
+      {!fixed && <div className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.apiKey')}</label>
+          {editing && <span className="text-xs text-muted-foreground italic">{t('accounts.leaveBlank')}</span>}
+        </div>
+        <div className="relative">
+          <Input type={showKey ? 'text' : 'password'} required={!editing} value={data.api_key}
+            disabled={isValidating} onChange={e => setData({ ...data, api_key: e.target.value })}
+            placeholder={editing ? t('accounts.leaveBlank') : 'sk-...'} className="font-mono pr-10" />
+          <button type="button" tabIndex={-1} aria-label={showKey ? t('accounts.hideKey') : t('accounts.showKey')}
+            onClick={() => setShowKey(v => !v)} className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground">
+            {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
+          </button>
+        </div>
+      </div>}
+    </>;
+  }
+
+  function renderBalanceFields<T extends typeof formData>(data: T, setData: (value: T) => void) {
+    return <BalanceProviderField value={data.balance_provider} auth={data.balance_auth}
+      onProviderChange={balance_provider => setData({ ...data, balance_provider })}
+      onAuthChange={balance_auth => setData({ ...data, balance_auth })} disabled={isValidating} />;
   }
 
   const form = endpoints(formData, formEnabled);
@@ -718,7 +781,7 @@ export default function Accounts() {
       {!isLoading && filteredAccounts.length > 0 && (
         <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-3">
           {filteredAccounts.map((acc) => (
-            <div key={acc.id} className="p-3 rounded-xl border border-border bg-card hover:bg-muted/30 transition-all group flex flex-col min-w-0">
+            <div key={acc.id} data-account-card={acc.id} className="p-3 rounded-xl border border-border bg-card hover:bg-muted/30 transition-all group flex flex-col min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <h3 className="font-semibold text-sm min-w-0 [overflow-wrap:anywhere]">{acc.alias}</h3>
@@ -769,49 +832,7 @@ export default function Accounts() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.alias')}</label>
-              <Input
-                type="text" required value={formData.alias}
-                disabled={isValidating}
-                onChange={e => setFormData({ ...formData, alias: e.target.value })}
-                placeholder={t('accounts.aliasPlaceholder')}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.category', 'Account category')}</label>
-              <select
-                value={formData.category}
-                disabled={isValidating}
-                onChange={e => setFormData({ ...formData, category: e.target.value as AccountCategory })}
-                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-              >
-                {ACCOUNT_CATEGORIES.map(category => <option key={category} value={category}>{t(`accounts.categoryOptions.${category}`, category)}</option>)}
-              </select>
-            </div>
-            {!form.fixed && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.apiKey')}</label>
-                <div className="relative">
-                  <Input
-                    type={formShowKey ? 'text' : 'password'} required value={formData.api_key}
-                    disabled={isValidating}
-                    onChange={e => setFormData({ ...formData, api_key: e.target.value })}
-                    placeholder="sk-..."
-                    className="font-mono pr-10"
-                  />
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    aria-label={formShowKey ? t('accounts.hideKey') : t('accounts.showKey')}
-                    onClick={() => setFormShowKey(v => !v)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground"
-                  >
-                    {formShowKey ? <EyeOff size={14} /> : <Eye size={14} />}
-                  </button>
-                </div>
-              </div>
-            )}
+            {renderAccountFields(formData, setFormData, formShowKey, setFormShowKey, form.fixed, false)}
 
             {form.fixed && (
               <div className="flex items-center justify-between rounded-md border border-border p-3">
@@ -829,13 +850,7 @@ export default function Accounts() {
 
             {renderEndpoints(formData, formEnabled, setFormData, setFormEnabled, distinctUrls, form)}
 
-            <BalanceProviderField
-              value={formData.balance_provider}
-              auth={formData.balance_auth}
-              onProviderChange={balance_provider => setFormData({ ...formData, balance_provider })}
-              onAuthChange={balance_auth => setFormData({ ...formData, balance_auth })}
-              disabled={isValidating}
-            />
+            {renderBalanceFields(formData, setFormData)}
 
             <div className="pt-4 flex gap-3">
                <Button
@@ -885,51 +900,7 @@ export default function Accounts() {
           )}
 
           <form onSubmit={handleEditSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.alias')}</label>
-              <Input
-                type="text" required value={editData.alias}
-                disabled={isValidating}
-                onChange={e => setEditData({ ...editData, alias: e.target.value })}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.category', 'Account category')}</label>
-              <select
-                value={editData.category}
-                disabled={isValidating}
-                onChange={e => setEditData({ ...editData, category: e.target.value as AccountCategory })}
-                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-              >
-                {ACCOUNT_CATEGORIES.map(category => <option key={category} value={category}>{t(`accounts.categoryOptions.${category}`, category)}</option>)}
-              </select>
-            </div>
-            {!edit.fixed && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-muted-foreground uppercase">API Key</label>
-                  <span className="text-xs text-muted-foreground italic">{t('accounts.leaveBlank')}</span>
-                </div>
-                <div className="relative">
-                  <Input
-                    type={editShowKey ? 'text' : 'password'} value={editData.api_key}
-                    disabled={isValidating}
-                    onChange={e => setEditData({ ...editData, api_key: e.target.value })}
-                    placeholder={t('accounts.leaveBlank')}
-                    className="font-mono pr-10"
-                  />
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    aria-label={editShowKey ? t('accounts.hideKey') : t('accounts.showKey')}
-                    onClick={() => setEditShowKey(v => !v)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground"
-                  >
-                    {editShowKey ? <EyeOff size={14} /> : <Eye size={14} />}
-                  </button>
-                </div>
-              </div>
-            )}
+            {renderAccountFields(editData, setEditData, editShowKey, setEditShowKey, edit.fixed, true)}
 
             {editData.category === 'codex' && (
               <div className="flex items-center justify-between rounded-md border border-border p-3">
@@ -967,13 +938,7 @@ export default function Accounts() {
 
             {renderEndpoints(editData, editEnabled, setEditData, setEditEnabled, editUrlSuggestions, edit)}
 
-            <BalanceProviderField
-              value={editData.balance_provider}
-              auth={editData.balance_auth}
-              onProviderChange={balance_provider => setEditData({ ...editData, balance_provider })}
-              onAuthChange={balance_auth => setEditData({ ...editData, balance_auth })}
-              disabled={isValidating}
-            />
+            {renderBalanceFields(editData, setEditData)}
 
             <div className="pt-4 flex gap-3">
                <Button
