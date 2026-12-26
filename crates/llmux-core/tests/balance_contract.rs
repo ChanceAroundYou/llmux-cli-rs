@@ -1110,3 +1110,21 @@ fn go_preserves_distinct_hour_windows() {
         assert_eq!(w["remaining_percent"], left);
     }
 }
+
+#[test]
+fn explicit_subscription_limits_only_drive_account_quota() {
+    use llmux_core::{balance::*, smart_route::QuotaSignal::{self, *}};
+    use serde_json::json;
+    let signal = |v| QuotaSignal::from_windows(&v, "any", 1);
+    assert_eq!(signal(api123_result(&json!({"subscription":{"daily_limit_usd":2,"daily_usage_usd":2}}))), AccountExhausted);
+    assert_eq!(signal(api123_result(&json!({"subscription":{"weekly_limit_usd":2}}))), Unknown);
+    assert_eq!(signal(bailian_result(&json!({"quota":10,"usage":10}))), AccountExhausted);
+    assert_eq!(signal(bailian_result(&json!({"balance":0}))), Unknown);
+    assert_eq!(signal(oc_parse_subscription(r#"{"rolling":{"usagePercent":100},"weekly":{"usagePercent":30}}"#).unwrap()), AccountExhausted);
+    let cmd = |credits| commandcode_result(&credits, Some(70.0), None, None);
+    assert_eq!(signal(cmd(json!({"credits":{}}))), Unknown);
+    assert_eq!(signal(cmd(json!({"credits":{"monthlyCredits":0}}))), AccountExhausted);
+    let monthly = cmd(json!({"credits":{"monthlyCredits":0},"windowLimits":{"monthly":{"cap":100,"used":70}}}));
+    assert_eq!(monthly["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(signal(monthly), Remaining);
+}

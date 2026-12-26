@@ -1010,6 +1010,7 @@ pub fn api123_result(v: &Value) -> Value {
         remaining: f64,
         reset_ms: Option<u64>,
         exceeded: bool,
+        measured: bool,
     }
     let mut wins: Vec<Win> = Vec::new();
     if let Some(limit) = daily_limit {
@@ -1020,6 +1021,7 @@ pub fn api123_result(v: &Value) -> Value {
             wins.push(Win {
                 label: "每日",
                 remaining,
+                measured: v["subscription"]["daily_usage_usd"].is_number(),
                 reset_ms,
                 exceeded,
             });
@@ -1033,6 +1035,7 @@ pub fn api123_result(v: &Value) -> Value {
                 .map(|ms| ms + 7 * 24 * 3600 * 1000);
             wins.push(Win {
                 label: "本周",
+                measured: v["subscription"]["weekly_usage_usd"].is_number(),
                 remaining,
                 reset_ms,
                 exceeded,
@@ -1048,6 +1051,7 @@ pub fn api123_result(v: &Value) -> Value {
     let mut windows_json: Vec<Value> = Vec::new();
     for w in &wins {
         let mut obj = json!({ "label": w.label, "percent": w.remaining });
+        if w.measured { obj["quota_scope"] = json!("account"); }
         if let Some(ms) = w.reset_ms.or(expires_ms) {
             obj["resets_at"] = json!(ms);
             if w.reset_ms.is_none() { obj["time_kind"] = json!("expiry"); }
@@ -1604,6 +1608,7 @@ pub fn bailian_result(v: &Value) -> Value {
         if q > 0.0 {
             let remaining = ((1.0 - usage / q) * 100.0).clamp(0.0, 100.0);
             let mut w = json!({"label": "本月", "percent": remaining});
+            if v["usage"].is_number() { w["quota_scope"] = json!("account"); }
             if remaining <= 0.5 { w["exceeded"] = json!(true); }
             let summary = format!("本月 {:.0}%", remaining);
             return ok_result("bailian", summary, "Bailian 用量".into(), json!([w]), json!([]));
@@ -1693,37 +1698,20 @@ pub fn commandcode_result(
     struct Win { label: &'static str, remaining: f64, reset_ms: Option<u64>, exceeded: bool }
     let mut wins: Vec<Win> = Vec::new();
     if let Some(wl) = credits.get("windowLimits").or_else(|| c.get("windowLimits")) {
-        for (key, label) in [("fiveHour", "5小时"), ("weekly", "本周")] {
+        for (key, label) in [("fiveHour", "5小时"), ("weekly", "本周"), ("monthly", "本月")] {
             let Some(w) = wl.get(key) else { continue };
-            let cap = w.get("cap").and_then(Value::as_f64).unwrap_or(0.0);
-            if cap <= 0.0 { continue; }
-            let used = w.get("used").and_then(Value::as_f64).unwrap_or(0.0);
-            let exceeded = w.get("exceeded").and_then(Value::as_bool).unwrap_or(false);
-            let remaining = if exceeded { 0.0 } else { ((cap - used) / cap * 100.0).clamp(0.0, 100.0) };
-            let reset_ms = w.get("resetAt").and_then(Value::as_u64).filter(|v| *v > 0)
-                .or_else(|| w.get("resetAt").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()));
+            let Some(cap) = w["cap"].as_f64().filter(|v| *v > 0.0) else { continue };
+            let exceeded = w["exceeded"].as_bool().unwrap_or(false);
+            let remaining = if exceeded { 0.0 } else if let Some(used) = w["used"].as_f64() {
+                ((cap - used) / cap * 100.0).clamp(0.0, 100.0)
+            } else { continue };
+            let reset_ms = w["resetAt"].as_u64().or_else(|| w["resetAt"].as_str()?.parse().ok()).filter(|v| *v > 0);
             wins.push(Win { label, remaining, reset_ms, exceeded });
         }
-        // 本月：若上游提供 monthly 窗口则纳入（同口径）
-        for (key, label) in [("monthly", "本月")] {
-            if let Some(w) = wl.get(key) {
-                let cap = w.get("cap").and_then(Value::as_f64).unwrap_or(0.0);
-                if cap > 0.0 {
-                    let used = w.get("used").and_then(Value::as_f64).unwrap_or(0.0);
-                    let exceeded = w.get("exceeded").and_then(Value::as_bool).unwrap_or(false);
-                    let remaining = if exceeded { 0.0 } else { ((cap - used) / cap * 100.0).clamp(0.0, 100.0) };
-                    let reset_ms = w.get("resetAt").and_then(Value::as_u64).filter(|v| *v > 0);
-                    wins.push(Win { label, remaining, reset_ms, exceeded });
-                }
-            }
-        }
     }
-
-    // 本月窗口：credits.monthlyCredits 是「本月剩余额度($)」；总额按 planId 查目录（goat=70），
-    // remaining% = 剩余/总额，resets_at = 账期结束（currentPeriodEnd）。计划未知则不捏造百分比。
-    if let Some(total) = plan_total {
-        if total > 0.0 {
-            let rem = c.get("monthlyCredits").and_then(Value::as_f64).unwrap_or(0.0);
+    // A reported monthly window takes precedence over the plan catalog estimate.
+    if !wins.iter().any(|w| w.label == "本月") {
+        if let (Some(total), Some(rem)) = (plan_total.filter(|v| *v > 0.0), c["monthlyCredits"].as_f64()) {
             let remaining = (rem / total * 100.0).clamp(0.0, 100.0);
             wins.push(Win { label: "本月", remaining, reset_ms: None, exceeded: false });
         }
@@ -1735,6 +1723,7 @@ pub fn commandcode_result(
     let mut windows_json: Vec<Value> = Vec::new();
     for w in &wins {
         let mut obj = json!({ "label": w.label, "percent": w.remaining });
+        obj["quota_scope"] = json!("account");
         if let Some(ms) = w.reset_ms.or(expiry_ms) {
             obj["resets_at"] = json!(ms);
             if w.reset_ms.is_none() { obj["time_kind"] = json!("expiry"); }
@@ -2254,7 +2243,7 @@ fn oc_build_windows_value(
                         .filter(|s| *s > 0)
                         .map(|s| now_ms + s * 1000)
                 });
-            let mut j = json!({ "label": label, "percent": obj["percent"].as_f64().unwrap_or(0.0) });
+            let mut j = json!({ "label": label, "percent": obj["percent"], "quota_scope": "account" });
             if let Some(ms) = resets_at_opt { j["resets_at"] = json!(ms); }
             j
         };
