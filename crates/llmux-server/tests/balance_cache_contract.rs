@@ -3,6 +3,21 @@ use llmux_server::{app::test_state, routes::accounts::get_account_balance};
 use tower::ServiceExt;
 use serde_json::{Value, json};
 
+#[test]
+fn stale_balance_cache_is_eligible_for_background_refresh_but_fresh_and_failed_backoff_are_not() {
+    use llmux_server::routes::accounts::balance_refresh_eligible;
+    let now = 10_000;
+    let reset = json!({"ok":true,"windows":[{"resets_at":10000000}]});
+    assert!(balance_refresh_eligible(Some(&reset), now-1, now));
+    assert!(!balance_refresh_eligible(Some(&reset), now, now+1));
+    assert!(balance_refresh_eligible(Some(&json!({"ok":true})), 9_699, now));
+    assert!(!balance_refresh_eligible(Some(&json!({"ok":true})), 9_701, now));
+    assert!(balance_refresh_eligible(Some(&json!({"ok":false,"failed_at":9_969})), 9_000, now));
+    assert!(!balance_refresh_eligible(Some(&json!({"ok":false,"failed_at":9_990})), 9_000, 10_010));
+    assert!(!balance_refresh_eligible(Some(&json!({"ok":true,"refresh_failed":true,"failed_at":9_990})), 9_000, now));
+    assert!(balance_refresh_eligible(Some(&json!({"ok":true,"refresh_failed":true,"failed_at":9_969})), 9_000, now));
+}
+
 #[tokio::test]
 async fn fresh_cache_skips_probe_and_failed_refresh_preserves_success() {
     let state = test_state().await;

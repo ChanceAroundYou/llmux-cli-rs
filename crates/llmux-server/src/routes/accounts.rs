@@ -59,6 +59,71 @@ pub struct BalanceQuery {
 const BALANCE_TTL: u64 = 300;
 const FAILURE_TTL: u64 = 30;
 
+#[tokio::test]
+async fn refresh_gate_deduplicates_and_sheds_without_waiters() {
+    let gate = RefreshGate::default();
+    let first = gate.try_run(1, std::future::pending()).unwrap();
+    assert!(gate.try_run(1, async { panic!("duplicate") }).is_none());
+    let second = gate.try_run(2, std::future::pending()).unwrap();
+    assert!(gate.try_run(3, async { panic!("over capacity") }).is_none());
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    gate.try_run(1, async { true }).unwrap().await.unwrap();
+    second.abort();
+    let _ = second.await;
+    gate.try_run(2, async { false }).unwrap().await.unwrap();
+    assert!(gate.try_run(2, async { panic!("failure backoff") }).is_none());
+}
+
+// Acquire before spawning: no waiting task per account during a burst.
+#[derive(Clone, Default)]
+struct RefreshGate(std::sync::Arc<std::sync::Mutex<RefreshState>>);
+
+#[derive(Default)]
+struct RefreshState {
+    running: std::collections::HashSet<i64>,
+    failures: std::collections::VecDeque<(i64, std::time::Instant)>,
+}
+
+struct RefreshSlot(RefreshGate, i64);
+impl Drop for RefreshSlot {
+    fn drop(&mut self) {
+        let RefreshGate(state) = &self.0;
+        state.lock().unwrap_or_else(|e| e.into_inner()).running.remove(&self.1);
+    }
+}
+
+impl RefreshGate {
+    fn try_run(&self, id: i64, work: impl std::future::Future<Output = bool> + Send + 'static)
+        -> Option<tokio::task::JoinHandle<()>> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        while state.failures.front().is_some_and(|(_, at)| at.elapsed().as_secs() >= FAILURE_TTL) {
+            state.failures.pop_front();
+        }
+        if state.running.len() >= 2 || state.failures.iter().any(|(key, _)| *key == id)
+            || !state.running.insert(id) { return None; }
+        drop(state);
+        let slot = RefreshSlot(self.clone(), id);
+        Some(tokio::spawn(async move {
+            if !work.await {
+                let RefreshGate(state) = &slot.0;
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.failures.len() >= 256 { state.failures.pop_front(); }
+                state.failures.push_back((id, std::time::Instant::now()));
+            }
+            drop(slot);
+        }))
+    }
+}
+
+fn schedule_balance_refresh(state: AppState, id: i64) {
+    static GATE: std::sync::LazyLock<RefreshGate> = std::sync::LazyLock::new(Default::default);
+    GATE.try_run(id, async move {
+        get_account_balance(Extension(state), Path(id), axum::extract::Query(BalanceQuery::default()))
+            .await.status().is_success()
+    });
+}
+
 fn balance_endpoints(row: &sqlx::sqlite::SqliteRow) -> Vec<String> {
     use sqlx::Row;
     ["base_url", "anthropic_base_url", "chat_endpoint", "responses_endpoint", "messages_endpoint"]
@@ -72,12 +137,25 @@ fn cached_balance(row: &sqlx::sqlite::SqliteRow, provider: &str) -> Option<(u64,
     (at > 0 && value["provider"] == provider && value["ok"].is_boolean()).then_some((at, value))
 }
 
-/// Cache state only. Individual quota windows do not determine account availability.
-pub(crate) fn balance_status(row: &sqlx::sqlite::SqliteRow) -> &'static str {
-    fresh_balance(row).map_or_else(|status| status, |_| "fresh")
+/// A reset only invalidates a sample taken before that reset.
+pub fn balance_refresh_eligible(value: Option<&Value>, at: u64, now: u64) -> bool {
+    let Some(value) = value else { return true; };
+    let (since, ttl) = if value["ok"] != true || value["refresh_failed"] == true {
+        (value["failed_at"].as_u64().unwrap_or(at), FAILURE_TTL)
+    } else {
+        if value["windows"].as_array().is_some_and(|windows| windows.iter().any(|window| {
+            window["resets_at"].as_u64().is_some_and(|ms| ms > at.saturating_mul(1000) && ms <= now.saturating_mul(1000))
+        })) { return true; }
+        (at, BALANCE_TTL)
+    };
+    now < since || now.saturating_sub(since) >= ttl
 }
 
-pub(crate) fn fresh_balance(row: &sqlx::sqlite::SqliteRow) -> Result<Value, &'static str> {
+pub(crate) fn balance_status(row: &sqlx::sqlite::SqliteRow) -> &'static str {
+    fresh_balance(row, None).map_or_else(|status| status, |_| "fresh")
+}
+
+pub(crate) fn fresh_balance(row: &sqlx::sqlite::SqliteRow, refresh: Option<(&AppState, i64)>) -> Result<Value, &'static str> {
     use sqlx::Row;
     let explicit = row.try_get::<&str, _>("balance_provider").unwrap_or_default();
     if explicit.trim().eq_ignore_ascii_case("none") { return Err("disabled"); }
@@ -86,10 +164,19 @@ pub(crate) fn fresh_balance(row: &sqlx::sqlite::SqliteRow) -> Result<Value, &'st
         row.try_get("provider_id").unwrap_or_default(),
         &endpoints.iter().map(String::as_str).collect::<Vec<_>>(), explicit,
     ) else { return Err("unknown"); };
-    let Some((at, value)) = cached_balance(row, kind.as_str()) else { return Err("unknown"); };
+    let cached = cached_balance(row, kind.as_str());
+    let now = chrono_now_secs();
+    if let Some((state, id)) = refresh {
+        use llmux_core::balance::BalanceKind::*;
+        if matches!(kind, ChatGPT | Antigravity | CommandCode | OpenCode | OpenCodeGo | Api123 | Bailian)
+            && cached.as_ref().is_none_or(|(at, v)| balance_refresh_eligible(Some(v), *at, now)) {
+            schedule_balance_refresh(state.clone(), id);
+        }
+    }
+    let Some((at, value)) = cached else { return Err("unknown"); };
     if value["ok"] == false { return Err("failed"); }
     if value["refresh_failed"] == true { return Err("refresh_failed"); }
-    match chrono_now_secs().checked_sub(at) {
+    match now.checked_sub(at) {
         Some(age) if age < BALANCE_TTL => Ok(value),
         _ => Err("stale"),
     }
@@ -158,8 +245,7 @@ pub async fn get_account_balance(
     if let Some(old) = &previous {
         let now = chrono_now_secs();
         let failed = old["ok"] == false || old["refresh_failed"].as_bool().unwrap_or(false);
-        let (since, ttl) = if failed { (old["failed_at"].as_u64().unwrap_or(at), FAILURE_TTL) } else { (at, BALANCE_TTL) };
-        if !query.force && now >= since && now - since < ttl {
+        if !query.force && !balance_refresh_eligible(Some(old), at, now) {
             return balance_response(old.clone(), at, failed);
         }
     }

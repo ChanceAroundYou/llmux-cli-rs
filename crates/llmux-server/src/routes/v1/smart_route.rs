@@ -75,6 +75,7 @@ struct AccountProtocolRow {
 async fn load_accounts(
     pool: &SqlitePool,
     ids: &[i64],
+    refresh: Option<&AppState>,
 ) -> Result<HashMap<i64, AccountProtocolRow>, sqlx::Error> {
     let mut out = HashMap::new();
     for chunk in ids.chunks(400) {
@@ -93,8 +94,8 @@ async fn load_accounts(
         qb.push(")");
         for raw in qb.build().fetch_all(pool).await? {
             let mut row = AccountProtocolRow::from_row(&raw)?;
-            if raw.try_get::<&str, _>("limits_cache").is_ok() {
-                row.balance = crate::routes::accounts::fresh_balance(&raw).ok();
+            if row.is_active != 0 {
+                row.balance = crate::routes::accounts::fresh_balance(&raw, refresh.map(|state| (state, row.id))).ok();
             }
             out.insert(row.id, row);
         }
@@ -351,7 +352,7 @@ pub async fn evaluate_aggregate(
     let needs_availability =
         adaptive_enabled && strategy == RouteStrategy::Adaptive && !locked && active + 1 < len;
     let (accounts, cooling, availability_ok) = if needs_availability {
-        let accounts = load_accounts(&state.pool, &unique_ids).await;
+        let accounts = load_accounts(&state.pool, &unique_ids, Some(state)).await;
         let accounts_ok = accounts.is_ok();
         let accounts = accounts.unwrap_or_default();
         let cooling = load_cooling(&state.pool, observed_at).await;
@@ -486,7 +487,7 @@ mod automatic_protocol_tests {
             let id = sqlx::query("INSERT INTO accounts(alias,provider_id,api_key,balance_provider,limits_cache,limits_cache_updated_at) VALUES(?,'custom','',?,?,datetime('now', ?))")
                 .bind(format!("{age}-{provider}-{failed}")).bind(provider).bind(cache.to_string())
                 .bind(format!("{age} seconds")).execute(&state.pool).await.unwrap().last_insert_rowid();
-            let accounts = load_accounts(&state.pool, &[id]).await.unwrap();
+            let accounts = load_accounts(&state.pool, &[id], None).await.unwrap();
             assert_eq!(accounts[&id].balance.is_some(), expected, "{age}-{provider}-{failed}");
         }
     }
