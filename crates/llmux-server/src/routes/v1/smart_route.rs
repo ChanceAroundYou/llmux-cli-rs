@@ -16,7 +16,7 @@ use sqlx::{QueryBuilder, Row, SqlitePool};
 use llmux_core::adaptive::PRIMARY_WARM_CACHE_TTL;
 use llmux_core::aggregate::AggregateCandidate;
 use llmux_core::perf::{global as perf_global, PerfFreshView, SeedSample, SeedStats};
-use llmux_core::protocol::{self, AccountProtocolProfile, DownstreamMode, Protocol};
+use llmux_core::protocol::{self, AccountProtocolProfile, Protocol};
 use llmux_core::session_affinity::{
     self, analyze_request, Ingress, RequestAnalysis, SessionPinRecord,
 };
@@ -121,8 +121,9 @@ async fn load_cooling(
 
 fn availability_for(
     candidate: &AggregateCandidate,
-    _ingress: Protocol,
-    _mode: DownstreamMode,
+    ingress: Protocol,
+    body: &serde_json::Value,
+    custom: bool,
     accounts: &HashMap<i64, AccountProtocolRow>,
     cooling: &HashMap<i64, HashSet<String>>,
 ) -> CandidateAvailability {
@@ -153,8 +154,10 @@ fn availability_for(
             {
                 return false;
             }
-            [Protocol::Chat, Protocol::Responses, Protocol::Messages]
-                .into_iter().any(|target| protocol::supports_profile(&profile, target))
+            let model = super::compat::effective_model(profile.category, &candidate.model, body);
+            let mut plan = protocol::plan_profile(ingress, row.id, &profile, &model);
+            super::compat::preflight(&mut plan, ingress, &profile, &model, custom, body).is_ok()
+                && !plan.is_empty()
         })
         .unwrap_or(false);
     let cooling_down = cooling
@@ -297,7 +300,8 @@ pub async fn evaluate_aggregate(
     locked: bool,
     recovery: bool,
     ingress: Protocol,
-    mode: DownstreamMode,
+    body: &serde_json::Value,
+    custom: bool,
     streaming: bool,
     adaptive_enabled: bool,
     analysis: RequestAnalysis,
@@ -386,7 +390,7 @@ pub async fn evaluate_aggregate(
                     protocol_ok: false,
                 }
             } else {
-                availability_for(c, ingress, mode, &accounts, &cooling)
+                availability_for(c, ingress, body, custom, &accounts, &cooling)
             };
             CandidateSignals {
                 performance: perf_views.get(i).copied().unwrap_or_default(),
@@ -471,10 +475,55 @@ mod automatic_protocol_tests {
         };
         let mut accounts = HashMap::from([(7, row)]);
         let mut cooling = HashMap::new();
-        assert!(availability_for(&candidate, Protocol::Chat, DownstreamMode::Chat, &accounts, &cooling).protocol_ok);
+        assert!(availability_for(&candidate, Protocol::Chat, &serde_json::Value::Null, false, &accounts, &cooling).protocol_ok);
         cooling.insert(7, HashSet::from(["m".to_string()]));
-        assert!(availability_for(&candidate, Protocol::Chat, DownstreamMode::Chat, &accounts, &cooling).cooling_down);
+        assert!(availability_for(&candidate, Protocol::Chat, &serde_json::Value::Null, false, &accounts, &cooling).cooling_down);
         accounts.get_mut(&7).unwrap().is_active = 0;
-        assert!(!availability_for(&candidate, Protocol::Chat, DownstreamMode::Chat, &accounts, &cooling).protocol_ok);
+        assert!(!availability_for(&candidate, Protocol::Chat, &serde_json::Value::Null, false, &accounts, &cooling).protocol_ok);
     }
+    #[test]
+    fn smart_availability_tracks_model_rejections_and_native_endpoints() {
+        let id = 988712;
+        let mut candidate = AggregateCandidate { account_id: id, model: "one".into(), ..Default::default() };
+        let row = AccountProtocolRow {
+            id, alias: "a".into(), category: "codex".into(), base_url: None,
+            anthropic_base_url: None, chat_endpoint: None, responses_endpoint: None,
+            messages_endpoint: None, default_protocol: None, is_active: 1,
+        };
+        let mut accounts = HashMap::from([(id, row)]);
+        let available = |c: &AggregateCandidate, rows: &HashMap<i64, AccountProtocolRow>| {
+            availability_for(c, Protocol::Chat, &serde_json::Value::Null, false, rows, &HashMap::new()).protocol_ok
+        };
+        let mut account = llmux_core::adapters::Account {
+            id, alias: "a".into(), category: "codex".into(), provider_id: "codex".into(),
+            api_key: String::new(), codex_auth_json: String::new(), base_url: None,
+            anthropic_base_url: None, chat_endpoint: None, responses_endpoint: None,
+            messages_endpoint: None, default_protocol: None, is_active: 1, weight: 1,
+            openai_compatible: 1, balance_provider: String::new(), balance_auth: String::new(),
+        };
+        assert!(available(&candidate, &accounts));
+        protocol::observe_protocol(&account, "one", Protocol::Responses, false, Instant::now());
+        assert!(protocol::plan_protocols(None, &account, "one").is_empty());
+        assert!(!available(&candidate, &accounts));
+        candidate.model = "two".into();
+        assert!(available(&candidate, &accounts));
+        candidate.model = "one".into();
+        protocol::invalidate_account(id);
+        assert!(available(&candidate, &accounts));
+        let row = accounts.get_mut(&id).unwrap();
+        row.category = "custom".into();
+        row.chat_endpoint = Some("http://localhost/chat".into());
+        row.responses_endpoint = Some("http://localhost/responses".into());
+        account.category = row.category.clone();
+        account.chat_endpoint = row.chat_endpoint.clone();
+        account.responses_endpoint = row.responses_endpoint.clone();
+        protocol::observe_protocol(&account, "one", Protocol::Chat, false, Instant::now());
+        assert!(available(&candidate, &accounts));
+        protocol::observe_protocol(&account, "one", Protocol::Responses, false, Instant::now());
+        assert!(!available(&candidate, &accounts));
+        accounts.get_mut(&id).unwrap().chat_endpoint = Some("http://localhost/new".into());
+        assert!(available(&candidate, &accounts));
+        protocol::invalidate_account(id);
+    }
+
 }

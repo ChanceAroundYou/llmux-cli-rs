@@ -176,6 +176,7 @@ pub async fn refresh_and_save(
         .execute(pool)
         .await
         .context("failed to persist refreshed codex auth")?;
+    crate::protocol::invalidate_account(account_id);
 
     tracing::info!("codex token refreshed for account id={account_id}");
     Ok(new_json)

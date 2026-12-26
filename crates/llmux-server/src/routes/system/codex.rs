@@ -365,13 +365,16 @@ pub async fn import_codex_auth(
         .execute(&state.pool)
         .await
     {
-        Ok(r) if r.rows_affected() == 1 => Json(json!({
+        Ok(r) if r.rows_affected() == 1 => {
+            llmux_core::protocol::invalidate_account(account_id);
+            Json(json!({
             "success": true,
             "account_id": account_id,
             "account_id_hint": creds.account_id,
             "token_expired": creds.is_expired(),
         }))
-        .into_response(),
+        .into_response()
+        },
         Ok(_) => crate::error::simple_error(format!("Account {account_id} not found"), StatusCode::NOT_FOUND),
         Err(e) => crate::error::simple_error(format!("Failed to save: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     }

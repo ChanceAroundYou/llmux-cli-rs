@@ -23,7 +23,7 @@ use llmux_core::adapters::{self, ProviderRequest};
 use llmux_core::aggregate::get_account_by_id;
 use llmux_core::dispatcher::{self, get_accounts_by_ids, get_active_accounts};
 use super::compat::{Attempts, Rejection};
-use llmux_core::protocol::{DownstreamMode, Protocol};
+use llmux_core::protocol::Protocol;
 use llmux_core::proxy::openai_anthropic::{
     anthropic_to_openai_response, openai_to_anthropic_request,
     AnthropicSseConverter,

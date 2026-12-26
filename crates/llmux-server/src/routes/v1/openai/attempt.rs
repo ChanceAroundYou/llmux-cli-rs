@@ -26,14 +26,8 @@ impl Candidate {
         account: &adapters::Account, model: &str, body: &Value, tools: &HashSet<String>,
     ) -> Self {
         let mut body = body.clone();
-        body["model"] = model.into();
-        let mut model = model.to_owned();
-        if !adapters::is_gemini_pro(account) {
-            if let Some(bottom) = llmux_core::gemini_catalog::zex_virtual_bottom_model(&model, &body) {
-                body["model"] = Value::String(bottom.clone());
-                model = bottom;
-            }
-        }
+        let model = crate::routes::v1::compat::effective_model(&account.category, model, &body).into_owned();
+        body["model"] = Value::String(model.clone());
         let targets = attempts.targets(ingress, account, &model, tools, &body);
         Self { model, targets, body, ingress, add_bp: state.cache_breakpoint_ok(&account.provider_id) }
     }

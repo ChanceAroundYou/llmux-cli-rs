@@ -540,7 +540,7 @@ async fn finish_login(
         .execute(&state.pool)
         .await;
     match saved {
-        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(r) if r.rows_affected() == 1 => llmux_core::protocol::invalidate_account(account_id),
         Ok(_) => {
             set_status(state, session_id, LoginStatus::Failed, &format!("账户 {account_id} 已不存在，凭据未保存"));
             tracing::warn!("🔑 Codex 登录（会话 {session_id}）: 账户 {account_id} 不存在，凭据丢弃");

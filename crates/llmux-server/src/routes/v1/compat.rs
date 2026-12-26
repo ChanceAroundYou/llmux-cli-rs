@@ -2,6 +2,46 @@
 use llmux_core::{adapters, protocol::Protocol};
 use std::collections::HashSet;
 
+pub(super) fn effective_model<'a>(category: &str, model: &'a str, body: &serde_json::Value) -> std::borrow::Cow<'a, str> {
+    if category != "gemini-pro" {
+        if let Some(bottom) = llmux_core::gemini_catalog::zex_virtual_bottom_model(model, body) {
+            return bottom.into();
+        }
+    }
+    model.into()
+}
+
+/// Pure eligibility check. Planning must not consume a dispatch retry or mark a target seen.
+pub(super) fn preflight(plan: &mut Vec<Protocol>, ingress: Protocol,
+    account: &llmux_core::protocol::AccountProtocolProfile<'_>, model: &str,
+    custom: bool, body: &serde_json::Value) -> Result<(), &'static str> {
+    if ingress == Protocol::Responses && custom
+        && model.rsplit('/').next().is_some_and(|m| m.eq_ignore_ascii_case("Qwen4-35B-A3B"))
+        && account.category != "codex" && account.responses_endpoint.unwrap_or("").is_empty() {
+        plan.retain(|p| *p == Protocol::Chat);
+    }
+    // The Gemini adapter bridges Chat and Messages streams, not Responses.
+    let gemini = account.category == "gemini-pro";
+    let structured = match ingress {
+        Protocol::Chat => &body["response_format"],
+        Protocol::Responses => &body["text"]["format"],
+        Protocol::Messages => &body["output_config"]["format"],
+    };
+    if !body["previous_response_id"].is_null() {
+        plan.retain(|p| ingress == Protocol::Responses && *p == Protocol::Responses);
+        if plan.is_empty() { return Err("previous_response_id requires a native Responses endpoint"); }
+    }
+    if !structured.is_null() && structured["type"] != "text" {
+        plan.retain(|p| !gemini && *p == ingress);
+        if plan.is_empty() { return Err("Structured output requires a native endpoint"); }
+    }
+    if gemini && ingress == Protocol::Responses && body["stream"] == true {
+        plan.clear();
+        return Err("Gemini Pro cannot return a Responses stream");
+    }
+    Ok(())
+}
+
 /// Request-local budget: switching candidates does not replenish retries.
 pub(super) struct Attempts {
     pub connect: bool,
@@ -20,29 +60,9 @@ impl Attempts {
     pub fn targets(&mut self, ingress: Protocol, account: &adapters::Account, model: &str,
                    custom: &HashSet<String>, body: &serde_json::Value) -> Vec<Protocol> {
         let mut plan = llmux_core::protocol::plan_protocols(Some(ingress), account, model);
-        if ingress == Protocol::Responses && !custom.is_empty()
-            && model.rsplit('/').next().is_some_and(|m| m.eq_ignore_ascii_case("Qwen4-35B-A3B"))
-            && account.category != "codex" && account.responses_endpoint.as_deref().unwrap_or("").is_empty() {
-            plan.retain(|p| *p == Protocol::Chat);
-        }
-        // The Gemini adapter bridges Chat and Messages streams, not Responses.
-        let gemini = adapters::is_gemini_pro(account);
-        let structured = match ingress {
-            Protocol::Chat => &body["response_format"],
-            Protocol::Responses => &body["text"]["format"],
-            Protocol::Messages => &body["output_config"]["format"],
-        };
-        if !body["previous_response_id"].is_null() {
-            plan.retain(|p| ingress == Protocol::Responses && *p == Protocol::Responses);
-            if plan.is_empty() { self.incompatible = Some("previous_response_id requires a native Responses endpoint"); }
-        }
-        if !structured.is_null() && structured["type"] != "text" {
-            plan.retain(|p| !gemini && *p == ingress);
-            if plan.is_empty() { self.incompatible = Some("Structured output requires a native endpoint"); }
-        }
-        if gemini && ingress == Protocol::Responses && body["stream"] == true {
-            plan.clear();
-            self.incompatible = Some("Gemini Pro cannot return a Responses stream");
+        if let Err(reason) = preflight(&mut plan, ingress, &account.into(), model, !custom.is_empty(), body) {
+            self.incompatible = Some(reason);
+            return Vec::new();
         }
         plan.retain(|p| self.seen.insert((account.id, model.to_owned(), *p)));
         plan

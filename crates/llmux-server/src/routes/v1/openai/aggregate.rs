@@ -61,7 +61,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let active = agg.active.min(len.saturating_sub(1));
-    let mode = DownstreamMode::Default;
     let mut attempts = Attempts::new();
     let start = Instant::now();
     // 同 dispatch_with_conversion：prompt 估算只在 Messages ingress 且账户被
@@ -124,7 +123,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         agg.locked,
         recovered,
         ingress,
-        mode,
+        &body,
+        !custom_tools.is_empty(),
         streaming,
         agg.adaptive_split,
         analysis,

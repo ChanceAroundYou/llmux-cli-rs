@@ -254,6 +254,7 @@ pub async fn save_doc(
     .execute(pool)
     .await
     .context("failed to persist gemini-pro credentials")?;
+    crate::protocol::invalidate_account(account_id);
     Ok(())
 }
 
