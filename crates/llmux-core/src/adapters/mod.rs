@@ -134,6 +134,18 @@ async fn execute_provider_request_with(
     request: &ProviderRequest,
     first_byte_timeout: Duration,
 ) -> anyhow::Result<reqwest::Response> {
+    execute_budgeted(request, first_byte_timeout, &mut true).await
+}
+
+/// Candidate and protocol changes must not replenish the connection retry.
+pub async fn execute_with_retry_budget(request: &ProviderRequest, retry: &mut bool) -> anyhow::Result<reqwest::Response> {
+    let timeout = request.first_byte_timeout_secs.unwrap_or(FIRST_BYTE_TIMEOUT_SECS);
+    execute_budgeted(request, Duration::from_secs(timeout), retry).await
+}
+
+async fn execute_budgeted(
+    request: &ProviderRequest, first_byte_timeout: Duration, connect_retry: &mut bool,
+) -> anyhow::Result<reqwest::Response> {
     let client = get_client();
     let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
     let bound_first_byte = bound_first_byte_timeout(&request.body);
@@ -190,7 +202,8 @@ async fn execute_provider_request_with(
 
         match response {
             Ok(r) => break r,
-            Err(e) if attempts == 1 && e.is_connect() => {
+            Err(e) if attempts == 1 && e.is_connect() && !e.is_timeout() && *connect_retry => {
+                *connect_retry = false;
                 tracing::warn!(
                     "🔁 Upstream 连接失败，重试 1 次: {} {} - {e}",
                     request.method,

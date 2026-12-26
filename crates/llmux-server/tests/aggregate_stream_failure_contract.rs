@@ -25,8 +25,8 @@ async fn spawn_upstream(completed: bool) -> String {
         axum::routing::post(move |Json(body): Json<Value>| async move {
             match body["model"].as_str() {
                 Some("candidate-v0") => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": {"message": "candidate v0 rejected"}})),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"code":"server_is_overloaded", "message": "candidate v0 rejected"}})),
                 )
                     .into_response(),
                 Some("candidate-v1") => {
@@ -153,7 +153,6 @@ async fn setup_aggregate(upstream: String) -> (axum::Router, String, llmux_serve
             "alias": "stream-outcome-upstream",
             "provider_id": "openai",
             "api_key": "sk-upstream",
-            "base_url": upstream,
             "responses_endpoint": upstream,
             "default_protocol": "responses",
             "skip_validation": true,
@@ -198,8 +197,8 @@ async fn spawn_hanging_sse_upstream() -> String {
         axum::routing::post(|Json(body): Json<Value>| async move {
             match body["model"].as_str() {
                 Some("candidate-v0") => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": {"message": "candidate v0 rejected"}})),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"code":"server_is_overloaded", "message": "candidate v0 rejected"}})),
                 )
                     .into_response(),
                 Some("candidate-v1") => {

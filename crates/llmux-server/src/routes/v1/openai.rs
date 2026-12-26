@@ -22,8 +22,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use llmux_core::adapters::{self, execute_provider_request, ProviderRequest};
 use llmux_core::aggregate::get_account_by_id;
 use llmux_core::dispatcher::{self, get_accounts_by_ids, get_active_accounts, is_retryable_status};
-use super::compat::tool_aware_target;
-use llmux_core::protocol::{default_protocol_for, DownstreamMode, Protocol};
+use super::compat::{Attempts, Rejection};
+use llmux_core::protocol::{DownstreamMode, Protocol};
 use llmux_core::proxy::openai_anthropic::{
     anthropic_to_openai_response, is_unsupported_api_for_model, openai_to_anthropic_request,
     AnthropicSseConverter,
@@ -138,18 +138,39 @@ fn is_header_timeout_error(err: &anyhow::Error) -> bool {
     msg.contains("no response headers within")
 }
 
+// Read the entire 401 before refreshing. A body carrying output or usage must
+// still go through normal error settlement, not be discarded by a retry.
+async fn inspect_auth_error(response: &mut Option<reqwest::Response>, attempts: &Attempts) -> Option<String> {
+    if attempts.auth && response.as_ref()?.status() == StatusCode::UNAUTHORIZED {
+        Some(response.take()?.text().await.unwrap_or_default())
+    } else { None }
+}
+
+fn definitely_not_connected(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() && !e.is_timeout())
+}
+
+fn note_protocol_attempt(ingress: Protocol, target: Protocol, model: &str, started: Instant) {
+    super::helpers::set_protocol_path(format!("{ingress:?} → {target:?}"));
+    super::helpers::USAGE_ATTRIBUTION.try_with(|cell| {
+        cell.borrow_mut().protocol_attempt = Some((target, model.to_owned(), started));
+    }).ok();
+    tracing::debug!(?ingress, ?target, "selected upstream protocol");
+}
+
 async fn execute_for_candidate(
     request: &ProviderRequest,
     deadline: Option<tokio::time::Instant>,
+    connect: &mut bool,
 ) -> Result<reqwest::Response, GatedExecError> {
     match deadline {
-        Some(deadline) => match tokio::time::timeout_at(deadline, execute_provider_request(request)).await {
+        Some(deadline) => match tokio::time::timeout_at(deadline, adapters::execute_with_retry_budget(request, connect)).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(err)) if is_header_timeout_error(&err) => Err(GatedExecError::Timeout),
             Ok(Err(err)) => Err(GatedExecError::Error(err)),
             Err(_) => Err(GatedExecError::Timeout),
         },
-        None => execute_provider_request(request)
+        None => adapters::execute_with_retry_budget(request, connect)
             .await
             .map_err(GatedExecError::Error),
     }
@@ -538,21 +559,6 @@ async fn stream_reply(resp: UpstreamByteStream, reply: StreamReply<'_>) -> Respo
     }
 }
 
-/// Upstream-failure detection, limited to upstreams that speak the Responses API.
-///
-/// The codex backend reports capacity/rate errors as HTTP 200 with
-/// `{"status":"failed","error":{...}}`. Converters then turn that into an empty
-/// assistant message, the turn is booked as a healthy 0/0, and the aggregate
-/// router boosts a candidate that just failed (2026-11-27 `gpt-6.2-astra`).
-fn upstream_responses_failure(back: Back, target: Protocol, data: &Value) -> Option<String> {
-    let responses_upstream = matches!(back, Back::ChatFromResponses | Back::MessagesFromResponses)
-        || (matches!(back, Back::Passthrough) && target == Protocol::Responses);
-    if !responses_upstream {
-        return None;
-    }
-    llmux_core::proxy::responses::responses_failure(data)
-}
-
 pub(crate) use super::stream::{AggregateStreamTracker, StreamOutcome, report_stream_outcome};
 use super::executor::{build_target_request, refresh_for_dispatch};
 
@@ -617,7 +623,7 @@ async fn chat_completions_inner(
     // `reasoning_details`（hermes 曾踩中，DeepSeek/Console Go 上游分别以
     // minLength 1、expected array 拒绝 → 400 → 502）。透传前统一清洗。
     llmux_core::proxy::sanitize_chat_messages(&mut body);
-    // Resolve early to check upstream_api — chat ingress may be routed to responses upstream
+    // Resolve aliases before choosing a protocol for each candidate.
     let raw_model = body.get("model").and_then(Value::as_str).unwrap_or("");
     // Aggregate alias takes precedence over ordinary alias/prefix. All modes —
     // including `default` — go through the unified dispatcher, which computes
@@ -738,8 +744,7 @@ pub(crate) async fn aggregate_for_alias_target(
 /// Unified ingress→target dispatcher (Task 6).
 ///
 /// For the given `ingress` protocol (Chat or Messages), computes the outbound
-/// `target` protocol per account via `target_protocol(ingress, mode, &account)`
-/// where `mode` comes from the alias `upstream_api`. When `ingress == target`
+/// `target` protocol per account and model. When `ingress == target`
 /// the request is forwarded as-is (the proven passthrough transport). When they
 /// differ, the request is converted to the target protocol, dispatched, and the
 /// response is back-converted to the ingress protocol. This subsumes the old
@@ -747,7 +752,7 @@ pub(crate) async fn aggregate_for_alias_target(
 pub(crate) async fn dispatch_with_conversion(
     ingress: Protocol,
     state: AppState,
-    auth: AuthContext,
+    _auth: AuthContext,
     uri: axum::http::Uri,
     headers: HeaderMap,
     body: Value,
@@ -761,7 +766,8 @@ pub(crate) async fn dispatch_with_conversion(
         .get("anthropic-beta")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let mode = DownstreamMode::from_str(res.upstream_api.as_str());
+    let mut attempts = Attempts::new();
+    let mut attempted_account = None;
 
     // Load accounts (identical selection to openai_dispatch / messages handler).
     let accounts = if !res.account_ids.is_empty() {
@@ -816,7 +822,10 @@ pub(crate) async fn dispatch_with_conversion(
     let mut cooled_skips = 0usize;
     let mut failed_candidates = 0usize;
 
-    for account in &ordered_accounts {
+    if !patched["previous_response_id"].is_null() && ordered_accounts.len() != 1 {
+        return middleware::send_error("Ambiguous previous_response_id binding", "invalid_request_error", StatusCode::BAD_REQUEST, is_anthropic);
+    }
+    'candidate: for account in &ordered_accounts {
         if llmux_core::adapters::retired_model(account, &model_name) {
             last_error = Some("This account or model is retired".into());
             continue;
@@ -831,15 +840,6 @@ pub(crate) async fn dispatch_with_conversion(
             continue;
         }
         // Per-account target computation (Task 6): routing decision table.
-        let target = tool_aware_target(ingress, mode, account, &model_name, &custom_tools);
-        // Guard: a forced mode (or unsupported-ingress fallback) may target a
-        // protocol this account doesn't serve — skip it instead of falling
-        // through to build_passthrough's api.openai.com fallback URL.
-        if !llmux_core::protocol::supports(account, target) {
-            super::helpers::note_skip_reason(&mut last_error, format!("Account {} does not support {:?} target", account.alias, target));
-            failed_candidates += 1;
-            continue;
-        }
 
         // Forward body + back-conversion spec for this (ingress, target) pair.
         let add_bp = state.cache_breakpoint_ok(&account.provider_id);
@@ -860,275 +860,256 @@ pub(crate) async fn dispatch_with_conversion(
         };
         let mut patched = patched.clone();
         patched["model"] = Value::String(effective_model.clone());
-        let (forward_body, back) = match forward_and_back(ingress, target, &patched, &effective_model, add_bp) {
-            Ok(pair) => pair,
-            Err(e) => {
-                last_error = Some(format!("Request conversion failed: {e}"));
-                failed_candidates += 1;
-                continue;
-            }
-        };
-
-        let mut refreshed_owned;
-        let mut account = match refresh_for_dispatch(&state, account).await {
-            Ok(Some(fresh)) => { refreshed_owned = fresh; &refreshed_owned }
-            Ok(None) => account,
-            Err(error) => { last_error = Some(error); failed_candidates += 1; continue; }
-        };
-        let gemini_upstream = llmux_core::adapters::is_gemini_pro(account);
-        let gemini_body = if gemini_upstream {
-            Some(llmux_core::proxy::gemini_openai::chat_to_gemini(&forward_body, &model_name))
-        } else {
-            None
-        };
-        let mut provider_request = if let Some(gb) = &gemini_body {
-            match llmux_core::code_assist::build_request(
-                &state.pool,
-                account,
-                &model_name,
-                gb,
-                streaming,
-            )
-            .await
-            {
-                Ok(req) => req,
+        let targets = attempts.targets(ingress, account, &effective_model, &custom_tools, &patched);
+        for target in targets {
+            let observed_at = Instant::now();
+            attempts.capacity = false;
+            let (forward_body, back) = match forward_and_back(ingress, target, &patched, &effective_model, add_bp) {
+                Ok(pair) => pair,
                 Err(e) => {
-                    last_error = Some(format!("Gemini Pro request build failed: {e}"));
-                    failed_candidates += 1;
+                    last_error = Some(format!("Request conversion failed: {e}"));
+
                     continue;
                 }
-            }
-        } else {
-            build_target_request(account, target, &forward_body, &anthropic_beta)
-        };
-        provider_request.first_byte_timeout_secs = res.first_byte_timeout_secs;
-        let log_url = provider_request.url.clone();
-        tracing::info!("⚡ {} → {} → {} [ingress={:?} target={:?}]", account.alias, model_name, log_url, ingress, target);
-        if let Some(tx) = &state.tui_tx {
-            let _ = tx.send(TuiEvent::Dispatch {
-                timestamp: time::OffsetDateTime::now_utc().format(&DISPATCH_TIME_FMT).unwrap_or_default(),
-                account: account.alias.clone(),
-                model: model_name.clone(),
-                url: log_url.clone(),
-                tag: dispatch_tag.clone(),
-            });
-        }
+            };
 
-        let response = match execute_provider_request(&provider_request).await {
-            Ok(r) => r,
-            Err(e) => {
-                    tracing::error!("Account {} request failed: {e}", account.id);
-                    last_error = Some(format!("Provider request failed: {e}"));
-                    if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
-                    failed_candidates += 1;
-                    continue;
-            }
-        };
-        let mut status = response.status();
-        let mut response = response;
-        // codex 原生账户 401 → refresh 后重建请求重试一次
-        //（`backend.go:doAuthenticated` 的 reactive 路径：reload + retry）。
-        if !status.is_success()
-            && status.as_u16() == 401
-            && llmux_core::adapters::is_codex_native(account)
-        {
-            match llmux_core::codex_auth::refresh_and_save(&state.pool, account.id, &account.codex_auth_json).await {
-                Ok(new_json) => {
-                    tracing::info!("🔑 codex 401 → refreshed token for account {}, retrying once", account.alias);
-                    refreshed_owned = llmux_core::adapters::Account { codex_auth_json: new_json, ..(*account).clone() };
-                    account = &refreshed_owned;
-                    provider_request = build_target_request(account, target, &forward_body, &anthropic_beta);
-                    provider_request.first_byte_timeout_secs = res.first_byte_timeout_secs;
-                    match execute_provider_request(&provider_request).await {
-                        Ok(r) => {
-                            status = r.status();
-                            response = r;
-                        }
-                        Err(e) => {
-                            last_error = Some(format!("Codex retry request failed: {e}"));
-                            failed_candidates += 1;
-                            continue;
-                        }
+            let mut refreshed_owned;
+            let mut account = match refresh_for_dispatch(&state, account).await {
+                Ok(Some(fresh)) => { refreshed_owned = fresh; &refreshed_owned }
+                Ok(None) => account,
+                Err(error) => { last_error = Some(error); failed_candidates += 1; continue 'candidate; }
+            };
+            let gemini_upstream = llmux_core::adapters::is_gemini_pro(account);
+            let gemini_body = if gemini_upstream {
+                Some(llmux_core::proxy::gemini_openai::chat_to_gemini(&forward_body, &model_name))
+            } else {
+                None
+            };
+            let mut provider_request = if let Some(gb) = &gemini_body {
+                match llmux_core::code_assist::build_request(
+                    &state.pool,
+                    account,
+                    &model_name,
+                    gb,
+                    streaming,
+                )
+                .await
+                {
+                    Ok(req) => req,
+                    Err(e) => {
+                        last_error = Some(format!("Gemini Pro request build failed: {e}"));
+                        failed_candidates += 1;
+                        continue 'candidate;
                     }
                 }
-                Err(e) => {
-                    // refresh 失败 = 凭据彻底失效。别的账户还能试 —— continue 让 failover 继续。
-                    last_error = Some(format!("Codex token refresh failed for {}: {e}（凭据失效，请重新登录）", account.alias));
-                    failed_candidates += 1;
-                    continue;
-                }
+            } else {
+                build_target_request(account, target, &forward_body, &anthropic_beta)
+            };
+            provider_request.first_byte_timeout_secs = res.first_byte_timeout_secs;
+            let log_url = provider_request.url.clone();
+            tracing::info!("⚡ {} → {} → {} [ingress={:?} target={:?}]", account.alias, model_name, log_url, ingress, target);
+            if let Some(tx) = &state.tui_tx {
+                let _ = tx.send(TuiEvent::Dispatch {
+                    timestamp: time::OffsetDateTime::now_utc().format(&DISPATCH_TIME_FMT).unwrap_or_default(),
+                    account: account.alias.clone(),
+                    model: model_name.clone(),
+                    url: log_url.clone(),
+                    tag: dispatch_tag.clone(),
+                });
             }
-        }
-        // Gemini Pro 401：强制刷新一次并重建 Antigravity 请求，只重试一次。
-        if gemini_upstream && status == axum::http::StatusCode::UNAUTHORIZED {
-            match llmux_core::gemini_auth::refresh_and_save(&state.pool, account, &state.master_key).await {
-                Ok(fresh) => {
-                    refreshed_owned = fresh;
-                    account = &refreshed_owned;
-                    match llmux_core::code_assist::build_request(
-                        &state.pool,
-                        account,
-                        &model_name,
-                        gemini_body.as_ref().unwrap_or(&forward_body),
-                        streaming,
-                    )
-                    .await
-                    {
-                        Ok(req) => {
-                            provider_request = req;
-                            match execute_provider_request(&provider_request).await {
-                                Ok(r) => { status = r.status(); response = r; }
-                                Err(e) => {
-                                    last_error = Some(format!("Gemini Pro retry failed after 401: {e}"));
-                                    failed_candidates += 1;
-                                    continue;
-                                }
+
+            attempted_account = Some(account.id);
+            note_protocol_attempt(ingress, target, &effective_model, observed_at);
+            let response = match adapters::execute_with_retry_budget(&provider_request, &mut attempts.connect).await {
+                Ok(r) => r,
+                Err(e) => {
+                        tracing::error!("Account {} request failed: {e}", account.id);
+                        last_error = Some(format!("Provider request failed: {e}"));
+                        if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
+                        failed_candidates += 1;
+                        if !definitely_not_connected(&e) { break 'candidate; }
+                        continue 'candidate;
+                }
+            };
+            let mut status = response.status();
+            let mut response = Some(response);
+            let mut auth_error = inspect_auth_error(&mut response, &attempts).await;
+            // codex 原生账户 401 → refresh 后重建请求重试一次
+            //（`backend.go:doAuthenticated` 的 reactive 路径：reload + retry）。
+            if !status.is_success()
+                && status.as_u16() == 401
+                && llmux_core::adapters::is_codex_native(account) && attempts.allow_auth_retry(auth_error.as_deref())
+            {
+                match llmux_core::codex_auth::refresh_and_save(&state.pool, account.id, &account.codex_auth_json).await {
+                    Ok(new_json) => {
+                        tracing::info!("🔑 codex 401 → refreshed token for account {}, retrying once", account.alias);
+                        refreshed_owned = llmux_core::adapters::Account { codex_auth_json: new_json, ..(*account).clone() };
+                        account = &refreshed_owned;
+                        provider_request = build_target_request(account, target, &forward_body, &anthropic_beta);
+                        provider_request.first_byte_timeout_secs = res.first_byte_timeout_secs;
+                        match adapters::execute_with_retry_budget(&provider_request, &mut attempts.connect).await {
+                            Ok(r) => {
+                                status = r.status();
+                                response = Some(r); auth_error = None;
+                            }
+                            Err(e) => {
+                                last_error = Some(format!("Codex retry request failed: {e}"));
+                                failed_candidates += 1;
+                                if !definitely_not_connected(&e) { break 'candidate; }
+                                continue 'candidate;
                             }
                         }
-                        Err(e) => {
-                            last_error = Some(format!("Gemini Pro request rebuild failed after 401: {e}"));
-                            failed_candidates += 1;
-                            continue;
-                        }
+                    }
+                    Err(e) => {
+                        // refresh 失败 = 凭据彻底失效。别的账户还能试 —— continue 让 failover 继续。
+                        last_error = Some(format!("Codex token refresh failed for {}: {e}（凭据失效，请重新登录）", account.alias));
+                        failed_candidates += 1;
+                        continue 'candidate;
                     }
                 }
-                Err(e) => {
-                    last_error = Some(format!("Gemini Pro token refresh failed: {e}（请重新登录）"));
-                    failed_candidates += 1;
+            }
+            // Gemini Pro 401：强制刷新一次并重建 Antigravity 请求，只重试一次。
+            if gemini_upstream && status == axum::http::StatusCode::UNAUTHORIZED && attempts.allow_auth_retry(auth_error.as_deref()) {
+                match llmux_core::gemini_auth::refresh_and_save(&state.pool, account, &state.master_key).await {
+                    Ok(fresh) => {
+                        refreshed_owned = fresh;
+                        account = &refreshed_owned;
+                        match llmux_core::code_assist::build_request(
+                            &state.pool,
+                            account,
+                            &model_name,
+                            gemini_body.as_ref().unwrap_or(&forward_body),
+                            streaming,
+                        )
+                        .await
+                        {
+                            Ok(req) => {
+                                provider_request = req;
+                                match adapters::execute_with_retry_budget(&provider_request, &mut attempts.connect).await {
+                                    Ok(r) => { status = r.status(); response = Some(r); auth_error = None; }
+                                    Err(e) => {
+                                        last_error = Some(format!("Gemini Pro retry failed after 401: {e}"));
+                                        failed_candidates += 1;
+                                        if !definitely_not_connected(&e) { break 'candidate; }
+                                        continue 'candidate;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                last_error = Some(format!("Gemini Pro request rebuild failed after 401: {e}"));
+                                failed_candidates += 1;
+                                continue 'candidate;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_error = Some(format!("Gemini Pro token refresh failed: {e}（请重新登录）"));
+                        failed_candidates += 1;
+                        continue 'candidate;
+                    }
+                }
+            }
+            if !status.is_success() {
+                let error_body = match auth_error { Some(body) => body, None => response.take().unwrap().text().await.unwrap_or_default() };
+                let error_data = serde_json::from_str::<Value>(&error_body).unwrap_or_default();
+                let rejection = attempts.classify(status.as_u16(), &error_data);
+                if rejection == Rejection::Protocol {
+                    llmux_core::protocol::observe_protocol(account, &effective_model, target, false, observed_at);
+                    last_error = Some(format!("Upstream rejected {target:?} for {}", effective_model));
                     continue;
                 }
-            }
-        }
-        if !status.is_success() {
-            let error_body = response.text().await.unwrap_or_default();
-            if super::media::vision_rejection(status.as_u16(), &error_body, &forward_body) {
-                last_error = Some(super::media::NO_VISION.into());
-                failed_candidates += 1;
-                continue;
-            }
-            provider_request.effort.record_rejection(&error_body);
-            // 同一处回错顺便学 max_tokens 上限：客户端发 65536、上游只收
-            // 32768 时整轮 400，不学会就会一直白打（见 max_tokens 模块注释）。
-            provider_request.max_tokens.record_rejection(&error_body);
-            // 另一种 400：参数名本身不被接受（`Unsupported parameter: 'max_tokens'
-            // ... Use 'max_completion_tokens' instead.`，gpt-6/o 系列）。这不是
-            // 数值问题，clamp 救不了 —— 得改名重发。
-            if llmux_core::max_tokens::is_param_name_rejection(&error_body) {
-                llmux_core::max_tokens::note_completion_rename(&account.provider_id, &model_name);
-                tracing::info!("🚫 {} / {} requires max_completion_tokens — will rename on next request", account.alias, model_name);
-            }
-            // 上游拒了 prompt_cache_breakpoint → 记下来，后续不再发。
-            if error_body.contains("prompt_cache_breakpoint") || error_body.contains("cache_breakpoint") {
-                state.note_cache_breakpoint_unsupported(&account.provider_id);
-                tracing::info!("🚫 {} rejected prompt_cache_breakpoint — will not send again", account.alias);
-            }
-            // 上游拒了这个档位 → 记下来，后续请求不再重复失败。
-            // 没有这一步，请求前解析只生效一次，整个机制等于空操作。
-
-            // Runtime fallback: responses unsupported → account default protocol
-            // (NOT hard-coded chat). Only relevant for Default/Auto mode.
-            if target == Protocol::Responses
-                && llmux_core::proxy::responses::is_responses_unsupported(&error_body)
-                && mode == DownstreamMode::Default
-            {
-                let fallback = default_protocol_for(&account);
-                tracing::warn!("[dispatch_with_conversion] {} responses unsupported, fallback to {:?}", model_name, fallback);
-                if fallback != Protocol::Responses {
-                    // Reverse-convert the original ingress body to the fallback protocol and
-                    // re-enter the main v1 dispatcher (ingress-aware, headers preserved via
-                    // dispatch_with_conversion's own auth handling — pass original headers).
-                    let fallback_body = {
-                        let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-                        match (ingress, fallback) {
-                            (Protocol::Chat, Protocol::Chat) => patched.clone(),
-                            (Protocol::Chat, Protocol::Messages) => match openai_to_anthropic_request(&patched, &model_name) {
-                                Ok(b) => b, Err(_) => patched.clone(),
-                            },
-                            (Protocol::Messages, Protocol::Messages) => patched.clone(),
-                            (Protocol::Messages, Protocol::Chat) => match llmux_core::proxy::anthropic_openai::anthropic_to_openai_request_with(&patched, &model_name, add_bp) {
-                                Ok(b) => b, Err(_) => patched.clone(),
-                            },
-                            (Protocol::Messages, Protocol::Responses) => match llmux_core::proxy::responses::anthropic_to_responses(&patched, &model_name) { b => b },
-                            (Protocol::Chat, Protocol::Responses) => match llmux_core::proxy::responses::chat_to_responses(&patched, &model_name) { b => b },
-                            (Protocol::Responses, Protocol::Chat) => llmux_core::proxy::responses::responses_req_to_chat_req(&patched),
-                            (Protocol::Responses, Protocol::Messages) => llmux_core::proxy::responses::responses_req_to_anthropic_req(&patched, &model_name),
-                            _ => patched.clone(),
-                        }
-                    };
-                    let endpoint = match fallback {
-                        Protocol::Chat => "chat/completions",
-                        Protocol::Responses => "responses",
-                        Protocol::Messages => "v1/messages",
-                    };
-                    return openai_dispatch(state, auth, uri, headers, fallback_body, endpoint).await;
+                if llmux_core::protocol::rejection_only(&error_data) && status.is_client_error() && super::media::vision_rejection(status.as_u16(), &error_body, &forward_body) {
+                    last_error = Some(super::media::NO_VISION.into());
+                    failed_candidates += 1;
+                    continue 'candidate;
                 }
-            }
-            last_error = Some(format!("Provider returned {status}: {error_body}"));
-            last_status = Some(status.as_u16());
-            if is_retryable_status(status.as_u16()) {
-                // 429 → 记冷却，见 anthropic.rs 同处注释。
-                super::helpers::note_upstream_throttle(&state.pool, account.id, &model_name, &error_body).await;
-                if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
-                failed_candidates += 1;
-                continue;
-            }
-            let latency_ms = start.elapsed().as_millis() as i64;
-            spawn_log_usage(state.pool.clone(), (*account).clone(), provider_request.logged_model(&effective_model).to_string(), res.provider_id.clone(), 0, 0, 0, 0, latency_ms, false, last_error.clone(), Some(latency_ms), false, UsageAttribution::current());
-            send_tui_request(&state.tui_tx, normalized_uri.path(), status.as_u16(), start, &model_name);
-            if let Ok(v) = serde_json::from_str::<Value>(&error_body) { return (status, Json(v)).into_response(); }
-            return (status, error_body).into_response();
-        }
-
-        if streaming {
-            if gemini_upstream && !matches!(back, Back::Passthrough | Back::MessagesFromChat) {
-                return crate::error::simple_error(format!("Gemini Pro 账户不支持这种流式出口：{back:?}"), StatusCode::BAD_GATEWAY);
-            }
-            provider_request.effort.record_success();
-            if gemini_upstream || !matches!(back, Back::Passthrough) {
-                state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-            }
-            return stream_reply(response.into(), StreamReply {
-                back, messages: is_anthropic, model: &model_name, account,
-                pool: state.pool.clone(), start, usage_override,
-                body: if gemini_upstream { &provider_request.body } else { &forward_body },
-                gemini_model: gemini_upstream.then(|| provider_request.logged_model(&effective_model)),
-                custom_tools: &custom_tools, tracker: None,
-            }).await;
-        }
-        let (mut payload, pt, ct, cr, cc) = match nonstream_reply(response, account, &provider_request.body,
-            back, target, gemini_upstream, &model_name, &custom_tools).await {
-            Ok(reply) => reply,
-            Err(reason) => {
-                last_error = Some(reason);
+                provider_request.effort.record_rejection(&error_body);
+                // 同一处回错顺便学 max_tokens 上限：客户端发 65536、上游只收
+                // 32768 时整轮 400，不学会就会一直白打（见 max_tokens 模块注释）。
+                provider_request.max_tokens.record_rejection(&error_body);
+                // 另一种 400：参数名本身不被接受（`Unsupported parameter: 'max_tokens'
+                // ... Use 'max_completion_tokens' instead.`，gpt-6/o 系列）。这不是
+                // 数值问题，clamp 救不了 —— 得改名重发。
+                if llmux_core::max_tokens::is_param_name_rejection(&error_body) {
+                    llmux_core::max_tokens::note_completion_rename(&account.provider_id, &model_name);
+                    tracing::info!("🚫 {} / {} requires max_completion_tokens — will rename on next request", account.alias, model_name);
+                }
+                // 上游拒了 prompt_cache_breakpoint → 记下来，后续不再发。
+                if error_body.contains("prompt_cache_breakpoint") || error_body.contains("cache_breakpoint") {
+                    state.note_cache_breakpoint_unsupported(&account.provider_id);
+                    tracing::info!("🚫 {} rejected prompt_cache_breakpoint — will not send again", account.alias);
+                }
+                last_error = Some(format!("Provider returned {status}: {error_body}"));
                 last_status = Some(status.as_u16());
-                if account.id == preferred_id {
-                    state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, None, false);
+                if rejection == Rejection::Candidate {
+                    // 429 → 记冷却，见 anthropic.rs 同处注释。
+                    super::helpers::note_upstream_throttle(&state.pool, account.id, &model_name, &error_body).await;
+                    if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
+                    failed_candidates += 1;
+                    continue 'candidate;
                 }
-                failed_candidates += 1;
-                continue;
+                let latency_ms = start.elapsed().as_millis() as i64;
+                spawn_log_usage(state.pool.clone(), (*account).clone(), provider_request.logged_model(&effective_model).to_string(), res.provider_id.clone(), attempts.usage.0, attempts.usage.1, attempts.usage.2, attempts.usage.3, latency_ms, false, last_error.clone(), Some(latency_ms), streaming, UsageAttribution::current());
+                send_tui_request(&state.tui_tx, normalized_uri.path(), status.as_u16(), start, &model_name);
+                if let Ok(v) = serde_json::from_str::<Value>(&error_body) { return (status, Json(v)).into_response(); }
+                return (status, error_body).into_response();
             }
-        };
-        provider_request.effort.record_success();
-        let latency = start.elapsed().as_millis() as i64;
-        let (logged_model, provider) = if gemini_upstream {
-            (provider_request.logged_model(&effective_model).to_string(), account.provider_id.clone())
-        } else { (effective_model.clone(), res.provider_id.clone()) };
-        spawn_log_usage(state.pool.clone(), (*account).clone(), logged_model, provider,
-            pt, ct, cr, cc, latency, true, None, Some(latency), false, UsageAttribution::current());
-        state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
-        send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-        if let (Some(tokens), true) = (usage_override, is_anthropic) {
-            super::anthropic::apply_estimated_usage(&mut payload, tokens);
+
+            let response = response.expect("successful response");
+            if streaming {
+                provider_request.effort.record_success();
+                if gemini_upstream || !matches!(back, Back::Passthrough) {
+                    state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
+                    send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
+                }
+                return stream_reply(response.into(), StreamReply {
+                    back, messages: is_anthropic, model: &model_name, account,
+                    pool: state.pool.clone(), start, usage_override,
+                    body: if gemini_upstream { &provider_request.body } else { &forward_body },
+                    gemini_model: gemini_upstream.then(|| provider_request.logged_model(&effective_model)),
+                    custom_tools: &custom_tools, tracker: None,
+                }).await;
+            }
+            let (mut payload, pt, ct, cr, cc) = match nonstream_reply(response, account, &provider_request.body,
+                target, observed_at, &mut attempts, back, gemini_upstream, &effective_model, &custom_tools).await {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    last_error = Some(reason);
+                    last_status = Some(status.as_u16());
+                    if account.id == preferred_id {
+                        state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, None, false);
+                    }
+                    failed_candidates += 1;
+                    if !attempts.capacity { break 'candidate; }
+                    continue 'candidate;
+                }
+            };
+            provider_request.effort.record_success();
+            let latency = start.elapsed().as_millis() as i64;
+            let (logged_model, provider) = if gemini_upstream {
+                (provider_request.logged_model(&effective_model).to_string(), account.provider_id.clone())
+            } else { (effective_model.clone(), res.provider_id.clone()) };
+            spawn_log_usage(state.pool.clone(), (*account).clone(), logged_model, provider,
+                pt, ct, cr, cc, latency, true, None, Some(latency), false, UsageAttribution::current());
+            state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
+            send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
+            if let (Some(tokens), true) = (usage_override, is_anthropic) {
+                super::anthropic::apply_estimated_usage(&mut payload, tokens);
+            }
+            return Json(payload).into_response();
         }
-        return Json(payload).into_response();
+        failed_candidates += 1;
+        last_error.get_or_insert_with(|| "No compatible upstream protocol".to_owned());
+    }
+    if let (None, Some(reason)) = (attempted_account, attempts.incompatible) {
+        return middleware::send_error(reason, "invalid_request_error", StatusCode::BAD_REQUEST, is_anthropic);
     }
     { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
     let error_msg = last_error.clone().unwrap_or_else(|| "All accounts exhausted".to_string());
     // 耗尽也要落库 —— 之前这条路径不记，前端失败率面板完全看不到这些 502。
-    if let Some(account) = ordered_accounts.first() {
+    if let Some(account) = ordered_accounts.iter().find(|a| Some(a.id) == attempted_account).or_else(|| ordered_accounts.first()) {
         let latency_ms = start.elapsed().as_millis() as i64;
-        spawn_log_usage(state.pool.clone(), (*account).clone(), model_name.clone(), res.provider_id.clone(), 0, 0, 0, 0, latency_ms, false, Some(error_msg.clone()), Some(latency_ms), false, UsageAttribution::current());
+        spawn_log_usage(state.pool.clone(), (*account).clone(), model_name.clone(), res.provider_id.clone(), attempts.usage.0, attempts.usage.1, attempts.usage.2, attempts.usage.3, latency_ms, false, Some(error_msg.clone()), Some(latency_ms), streaming, UsageAttribution::current());
     }
     let exhausted_status = super::helpers::exhausted_status(
         cooled_skips,
@@ -1147,7 +1128,8 @@ pub(crate) async fn dispatch_with_conversion(
 /// Only a validated body can finish a candidate. The caller owns routing and cooldowns.
 async fn nonstream_reply(
     response: reqwest::Response, account: &adapters::Account, request: &Value,
-    back: Back, target: Protocol, gemini: bool, model: &str, custom_tools: &HashSet<String>,
+    target: Protocol, observed_at: Instant, attempts: &mut Attempts,
+    back: Back, gemini: bool, model: &str, custom_tools: &HashSet<String>,
 ) -> Result<(Value, i64, i64, i64, i64), String> {
     let bytes = response.bytes().await.map_err(|e| format!("Failed to read response: {e}"))?;
     let mut data = match serde_json::from_slice(&bytes) {
@@ -1162,9 +1144,14 @@ async fn nonstream_reply(
         if raw.get("candidates").is_none() { return Err("Antigravity returned no candidates".into()); }
         data = llmux_core::proxy::gemini_openai::gemini_to_chat(&raw, model);
     }
-    if let Some(reason) = upstream_responses_failure(back, target, &data) {
+    if let Some(reason) = llmux_core::proxy::upstream_failure(&data) {
+        attempts.classify(200, &data);
         tracing::warn!("🔀 {} 回了 HTTP 200 但响应体是失败：[{}]", account.alias, reason);
         return Err(format!("Upstream reported a failed response: {reason}"));
+    }
+    attempts.usage = passthrough_usage(&data);
+    if !llmux_core::protocol::valid_success(target, &data) {
+        return Err(format!("Invalid {target:?} response from upstream"));
     }
     let reply = back_convert_non_streaming(back, data, model, custom_tools);
     if matches!(back, Back::ResponsesFromChat) {
@@ -1172,6 +1159,7 @@ async fn nonstream_reply(
             return Err(reason);
         }
     }
+    llmux_core::protocol::observe_protocol(account, model, target, true, observed_at);
     Ok(reply)
 }
 
@@ -1193,7 +1181,7 @@ fn back_convert_non_streaming(back: Back, data: Value, model: &str, custom_tools
 /// Usage for same-protocol passthrough (no back-conversion): upstream `data`
 /// is returned verbatim, so its shape matches the ingress protocol. Detect the
 /// shape and extract cache tokens accordingly.
-fn passthrough_usage(data: &Value) -> (i64, i64, i64, i64) {
+pub(super) fn passthrough_usage(data: &Value) -> (i64, i64, i64, i64) {
     let usage = &data["usage"];
     if !usage.is_object() {
         return (0, 0, 0, 0);
@@ -1404,7 +1392,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let active = agg.active.min(len.saturating_sub(1));
-    let mode = DownstreamMode::from_str(agg.upstream_api.as_str());
+    let mode = DownstreamMode::Default;
+    let mut attempts = Attempts::new();
     let start = Instant::now();
     // 同 dispatch_with_conversion：prompt 估算只在 Messages ingress 且账户被
     // `usage_estimate_accounts` 标记时下发（见 llmux_core::usage_estimate）。
@@ -1450,6 +1439,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     // 锁形同虚设（2026-10-31 用户明确要求「失败也不切换」）。
     // 自适应主节点软断路 / 粘性路由 / 溢出切换的完整顺序由 core planner
     // 给出；硬失败 3-confirm 迁移、冷却与 stale 跳过语义保持不变。
+    if !body["previous_response_id"].is_null() && agg.candidates.len() != 1 {
+        return middleware::send_error("Ambiguous previous_response_id binding", "invalid_request_error", StatusCode::BAD_REQUEST, is_anthropic);
+    }
     let analysis = super::smart_route::analyze_for_ingress(ingress, &headers, &body);
     let strategy = if agg.adaptive_split {
         llmux_core::smart_route::RouteStrategy::Adaptive
@@ -1498,7 +1490,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         );
     }
     let mut in_flight_guard: Option<llmux_core::smart_route::InFlightGuard> = None;
-    for (pos, &i) in order.iter().enumerate() {
+    'candidate: for (pos, &i) in order.iter().enumerate() {
         // A guard from a failed previous candidate ends before any skip checks or
         // waits for the next candidate; the stream handoff moves it into tracker.
         drop(in_flight_guard.take());
@@ -1531,12 +1523,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             continue;
         }
         // Per-candidate target computation (Task 6).
-        let mut target = tool_aware_target(ingress, mode, &account, &cand.model, &custom_tools);
-        if !llmux_core::protocol::supports(&account, target) {
-            crate::routes::v1::helpers::note_skip_reason(&mut last_error, format!("Candidate {} account {} does not support {:?} target", i, cand.account_id, target));
-            failed_candidates += 1;
-            continue;
-        }
         match refresh_for_dispatch(&state, &account).await {
             Ok(Some(fresh)) => account = fresh,
             Ok(None) => {}
@@ -1558,216 +1544,482 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         };
         patched["model"] = Value::String(cand_effective_model.clone());
         let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-        let (forward_body, mut back) = match forward_and_back(ingress, target, &patched, &cand_effective_model, add_bp) {
-            Ok(pair) => pair,
-            Err(e) => {
-                last_error = Some(format!("Request conversion failed: {e}"));
-                failed_candidates += 1;
-                continue;
-            }
-        };
-        let gemini_upstream_agg = llmux_core::adapters::is_gemini_pro(&account);
-        let gemini_body_agg = if gemini_upstream_agg {
-            Some(llmux_core::proxy::gemini_openai::chat_to_gemini(&forward_body, &cand.model))
-        } else {
-            None
-        };
-        let mut provider_request = if let Some(gb) = &gemini_body_agg {
-            match llmux_core::code_assist::build_request(
-                &state.pool,
-                &account,
-                &cand.model,
-                gb,
-                streaming,
-            )
-            .await
-            {
-                Ok(req) => req,
+        let targets = attempts.targets(ingress, &account, &cand_effective_model, &custom_tools, &patched);
+        for target in targets {
+            let observed_at = Instant::now();
+            attempts.capacity = false;
+            let (forward_body, back) = match forward_and_back(ingress, target, &patched, &cand_effective_model, add_bp) {
+                Ok(pair) => pair,
                 Err(e) => {
-                    last_error = Some(format!("Gemini Pro request build failed: {e}"));
-                    failed_candidates += 1;
+                    last_error = Some(format!("Request conversion failed: {e}"));
+
                     continue;
                 }
-            }
-        } else {
-            build_target_request(&account, target, &forward_body, &anthropic_beta)
-        };
-        // 完整转发：别名自己配的首字节超时优先于聚合的。`of` 这类别名把超时抬到
-        // 90s 是有具体原因的（大 prompt 冷前缀 prefill 要 100s+），候选不在聚合里
-        // 继承它，就会被聚合自己的默认值掐断 —— 那是把调好的配置改回坏的样子。
-        provider_request.first_byte_timeout_secs = cand
-            .first_byte_timeout_secs
-            .or(agg.first_byte_timeout_secs);
-        tracing::info!("🔀 [agg:{} V={}] {} → {} → {} [{:?}→{:?}] outbound_shape={}", alias, active, account.alias, cand.model, provider_request.url, ingress, target, responses_body_shape(&forward_body));
-        if let Some(tx) = &state.tui_tx {
-            let _ = tx.send(TuiEvent::Dispatch {
-                timestamp: time::OffsetDateTime::now_utc().format(&DISPATCH_TIME_FMT).unwrap_or_default(),
-                account: account.alias.clone(),
-                model: cand.model.clone(),
-                url: provider_request.url.clone(),
-                tag: Some(format!("agg:{alias}")),
-            });
-        }
-        let mut request_capture = if ingress == Protocol::Messages {
-            if let Some(raw_body) = raw_ingress_body.as_ref() {
-                let log_dir = std::env::var("LOG_DIR")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|_| state.data_dir.clone());
-                super::request_capture::RequestCapture::claim(
-                    &log_dir,
-                    &state.master_key,
-                    &alias,
-                    body.get("model").and_then(Value::as_str).unwrap_or_default(),
-                    &cand.model,
-                    raw_body,
-                    &provider_request.method,
-                    &provider_request.url,
-                    &provider_request.headers,
-                    &provider_request.body,
-                )
-                .await
+            };
+            let gemini_upstream_agg = llmux_core::adapters::is_gemini_pro(&account);
+            let gemini_body_agg = if gemini_upstream_agg {
+                Some(llmux_core::proxy::gemini_openai::chat_to_gemini(&forward_body, &cand.model))
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        // 走到这里说明前面那些「没试过」的分支都没触发 —— 锚点被真的尝试了。
-        UsageAttribution::note_aggregate_candidate(&alias, i);
-        last_attempt = Some(i);
-        if i == active { anchor_attempted = true; }
-        let adaptive_enabled = agg.adaptive_split && !agg.locked;
-        let gate_now = Instant::now();
-        let cached_est = if adaptive_enabled {
-            analysis
-                .prefix_hash
-                .and_then(|prefix| {
-                    llmux_core::session_affinity::global()
-                        .lock()
-                        .ok()
-                        .and_then(|aff| aff.lookup_warm(cand.account_id, prefix, gate_now))
-                        .map(|rec| rec.cached_tokens)
-                })
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let uncached_est_tokens = if adaptive_enabled {
-            analysis.est_prompt_tokens.saturating_sub(cached_est.min(analysis.est_prompt_tokens))
-        } else {
-            0
-        };
-        let gate_health = llmux_core::perf::global()
-            .lock()
-            .ok()
-            .map(|reg| reg.node_health(cand.account_id, &cand.model, gate_now))
-            .unwrap_or_default();
-        let alias_timeout_ms = provider_request
-            .first_byte_timeout_secs
-            .map(|secs| secs as f64 * 1000.0);
-        let has_later = order[pos + 1..].iter().any(|&j| {
-            smart_plan
-                .candidate_usable
-                .get(j)
-                .copied()
-                .unwrap_or_else(|| {
-                    crate::routes::v1::helpers::stale_candidate_reason(&agg.candidates[j]).is_none()
-                })
-        });
-        let gate_candidate =
-            streaming && adaptive_enabled && live_adaptive && has_later;
-        let gate = gate_candidate.then(|| {
-            let escape = llmux_core::adaptive::escape_budget(
-                &gate_health,
-                uncached_est_tokens,
-                alias_timeout_ms,
-            );
-            GateRuntime {
-                started: gate_now,
-                deadline: tokio::time::Instant::now()
-                    + std::time::Duration::from_secs_f64(escape.budget_ms.max(1.0) / 1000.0),
-                escape,
-                uncached_est_tokens,
-            }
-        });
-        let gate_deadline = gate.as_ref().map(|g| g.deadline);
-        let mut candidate_trial = if i == active {
-            unconsumed_trial.take()
-        } else {
-            None
-        };
-        // Track bounded in-flight concurrency through this upstream call and,
-        // for streaming hits, until the streaming task finishes (outer guard).
-        in_flight_guard = Some(llmux_core::smart_route::begin_in_flight(
-            cand.account_id,
-            &cand.model,
-        ));
-        // `Option` because a failed response must be read (`.text()` moves it)
-        // before the Messages-fallback retry can install a replacement.
-        let mut response = Some(match execute_for_candidate(&provider_request, gate_deadline).await {
-            Ok(r) => r,
-            Err(GatedExecError::Timeout) => {
-                if let Some(capture) = request_capture.take() {
-                    capture
-                        .finish(None, None, Some("streaming first frame timeout".to_string()))
-                        .await;
-                }
-                drop(in_flight_guard.take());
-                let gate = gate.expect("gated timeout must carry gate runtime");
-                let next_candidate = order.get(pos + 1).copied();
-                handle_stream_escape_timeout(
-                    &state,
-                    &alias,
-                    i,
-                    active,
+            };
+            let mut provider_request = if let Some(gb) = &gemini_body_agg {
+                match llmux_core::code_assist::build_request(
+                    &state.pool,
                     &account,
                     &cand.model,
-                    &gate,
-                    &mut candidate_trial,
-                    &mut anchor_attempted,
-                    &mut last_error,
-                    &mut failed_candidates,
-                    next_candidate,
+                    gb,
+                    streaming,
+                )
+                .await
+                {
+                    Ok(req) => req,
+                    Err(e) => {
+                        last_error = Some(format!("Gemini Pro request build failed: {e}"));
+                        failed_candidates += 1;
+                        continue 'candidate;
+                    }
+                }
+            } else {
+                build_target_request(&account, target, &forward_body, &anthropic_beta)
+            };
+            // 完整转发：别名自己配的首字节超时优先于聚合的。`of` 这类别名把超时抬到
+            // 90s 是有具体原因的（大 prompt 冷前缀 prefill 要 100s+），候选不在聚合里
+            // 继承它，就会被聚合自己的默认值掐断 —— 那是把调好的配置改回坏的样子。
+            provider_request.first_byte_timeout_secs = cand
+                .first_byte_timeout_secs
+                .or(agg.first_byte_timeout_secs);
+            tracing::info!("🔀 [agg:{} V={}] {} → {} → {} [{:?}→{:?}] outbound_shape={}", alias, active, account.alias, cand.model, provider_request.url, ingress, target, responses_body_shape(&forward_body));
+            if let Some(tx) = &state.tui_tx {
+                let _ = tx.send(TuiEvent::Dispatch {
+                    timestamp: time::OffsetDateTime::now_utc().format(&DISPATCH_TIME_FMT).unwrap_or_default(),
+                    account: account.alias.clone(),
+                    model: cand.model.clone(),
+                    url: provider_request.url.clone(),
+                    tag: Some(format!("agg:{alias}")),
+                });
+            }
+            let mut request_capture = if ingress == Protocol::Messages {
+                if let Some(raw_body) = raw_ingress_body.as_ref() {
+                    let log_dir = std::env::var("LOG_DIR")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|_| state.data_dir.clone());
+                    super::request_capture::RequestCapture::claim(
+                        &log_dir,
+                        &state.master_key,
+                        &alias,
+                        body.get("model").and_then(Value::as_str).unwrap_or_default(),
+                        &cand.model,
+                        raw_body,
+                        &provider_request.method,
+                        &provider_request.url,
+                        &provider_request.headers,
+                        &provider_request.body,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // 走到这里说明前面那些「没试过」的分支都没触发 —— 锚点被真的尝试了。
+            UsageAttribution::note_aggregate_candidate(&alias, i);
+            last_attempt = Some(i);
+            note_protocol_attempt(ingress, target, &cand_effective_model, observed_at);
+            if i == active { anchor_attempted = true; }
+            let adaptive_enabled = agg.adaptive_split && !agg.locked;
+            let gate_now = Instant::now();
+            let cached_est = if adaptive_enabled {
+                analysis
+                    .prefix_hash
+                    .and_then(|prefix| {
+                        llmux_core::session_affinity::global()
+                            .lock()
+                            .ok()
+                            .and_then(|aff| aff.lookup_warm(cand.account_id, prefix, gate_now))
+                            .map(|rec| rec.cached_tokens)
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let uncached_est_tokens = if adaptive_enabled {
+                analysis.est_prompt_tokens.saturating_sub(cached_est.min(analysis.est_prompt_tokens))
+            } else {
+                0
+            };
+            let gate_health = llmux_core::perf::global()
+                .lock()
+                .ok()
+                .map(|reg| reg.node_health(cand.account_id, &cand.model, gate_now))
+                .unwrap_or_default();
+            let alias_timeout_ms = provider_request
+                .first_byte_timeout_secs
+                .map(|secs| secs as f64 * 1000.0);
+            let has_later = order[pos + 1..].iter().any(|&j| {
+                smart_plan
+                    .candidate_usable
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        crate::routes::v1::helpers::stale_candidate_reason(&agg.candidates[j]).is_none()
+                    })
+            });
+            let gate_candidate =
+                streaming && adaptive_enabled && live_adaptive && has_later;
+            let gate = gate_candidate.then(|| {
+                let escape = llmux_core::adaptive::escape_budget(
+                    &gate_health,
+                    uncached_est_tokens,
+                    alias_timeout_ms,
                 );
-                continue;
-            }
-            Err(GatedExecError::Error(e)) => {
-                if let Some(capture) = request_capture.take() {
-                    capture.finish(None, None, Some(e.to_string())).await;
+                GateRuntime {
+                    started: gate_now,
+                    deadline: tokio::time::Instant::now()
+                        + std::time::Duration::from_secs_f64(escape.budget_ms.max(1.0) / 1000.0),
+                    escape,
+                    uncached_est_tokens,
                 }
-                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                last_error = Some(format!("Provider request failed: {e}"));
-                if let Some(tx) = &state.tui_tx {
-                    let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: 0, message: format!("Network error: {e}") });
+            });
+            let gate_deadline = gate.as_ref().map(|g| g.deadline);
+            let mut candidate_trial = if i == active {
+                unconsumed_trial.take()
+            } else {
+                None
+            };
+            // Track bounded in-flight concurrency through this upstream call and,
+            // for streaming hits, until the streaming task finishes (outer guard).
+            in_flight_guard = Some(llmux_core::smart_route::begin_in_flight(
+                cand.account_id,
+                &cand.model,
+            ));
+            // `Option` because a failed response must be read (`.text()` moves it)
+            // before the Messages-fallback retry can install a replacement.
+            let mut response = Some(match execute_for_candidate(&provider_request, gate_deadline, &mut attempts.connect).await {
+                Ok(r) => r,
+                Err(GatedExecError::Timeout) => {
+                    if let Some(capture) = request_capture.take() {
+                        capture
+                            .finish(None, None, Some("streaming first frame timeout".to_string()))
+                            .await;
+                    }
+                    drop(in_flight_guard.take());
+                    let gate = gate.expect("gated timeout must carry gate runtime");
+                    let next_candidate = order.get(pos + 1).copied();
+                    handle_stream_escape_timeout(
+                        &state,
+                        &alias,
+                        i,
+                        active,
+                        &account,
+                        &cand.model,
+                        &gate,
+                        &mut candidate_trial,
+                        &mut anchor_attempted,
+                        &mut last_error,
+                        &mut failed_candidates,
+                        next_candidate,
+                    );
+                    break 'candidate;
                 }
-                failed_candidates += 1;
-                continue;
-            }
-        });
-        let mut status = response.as_ref().expect("response just built").status();
-        // codex 原生账户 401 → refresh 后重建请求重试一次
-        //（`backend.go:doAuthenticated` 的 reactive 路径），与普通 dispatcher 同逻辑。
-        if !status.is_success()
-            && status.as_u16() == 401
-            && llmux_core::adapters::is_codex_native(&account)
-        {
-            match llmux_core::codex_auth::refresh_and_save(&state.pool, account.id, &account.codex_auth_json).await {
-                Ok(new_json) => {
-                    tracing::info!("🔑 codex 401 → refreshed token for account {}, retrying once", account.alias);
-                    account = llmux_core::adapters::Account { codex_auth_json: new_json, ..account.clone() };
-                    let mut retry = build_target_request(&account, target, &forward_body, &anthropic_beta);
-                    retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
-                    match execute_for_candidate(&retry, gate_deadline).await {
-                        Ok(r) => { status = r.status(); response = Some(r); provider_request = retry; }
-                        Err(GatedExecError::Timeout) => {
-                            if let Some(capture) = request_capture.take() {
-                                capture
-                                    .finish(None, None, Some("streaming first frame timeout".to_string()))
-                                    .await;
+                Err(GatedExecError::Error(e)) => {
+                    if let Some(capture) = request_capture.take() {
+                        capture.finish(None, None, Some(e.to_string())).await;
+                    }
+                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                    last_error = Some(format!("Provider request failed: {e}"));
+                    if let Some(tx) = &state.tui_tx {
+                        let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: 0, message: format!("Network error: {e}") });
+                    }
+                    failed_candidates += 1;
+                    if !definitely_not_connected(&e) { break 'candidate; }
+                    continue 'candidate;
+                }
+            });
+            let mut status = response.as_ref().expect("response just built").status();
+            let mut auth_error = inspect_auth_error(&mut response, &attempts).await;
+            // codex 原生账户 401 → refresh 后重建请求重试一次
+            //（`backend.go:doAuthenticated` 的 reactive 路径），与普通 dispatcher 同逻辑。
+            if !status.is_success()
+                && status.as_u16() == 401
+                && llmux_core::adapters::is_codex_native(&account) && attempts.allow_auth_retry(auth_error.as_deref())
+            {
+                match llmux_core::codex_auth::refresh_and_save(&state.pool, account.id, &account.codex_auth_json).await {
+                    Ok(new_json) => {
+                        tracing::info!("🔑 codex 401 → refreshed token for account {}, retrying once", account.alias);
+                        account = llmux_core::adapters::Account { codex_auth_json: new_json, ..account.clone() };
+                        let mut retry = build_target_request(&account, target, &forward_body, &anthropic_beta);
+                        retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
+                        match execute_for_candidate(&retry, gate_deadline, &mut attempts.connect).await {
+                            Ok(r) => { status = r.status(); response = Some(r); auth_error = None; provider_request = retry; }
+                            Err(GatedExecError::Timeout) => {
+                                if let Some(capture) = request_capture.take() {
+                                    capture
+                                        .finish(None, None, Some("streaming first frame timeout".to_string()))
+                                        .await;
+                                }
+                                drop(in_flight_guard.take());
+                                let gate = gate.expect("gated timeout must carry gate runtime");
+                                let next_candidate = order.get(pos + 1).copied();
+                                handle_stream_escape_timeout(
+                                    &state,
+                                    &alias,
+                                    i,
+                                    active,
+                                    &account,
+                                    &cand.model,
+                                    &gate,
+                                    &mut candidate_trial,
+                                    &mut anchor_attempted,
+                                    &mut last_error,
+                                    &mut failed_candidates,
+                                    next_candidate,
+                                );
+                                break 'candidate;
                             }
+                            Err(GatedExecError::Error(e)) => {
+                                if let Some(capture) = request_capture.take() {
+                                    capture.finish(None, None, Some(e.to_string())).await;
+                                }
+                                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                                last_error = Some(format!("Codex retry request failed: {e}"));
+                                failed_candidates += 1;
+                                if !definitely_not_connected(&e) { break 'candidate; }
+                                continue 'candidate;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // refresh 失败 = 凭据彻底失效。别的候选还能试 —— continue 让 failover 继续。
+                        settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                        state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                        last_error = Some(format!("Codex token refresh failed for {}: {e}（凭据失效，请重新登录）", account.alias));
+                        failed_candidates += 1;
+                        continue 'candidate;
+                    }
+                }
+            }
+            // Gemini Pro 401：刷新后重建 Antigravity 请求，只重试一次。
+            if !status.is_success()
+                && status.as_u16() == 401
+                && gemini_upstream_agg && attempts.allow_auth_retry(auth_error.as_deref())
+            {
+                match llmux_core::gemini_auth::refresh_and_save(&state.pool, &account, &state.master_key).await {
+                    Ok(fresh) => {
+                        tracing::info!("🔑 gemini-pro 401 → refreshed token for account {}, retrying once", account.alias);
+                        account = fresh;
+                        match llmux_core::code_assist::build_request(
+                            &state.pool,
+                            &account,
+                            &cand.model,
+                            gemini_body_agg.as_ref().unwrap_or(&forward_body),
+                            streaming,
+                        )
+                        .await
+                        {
+                            Ok(mut retry) => {
+                                retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
+                                match execute_for_candidate(&retry, gate_deadline, &mut attempts.connect).await {
+                                    Ok(r) => { status = r.status(); response = Some(r); auth_error = None; provider_request = retry; }
+                                    Err(GatedExecError::Timeout) => {
+                                        if let Some(capture) = request_capture.take() {
+                                            capture
+                                                .finish(None, None, Some("streaming first frame timeout".to_string()))
+                                                .await;
+                                        }
+                                        drop(in_flight_guard.take());
+                                        let gate = gate.expect("gated timeout must carry gate runtime");
+                                        let next_candidate = order.get(pos + 1).copied();
+                                        handle_stream_escape_timeout(
+                                            &state,
+                                            &alias,
+                                            i,
+                                            active,
+                                            &account,
+                                            &cand.model,
+                                            &gate,
+                                            &mut candidate_trial,
+                                            &mut anchor_attempted,
+                                            &mut last_error,
+                                            &mut failed_candidates,
+                                            next_candidate,
+                                        );
+                                        break 'candidate;
+                                    }
+                                    Err(GatedExecError::Error(e)) => {
+                                        if let Some(capture) = request_capture.take() {
+                                            capture.finish(None, None, Some(e.to_string())).await;
+                                        }
+                                        settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                                        state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                                        last_error = Some(format!("Gemini Pro retry request failed: {e}"));
+                                        failed_candidates += 1;
+                                        if !definitely_not_connected(&e) { break 'candidate; }
+                                        continue 'candidate;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                                last_error = Some(format!("Gemini Pro request rebuild failed after 401: {e}"));
+                                failed_candidates += 1;
+                                continue 'candidate;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                        state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                        last_error = Some(format!("Gemini Pro token refresh failed for {}: {e}（请重新登录）", account.alias));
+                        failed_candidates += 1;
+                        continue 'candidate;
+                    }
+                }
+            }
+            if !status.is_success() {
+                let error_body = match auth_error { Some(body) => body, None => response.take().unwrap().text().await.unwrap_or_default() };
+                let error_data = serde_json::from_str::<Value>(&error_body).unwrap_or_default();
+                let rejection = attempts.classify(status.as_u16(), &error_data);
+                if rejection == Rejection::Protocol {
+                    llmux_core::protocol::observe_protocol(&account, &cand_effective_model, target, false, observed_at);
+                    last_error = Some(format!("Upstream rejected {target:?} for {}", cand_effective_model));
+                    drop(in_flight_guard.take());
+                    if i == active { anchor_attempted = false; unconsumed_trial = candidate_trial.take(); }
+                    continue;
+                }
+                if llmux_core::protocol::rejection_only(&error_data) && status.is_client_error() && super::media::vision_rejection(status.as_u16(), &error_body, &forward_body) {
+                    last_error = Some(super::media::NO_VISION.into());
+                    failed_candidates += 1;
+                    if i == active { anchor_attempted = false; }
+                    release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
+                    continue 'candidate;
+                }
+                if let Some(capture) = request_capture.take() {
+                    capture.finish(Some(status.as_u16()), Some(error_body.clone()), None).await;
+                }
+                provider_request.effort.record_rejection(&error_body);
+                // 同一处回错顺便学 max_tokens 上限：客户端发 65536、上游只收
+                // 32768 时整轮 400，不学会就会一直白打（见 max_tokens 模块注释）。
+                provider_request.max_tokens.record_rejection(&error_body);
+                // 上游拒了这个档位 → 记下来，后续请求不再重复失败。
+                // 没有这一步，请求前解析只生效一次，整个机制等于空操作。
+
+                last_error = Some(format!("Provider returned {status}: {error_body}"));
+                last_status = Some(status.as_u16());
+                // 「装不下」不等于「坏了」：跳过这个候选去试更大的，但**不记失败**。
+                // 记失败会触发 3-confirm 迁移，把本来能服务其余请求的候选挤下线，
+                // 而且会自锁（迁移后别名报更大的窗口，客户端不再压缩）。见
+                // helpers::is_request_side_rejection 的实测说明。
+                if status.is_client_error() && llmux_core::protocol::rejection_only(&error_data) && super::helpers::is_request_side_rejection(&error_body) {
+                    tracing::warn!(
+                        "🔀 [agg:{}] {} 的拒绝属于请求侧（上下文/ max_tokens 不合规）— 试下一个，不记失败",
+                        alias,
+                        account.alias
+                    );
+                    // 请求侧的拒绝不是「这个候选坏了」→ 撤掉刚才那一笔尝试记录。
+                    if i == active { anchor_attempted = false; }
+                    release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
+                    failed_candidates += 1;
+                    continue 'candidate;
+                }
+                if rejection == Rejection::Candidate {
+                    // 429 → 记冷却，见 anthropic.rs 同处注释。
+                    super::helpers::note_upstream_throttle(&state.pool, account.id, &cand.model, &error_body).await;
+                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                    if let Some(tx) = &state.tui_tx {
+                        let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: status.as_u16(), message: error_body.clone() });
+                    }
+                    failed_candidates += 1;
+                    continue 'candidate;
+                }
+                if !status.is_success() {
+                    tracing::warn!("🔀 [agg:{}] Account {} (id={}) failed ({}) — stopping (execution uncertain): {}", alias, account.alias, account.id, status.as_u16(), error_body.chars().take(200).collect::<String>());
+                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                    failed_candidates += 1;
+                    break 'candidate;
+                }
+            }
+            let response = response.take().expect("successful response");
+            if let Some(capture) = request_capture.take() {
+                capture.finish(Some(status.as_u16()), None, None).await;
+            }
+            if streaming {
+                let mut stream_resp: Option<UpstreamByteStream> = None;
+                let mut first_frame_excess_ms: Option<f64> = None;
+                if let Some(gate) = gate.as_ref() {
+                    match read_first_stream_frame(response, gate.deadline, gemini_upstream_agg).await {
+                        FirstFrameRead::Arrived { prefix, rest } => {
+                            let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
+                            let now = Instant::now();
+                            let health_after = if let Ok(mut reg) = llmux_core::perf::global().lock() {
+                                reg.record_first_token(
+                                    account.id,
+                                    &cand.model,
+                                    ttft_ms,
+                                    gate.uncached_est_tokens,
+                                    now,
+                                );
+                                reg.node_health(account.id, &cand.model, now)
+                            } else {
+                                gate_health
+                            };
+                            if i == active {
+                                let opened = state
+                                    .aggregate_router
+                                    .lock()
+                                    .unwrap()
+                                    .adaptive
+                                    .observe_first_token(
+                                        account.id,
+                                        &cand.model,
+                                        ttft_ms,
+                                        gate.uncached_est_tokens,
+                                        health_after,
+                                        now,
+                                    );
+                                if opened {
+                                    tracing::info!(
+                                        "⛔ [agg:{}] 主候选 #{} ({}/{}) 首帧排队过慢 → 软断路 Open",
+                                        alias,
+                                        i,
+                                        account.alias,
+                                        cand.model
+                                    );
+                                }
+                            }
+                            let prefill_ms =
+                                f64::from(gate.uncached_est_tokens) * 1000.0 / 2200.0;
+                            let excess_ms = (ttft_ms - prefill_ms).max(0.0);
+                            first_frame_excess_ms = Some(excess_ms);
+                            if adaptive_enabled {
+                                if let Ok(mut aff) =
+                                    llmux_core::session_affinity::global().lock()
+                                {
+                                    aff.pin_session(
+                                        &alias,
+                                        &analysis,
+                                        account.id,
+                                        &cand.model,
+                                        now,
+                                    );
+                                    aff.preupdate_warm(account.id, &analysis, now);
+                                }
+                                UsageAttribution::note_adaptive_context(
+                                    analysis.prefix_hash,
+                                    analysis.est_prompt_tokens,
+                                    gate.uncached_est_tokens,
+                                    true,
+                                );
+                            }
+                            stream_resp = Some(UpstreamByteStream::from_parts(prefix, rest));
+                        }
+                        FirstFrameRead::Timeout => {
                             drop(in_flight_guard.take());
-                            let gate = gate.expect("gated timeout must carry gate runtime");
                             let next_candidate = order.get(pos + 1).copied();
                             handle_stream_escape_timeout(
                                 &state,
@@ -1776,408 +2028,118 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                                 active,
                                 &account,
                                 &cand.model,
-                                &gate,
+                                gate,
                                 &mut candidate_trial,
                                 &mut anchor_attempted,
                                 &mut last_error,
                                 &mut failed_candidates,
                                 next_candidate,
                             );
-                            continue;
-                        }
-                        Err(GatedExecError::Error(e)) => {
-                            if let Some(capture) = request_capture.take() {
-                                capture.finish(None, None, Some(e.to_string())).await;
-                            }
-                            settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                            state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                            last_error = Some(format!("Codex retry request failed: {e}"));
-                            failed_candidates += 1;
-                            continue;
-                        }
-                    }
-                }
-                Err(e) => {
-                    // refresh 失败 = 凭据彻底失效。别的候选还能试 —— continue 让 failover 继续。
-                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                    last_error = Some(format!("Codex token refresh failed for {}: {e}（凭据失效，请重新登录）", account.alias));
-                    failed_candidates += 1;
-                    continue;
-                }
-            }
-        }
-        // Gemini Pro 401：刷新后重建 Antigravity 请求，只重试一次。
-        if !status.is_success()
-            && status.as_u16() == 401
-            && gemini_upstream_agg
-        {
-            match llmux_core::gemini_auth::refresh_and_save(&state.pool, &account, &state.master_key).await {
-                Ok(fresh) => {
-                    tracing::info!("🔑 gemini-pro 401 → refreshed token for account {}, retrying once", account.alias);
-                    account = fresh;
-                    match llmux_core::code_assist::build_request(
-                        &state.pool,
-                        &account,
-                        &cand.model,
-                        gemini_body_agg.as_ref().unwrap_or(&forward_body),
-                        streaming,
-                    )
-                    .await
-                    {
-                        Ok(mut retry) => {
-                            retry.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
-                            match execute_for_candidate(&retry, gate_deadline).await {
-                                Ok(r) => { status = r.status(); response = Some(r); provider_request = retry; }
-                                Err(GatedExecError::Timeout) => {
-                                    if let Some(capture) = request_capture.take() {
-                                        capture
-                                            .finish(None, None, Some("streaming first frame timeout".to_string()))
-                                            .await;
-                                    }
-                                    drop(in_flight_guard.take());
-                                    let gate = gate.expect("gated timeout must carry gate runtime");
-                                    let next_candidate = order.get(pos + 1).copied();
-                                    handle_stream_escape_timeout(
-                                        &state,
-                                        &alias,
-                                        i,
-                                        active,
-                                        &account,
-                                        &cand.model,
-                                        &gate,
-                                        &mut candidate_trial,
-                                        &mut anchor_attempted,
-                                        &mut last_error,
-                                        &mut failed_candidates,
-                                        next_candidate,
-                                    );
-                                    continue;
-                                }
-                                Err(GatedExecError::Error(e)) => {
-                                    if let Some(capture) = request_capture.take() {
-                                        capture.finish(None, None, Some(e.to_string())).await;
-                                    }
-                                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                                    last_error = Some(format!("Gemini Pro retry request failed: {e}"));
-                                    failed_candidates += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                            state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                            last_error = Some(format!("Gemini Pro request rebuild failed after 401: {e}"));
-                            failed_candidates += 1;
-                            continue;
-                        }
-                    }
-                }
-                Err(e) => {
-                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                    last_error = Some(format!("Gemini Pro token refresh failed for {}: {e}（请重新登录）", account.alias));
-                    failed_candidates += 1;
-                    continue;
-                }
-            }
-        }
-        if !status.is_success() {
-            let error_body = response.take().expect("failed response").text().await.unwrap_or_default();
-            if super::media::vision_rejection(status.as_u16(), &error_body, &forward_body) {
-                last_error = Some(super::media::NO_VISION.into());
-                failed_candidates += 1;
-                if i == active { anchor_attempted = false; }
-                release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
-                continue;
-            }
-            if let Some(capture) = request_capture.take() {
-                capture.finish(Some(status.as_u16()), Some(error_body.clone()), None).await;
-            }
-            provider_request.effort.record_rejection(&error_body);
-            // 同一处回错顺便学 max_tokens 上限：客户端发 65536、上游只收
-            // 32768 时整轮 400，不学会就会一直白打（见 max_tokens 模块注释）。
-            provider_request.max_tokens.record_rejection(&error_body);
-            // 上游拒了这个档位 → 记下来，后续请求不再重复失败。
-            // 没有这一步，请求前解析只生效一次，整个机制等于空操作。
-
-            // Runtime fallback: responses unsupported → candidate default protocol.
-            if llmux_core::proxy::responses::is_responses_unsupported(&error_body) && mode == DownstreamMode::Default {
-                let fb = default_protocol_for(&account);
-                tracing::warn!("[agg:{}] candidate {} responses unsupported, default={:?}", alias, i, fb);
-            }
-            last_error = Some(format!("Provider returned {status}: {error_body}"));
-            last_status = Some(status.as_u16());
-            // 「装不下」不等于「坏了」：跳过这个候选去试更大的，但**不记失败**。
-            // 记失败会触发 3-confirm 迁移，把本来能服务其余请求的候选挤下线，
-            // 而且会自锁（迁移后别名报更大的窗口，客户端不再压缩）。见
-            // helpers::is_request_side_rejection 的实测说明。
-            if super::helpers::is_request_side_rejection(&error_body) {
-                tracing::warn!(
-                    "🔀 [agg:{}] {} 的拒绝属于请求侧（上下文/ max_tokens 不合规）— 试下一个，不记失败",
-                    alias,
-                    account.alias
-                );
-                // 请求侧的拒绝不是「这个候选坏了」→ 撤掉刚才那一笔尝试记录。
-                if i == active { anchor_attempted = false; }
-                release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
-                failed_candidates += 1;
-                continue;
-            }
-            if is_retryable_status(status.as_u16()) {
-                // 429 → 记冷却，见 anthropic.rs 同处注释。
-                super::helpers::note_upstream_throttle(&state.pool, account.id, &cand.model, &error_body).await;
-                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                if let Some(tx) = &state.tui_tx {
-                    let _ = tx.send(TuiEvent::Retry { account: account.alias.clone(), status: status.as_u16(), message: error_body.clone() });
-                }
-                failed_candidates += 1;
-                continue;
-            }
-            // 有些网关（GitHub Copilot）只把模型挂在 /v1/messages 上，
-            // /chat/completions 回 `unsupported_api_for_model`。同一个候选换
-            // Messages 目标重试一次 —— 三种入口各自回译（Chat→ChatFromMessages，
-            // Messages→Passthrough，Responses→ResponsesFromMessages）。
-            if target == Protocol::Chat
-                && is_unsupported_api_for_model(&error_body)
-                && llmux_core::protocol::endpoint_for(&account, Protocol::Messages).is_some()
-            {
-                tracing::info!("↩️ [agg:{}] {} rejected /chat/completions — retrying via /v1/messages", alias, account.alias);
-                match forward_and_back(ingress, Protocol::Messages, &patched, &cand.model, add_bp) {
-                    Ok((fb_body, fb_back)) => {
-                        let mut fb_request = build_target_request(&account, Protocol::Messages, &fb_body, &anthropic_beta);
-                        fb_request.first_byte_timeout_secs = cand.first_byte_timeout_secs.or(agg.first_byte_timeout_secs);
-                        match execute_for_candidate(&fb_request, gate_deadline).await {
-                            Ok(fb_response) if fb_response.status().is_success() => {
-                                status = fb_response.status();
-                                response = Some(fb_response);
-                                target = Protocol::Messages;
-                                back = fb_back;
-                                provider_request = fb_request;
-                            }
-                            Ok(fb_response) => tracing::warn!(
-                                "↩️ [agg:{}] /v1/messages fallback returned {} — keeping original error",
-                                alias,
-                                fb_response.status()
-                            ),
-                            Err(GatedExecError::Error(e)) => tracing::warn!("↩️ [agg:{}] /v1/messages fallback failed: {e}", alias),
-                            Err(GatedExecError::Timeout) => tracing::warn!("↩️ [agg:{}] /v1/messages fallback timed out", alias),
-                        }
-                    }
-                    Err(e) => tracing::warn!("↩️ [agg:{}] Messages conversion failed: {e}", alias),
-                }
-            }
-            if !status.is_success() {
-                tracing::warn!("🔀 [agg:{}] Account {} (id={}) failed ({}) — trying next (non-retryable): {}", alias, account.alias, account.id, status.as_u16(), error_body.chars().take(200).collect::<String>());
-                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                failed_candidates += 1;
-                continue;
-            }
-        }
-        let response = response.take().expect("successful response");
-        if let Some(capture) = request_capture.take() {
-            capture.finish(Some(status.as_u16()), None, None).await;
-        }
-        if streaming {
-            // Gemini Pro 只实现了 /v1/chat/completions 的流式回译；Messages/Responses
-            // 流式入口在这里明确失败，而不是把 Gemini SSE 原样吐给客户端。
-            if gemini_upstream_agg && !matches!(back, Back::Passthrough) {
-                settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
-                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                last_error = Some("Gemini Pro 账户目前只支持 /v1/chat/completions 的流式入口".to_string());
-                failed_candidates += 1;
-                continue;
-            }
-            let mut stream_resp: Option<UpstreamByteStream> = None;
-            let mut first_frame_excess_ms: Option<f64> = None;
-            if let Some(gate) = gate.as_ref() {
-                match read_first_stream_frame(response, gate.deadline, gemini_upstream_agg).await {
-                    FirstFrameRead::Arrived { prefix, rest } => {
-                        let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
-                        let now = Instant::now();
-                        let health_after = if let Ok(mut reg) = llmux_core::perf::global().lock() {
-                            reg.record_first_token(
-                                account.id,
-                                &cand.model,
-                                ttft_ms,
-                                gate.uncached_est_tokens,
-                                now,
-                            );
-                            reg.node_health(account.id, &cand.model, now)
-                        } else {
-                            gate_health
-                        };
-                        if i == active {
-                            let opened = state
-                                .aggregate_router
-                                .lock()
-                                .unwrap()
-                                .adaptive
-                                .observe_first_token(
+                            if candidate_trial.is_some() {
+                                settle_trial_failure(
+                                    &state,
                                     account.id,
                                     &cand.model,
-                                    ttft_ms,
-                                    gate.uncached_est_tokens,
-                                    health_after,
-                                    now,
-                                );
-                            if opened {
-                                tracing::info!(
-                                    "⛔ [agg:{}] 主候选 #{} ({}/{}) 首帧排队过慢 → 软断路 Open",
-                                    alias,
-                                    i,
-                                    account.alias,
-                                    cand.model
+                                    &mut candidate_trial,
                                 );
                             }
+                            break 'candidate;
                         }
-                        let prefill_ms =
-                            f64::from(gate.uncached_est_tokens) * 1000.0 / 2200.0;
-                        let excess_ms = (ttft_ms - prefill_ms).max(0.0);
-                        first_frame_excess_ms = Some(excess_ms);
-                        if adaptive_enabled {
-                            if let Ok(mut aff) =
-                                llmux_core::session_affinity::global().lock()
-                            {
-                                aff.pin_session(
-                                    &alias,
-                                    &analysis,
-                                    account.id,
-                                    &cand.model,
-                                    now,
-                                );
-                                aff.preupdate_warm(account.id, &analysis, now);
-                            }
-                            UsageAttribution::note_adaptive_context(
-                                analysis.prefix_hash,
-                                analysis.est_prompt_tokens,
-                                gate.uncached_est_tokens,
-                                true,
-                            );
-                        }
-                        stream_resp = Some(UpstreamByteStream::from_parts(prefix, rest));
-                    }
-                    FirstFrameRead::Timeout => {
-                        drop(in_flight_guard.take());
-                        let next_candidate = order.get(pos + 1).copied();
-                        handle_stream_escape_timeout(
-                            &state,
-                            &alias,
-                            i,
-                            active,
-                            &account,
-                            &cand.model,
-                            gate,
-                            &mut candidate_trial,
-                            &mut anchor_attempted,
-                            &mut last_error,
-                            &mut failed_candidates,
-                            next_candidate,
-                        );
-                        if candidate_trial.is_some() {
+                        FirstFrameRead::UpstreamError { reason } => {
                             settle_trial_failure(
                                 &state,
                                 account.id,
                                 &cand.model,
                                 &mut candidate_trial,
                             );
+                            state
+                                .aggregate_router
+                                .lock()
+                                .unwrap()
+                                .note_candidate_failure(&alias, i, len);
+                            last_error = Some(format!(
+                                "Candidate {i} ({}) returned failed first stream frame: {reason}",
+                                account.alias
+                            ));
+                            failed_candidates += 1;
+                            break 'candidate;
                         }
-                        continue;
+                        FirstFrameRead::Eof { reason } | FirstFrameRead::ReadError { reason } => {
+                            settle_trial_failure(
+                                &state,
+                                account.id,
+                                &cand.model,
+                                &mut candidate_trial,
+                            );
+                            state
+                                .aggregate_router
+                                .lock()
+                                .unwrap()
+                                .note_candidate_failure(&alias, i, len);
+                            last_error = Some(format!(
+                                "Candidate {i} ({}) stream ended before first frame: {reason}",
+                                account.alias
+                            ));
+                            failed_candidates += 1;
+                            break 'candidate;
+                        }
                     }
-                    FirstFrameRead::UpstreamError { reason } => {
-                        settle_trial_failure(
-                            &state,
-                            account.id,
-                            &cand.model,
-                            &mut candidate_trial,
+                } else {
+                    stream_resp = Some(UpstreamByteStream::from_response(response));
+                    if adaptive_enabled {
+                        UsageAttribution::note_adaptive_context(
+                            analysis.prefix_hash,
+                            analysis.est_prompt_tokens,
+                            uncached_est_tokens,
+                            false,
                         );
-                        state
-                            .aggregate_router
-                            .lock()
-                            .unwrap()
-                            .note_candidate_failure(&alias, i, len);
-                        last_error = Some(format!(
-                            "Candidate {i} ({}) returned failed first stream frame: {reason}",
-                            account.alias
-                        ));
-                        failed_candidates += 1;
-                        continue;
-                    }
-                    FirstFrameRead::Eof { reason } | FirstFrameRead::ReadError { reason } => {
-                        settle_trial_failure(
-                            &state,
-                            account.id,
-                            &cand.model,
-                            &mut candidate_trial,
-                        );
-                        state
-                            .aggregate_router
-                            .lock()
-                            .unwrap()
-                            .note_candidate_failure(&alias, i, len);
-                        last_error = Some(format!(
-                            "Candidate {i} ({}) stream ended before first frame: {reason}",
-                            account.alias
-                        ));
-                        failed_candidates += 1;
-                        continue;
                     }
                 }
-            } else {
-                stream_resp = Some(UpstreamByteStream::from_response(response));
                 if adaptive_enabled {
-                    UsageAttribution::note_adaptive_context(
-                        analysis.prefix_hash,
-                        analysis.est_prompt_tokens,
+                    hit_adaptive = Some(AdaptiveHitMeta {
+                        analysis,
                         uncached_est_tokens,
-                        false,
-                    );
+                        first_frame_excess_ms,
+                        adaptive_enabled,
+                        live_adaptive,
+                    });
+                }
+                // 发出去的那档被接受了 → 记下来（与普通 dispatcher 同）。
+                // 聚合候选成功由流任务在实际终态确认后上报（见 AggregateStreamTracker）。
+                provider_request.effort.record_success();
+                hit_index = Some(i); hit_account = Some(account.clone()); hit_trial = candidate_trial.take(); hit_stream_resp = stream_resp; hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_upstream_model = provider_request.upstream_model.clone(); hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break 'candidate;
+            }
+            let (converted, pt, ct, cr, cc) = match nonstream_reply(response, &account, &provider_request.body,
+                target, observed_at, &mut attempts, back, gemini_upstream_agg, &cand_effective_model, &custom_tools).await {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                    last_error = Some(reason);
+                    last_status = Some(status.as_u16());
+                    failed_candidates += 1;
+                    if !attempts.capacity { break 'candidate; }
+                    continue 'candidate;
+                }
+            };
+            let latency_ms = start.elapsed().as_millis() as i64;
+            if adaptive_enabled {
+                let now = Instant::now();
+                if let Ok(mut aff) = llmux_core::session_affinity::global().lock() {
+                    aff.pin_session(&alias, &analysis, account.id, &cand.model, now);
+                    let warm_tokens = (pt + cr).clamp(0, i64::from(u32::MAX)) as u32;
+                    aff.overwrite_warm(account.id, &analysis, warm_tokens, now);
                 }
             }
-            if adaptive_enabled {
-                hit_adaptive = Some(AdaptiveHitMeta {
-                    analysis,
-                    uncached_est_tokens,
-                    first_frame_excess_ms,
-                    adaptive_enabled,
-                    live_adaptive,
-                });
-            }
-            // 发出去的那档被接受了 → 记下来（与普通 dispatcher 同）。
-            // 聚合候选成功由流任务在实际终态确认后上报（见 AggregateStreamTracker）。
+            spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&cand_effective_model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
             provider_request.effort.record_success();
-            hit_index = Some(i); hit_account = Some(account.clone()); hit_trial = candidate_trial.take(); hit_stream_resp = stream_resp; hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_upstream_model = provider_request.upstream_model.clone(); hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
+            state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
+            release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
+            let override_tokens = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id));
+            hit_index = Some(i); hit_account = Some(account); hit_data = Some(converted); hit_usage_override = override_tokens; break 'candidate;
         }
-        let (converted, pt, ct, cr, cc) = match nonstream_reply(response, &account, &provider_request.body,
-            back, target, gemini_upstream_agg, &cand.model, &custom_tools).await {
-            Ok(reply) => reply,
-            Err(reason) => {
-                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                last_error = Some(reason);
-                last_status = Some(status.as_u16());
-                failed_candidates += 1;
-                continue;
-            }
-        };
-        let latency_ms = start.elapsed().as_millis() as i64;
-        if adaptive_enabled {
-            let now = Instant::now();
-            if let Ok(mut aff) = llmux_core::session_affinity::global().lock() {
-                aff.pin_session(&alias, &analysis, account.id, &cand.model, now);
-                let warm_tokens = (pt + cr).clamp(0, i64::from(u32::MAX)) as u32;
-                aff.overwrite_warm(account.id, &analysis, warm_tokens, now);
-            }
-        }
-        spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&cand_effective_model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
-        provider_request.effort.record_success();
-        state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
-        release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);
-        let override_tokens = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id));
-        hit_index = Some(i); hit_account = Some(account); hit_data = Some(converted); hit_usage_override = override_tokens; break;
+        failed_candidates += 1;
+        last_error.get_or_insert_with(|| "No compatible upstream protocol".to_owned());
     }
     if let Some(resp) = hit_stream_resp {
         let hit = hit_index.expect("streaming aggregate hit must carry its candidate index");
@@ -2260,6 +2222,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             return Json(data).into_response();
         }
     }
+    if let (None, Some(reason)) = (last_attempt, attempts.incompatible) {
+        return middleware::send_error(reason, "invalid_request_error", StatusCode::BAD_REQUEST, is_anthropic);
+    }
     let switched = state.aggregate_router
         .lock()
         .unwrap()
@@ -2274,7 +2239,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     // A skipped configuration never owns an upstream failure.
     if let Some(i) = last_attempt {
         let cand = &agg.candidates[i];
-        super::helpers::record_exhausted(&state.pool, cand.account_id, &cand.model, latency_ms, streaming, error_msg.clone());
+        super::helpers::record_exhausted_with_usage(&state.pool, cand.account_id, &cand.model, latency_ms, streaming, error_msg.clone(), attempts.usage);
     }
     let exhausted_status = crate::routes::v1::helpers::exhausted_status(
         cooled_skips,
@@ -4659,6 +4624,25 @@ mod tests {
     /// candidates got `/backend-api/codex/chat/completions` (404). Every ingress
     /// must force Responses and hit the codex Responses URL.
     #[test]
+    fn preflight_filters_lossy_routes() {
+        let plan = |ingress, account: &Account, body| super::Attempts::new()
+            .targets(ingress, account, "model", &Default::default(), &body);
+        let gemini = test_account("gemini-pro");
+        let stream = serde_json::json!({"stream":true});
+        assert_eq!(plan(Protocol::Messages, &gemini, stream.clone()), vec![Protocol::Chat]);
+        assert!(plan(Protocol::Responses, &gemini, stream).is_empty());
+        let mut chat = test_account("custom");
+        chat.chat_endpoint = Some("http://localhost".into());
+        chat.responses_endpoint = None;
+        chat.messages_endpoint = None;
+        chat.anthropic_base_url = None;
+        let schema = serde_json::json!({"text":{"format":{"type":"json_schema"}}});
+        assert!(plan(Protocol::Responses, &chat, schema.clone()).is_empty());
+        chat.responses_endpoint = Some("http://localhost".into());
+        assert_eq!(plan(Protocol::Responses, &chat, schema), vec![Protocol::Responses]);
+    }
+
+    #[test]
     fn implicit_qwen_bridge_respects_explicit_protocol_and_tool_kind() {
         let mut a = test_account("custom");
         a.base_url = Some("http://localhost".into());
@@ -4666,16 +4650,16 @@ mod tests {
         a.responses_endpoint = None;
         let custom = std::collections::HashSet::from(["exec".to_owned()]);
         let qwen = "Qwen4-35B-A3B";
-        let route = |a: &Account, mode, model: &str, tools: &std::collections::HashSet<String>| {
-            super::tool_aware_target(Protocol::Responses, mode, a, model, tools)
+        let route = |a: &Account, model: &str, tools: &std::collections::HashSet<String>| {
+            super::Attempts::new().targets(Protocol::Responses, a, model, tools, &serde_json::json!({}))[0]
         };
-        let auto = DownstreamMode::Default;
-        assert_eq!(route(&a, auto, qwen, &custom), Protocol::Chat);
-        assert_eq!(route(&a, auto, qwen, &Default::default()), Protocol::Responses);
-        assert_eq!(route(&a, auto, "another-model", &custom), Protocol::Responses);
-        assert_eq!(route(&a, DownstreamMode::Responses, qwen, &custom), Protocol::Responses);
+        assert_eq!(route(&a, qwen, &custom), Protocol::Chat);
+        assert_eq!(route(&a, qwen, &Default::default()), Protocol::Responses);
+        assert_eq!(route(&a, "another-model", &custom), Protocol::Responses);
+        a.default_protocol = Some("responses".into());
+        assert_eq!(route(&a, qwen, &custom), Protocol::Chat);
         a.responses_endpoint = Some("http://localhost/v1".into());
-        assert_eq!(route(&a, auto, qwen, &custom), Protocol::Responses);
+        assert_eq!(route(&a, qwen, &custom), Protocol::Responses);
     }
 
     #[test]

@@ -131,7 +131,7 @@ async fn spawn_mock_upstreams() -> (String, String) {
                     "data: [DONE]\n\n",
                 ).to_string());
             }
-            axum::Json(chat_completion_body("A-chat")).into_response()
+            axum::Json(chat_completion_body(if body["model"] == "d4x-resp-model" { "A-chat-exact" } else { "A-chat" })).into_response()
         }))
         .route("/responses", axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
             if body["stream"].as_bool() == Some(true) {
@@ -348,20 +348,10 @@ async fn e2e_protocol_split_passthrough_and_fallback() {
             body["model"] = json!(alias);
 
             let (st, resp, raw) = v1_post(app.clone(), "sk-test", path, body).await;
-            let expected = match (alias, *ingress) {
-                // Default mode: pass through whenever supported, else default (chat).
-                ("of-default", "chat") => "A-chat",
-                ("of-default", "responses") => "B-resp",
-                ("of-default", "messages") => "A-msg",
-                // Forced chat: always the chat endpoint.
-                (_, "chat") if alias == "of-chat" => "A-chat",
-                ("of-chat", _) => "A-chat",
-                // Forced responses: always the responses endpoint (mock B).
-                ("of-resp", _) => "B-resp",
-                // Forced messages: always the messages endpoint (mock A), with
-                // back-conversion for chat/responses ingresses.
-                ("of-msg", _) => "A-msg",
-                _ => unreachable!(),
+            let expected = match *ingress {
+                "chat" => "A-chat",
+                "responses" => "B-resp",
+                _ => "A-msg",
             };
             assert_eq!(
                 st,
@@ -398,7 +388,7 @@ async fn e2e_protocol_split_passthrough_and_fallback() {
     assert!(
         stream_raw.contains("event: message_start")
             && stream_raw.contains("event: content_block_delta")
-            && stream_raw.contains("A-chat-stream")
+            && stream_raw.contains("A-msg-stream")
             && stream_raw.contains("event: message_stop"),
         "Messages→Chat stream must be Anthropic SSE, got:\n{stream_raw}"
     );
@@ -417,8 +407,6 @@ async fn e2e_protocol_split_passthrough_and_fallback() {
             "alias": "mockacc",
             "provider_id": "openai",
             "api_key": "sk-mock",
-            "base_url": null,
-            "anthropic_base_url": null,
             "responses_endpoint": null,
             "chat_endpoint": upstream_a,
             "messages_endpoint": upstream_a,
@@ -427,23 +415,12 @@ async fn e2e_protocol_split_passthrough_and_fallback() {
     )
     .await;
     assert_eq!(upd_status, StatusCode::OK, "{upd_body:?}");
-    let affected = &upd_body["affectedAliases"]["ordinary"];
-    assert!(
-        affected.as_array().map(|a| a.contains(&json!("of-resp"))).unwrap_or(false),
-        "bulk fallback should have retargeted of-resp, got {upd_body:?}"
-    );
-
-    // Post-fallback: forced-responses alias is gone; every ingress resolves via
-    // default mode → chat endpoint on A.
-    // Post-fallback expectations per decision-table semantics:
-    // * responses support is GONE (responses_endpoint + base_url cleared) so any
-    //   responses-targeting request falls back to the account default (chat).
-    // * chat/messages remain supported and keep passing through natively.
+    // Endpoint removal changes reachability; legacy override fields no longer retarget aliases.
     let post_cases: &[(&str, &str, &str)] = &[
         ("of-default", "responses", "A-chat"), // unsupported ingress → default chat
         ("of-resp", "chat", "A-chat"),         // retargeted to default; chat passthrough
         ("of-resp", "responses", "A-chat"),    // retargeted; falls back to chat
-        ("of-resp", "messages", "A-msg"),      // messages still supported → native passthrough
+        ("of-resp", "messages", "A-chat"),     // confirmed Chat outranks untested Messages after edit
     ];
     for (alias, ingress, expected_marker) in post_cases {
         let mut body = mk_body(ingress);
@@ -464,6 +441,21 @@ async fn e2e_protocol_split_passthrough_and_fallback() {
             "post-fallback {alias} via {ingress}: expected '{expected_marker}', got:\n{raw}"
         );
     }
+    let mut continuation = ingress_request("responses", "of-default");
+    continuation["previous_response_id"] = json!("resp_local");
+    let (status, _, raw) = v1_post(app.clone(), "sk-test", "/v1/responses", continuation).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert!(raw.contains("previous_response_id"), "{raw}");
+    // The UI only sends endpoint fields. Disabling an endpoint must clear its legacy mirror.
+    let (status, updated) = api_put(app.clone(), &cookie, &format!("/api/accounts/{acct_id}"), json!({
+        "chat_endpoint": null, "responses_endpoint": upstream_b, "messages_endpoint": null,
+        "skip_validation": true,
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, _, raw) = v1_post(app.clone(), "sk-test", "/v1/chat/completions", ingress_request("chat", "of-default")).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert!(raw.contains("B-resp"), "disabled Chat endpoint was reused: {raw}");
+
 }
 
 fn path_ingress_path(ingress: &str) -> &'static str {
@@ -503,12 +495,8 @@ async fn e2e_aggregate_messages_ingress_responses_upstream() {
             "alias": "mockagg",
             "provider_id": "openai",
             "api_key": "sk-mock",
-            "base_url": upstream_a,
-            "chat_endpoint": upstream_a,
             "responses_endpoint": upstream_b,
-            "messages_endpoint": upstream_a,
-            "anthropic_base_url": upstream_a,
-            "default_protocol": "chat",
+            "default_protocol": "responses",
         }),
     )
     .await;
@@ -619,11 +607,8 @@ async fn e2e_forced_mode_unsupported_account_saves_and_skips() {
         }),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_GATEWAY, "expected 502, got {st:?}\nraw={raw}");
-    assert!(
-        raw.contains("does not support"),
-        "expected skip guard message, got: {raw}"
-    );
+    assert_eq!(st, StatusCode::OK, "automatic routing should use an available endpoint: {raw}");
+    assert!(raw.contains("B-resp") || raw.contains("A-msg"), "{raw}");
     assert!(
         !raw.contains("api.openai.com"),
         "must not hit the fallback URL, got: {raw}"
@@ -699,8 +684,8 @@ async fn e2e_aggregate_chat_mode_forces_chat_over_messages_endpoint() {
     .await;
     assert_eq!(st, StatusCode::OK, "expected 200, got {st:?}\nraw={raw}");
     assert!(
-        raw.contains("A-chat"),
-        "forced chat must hit the chat upstream, got: {raw}"
+        raw.contains("A-msg"),
+        "legacy forced chat must not override the native Messages endpoint: {raw}"
     );
 }
 
@@ -1314,40 +1299,12 @@ async fn e2e_aggregate_streaming_matrix_keeps_streaming() {
         .unwrap();
     let cookie = login(app.clone()).await;
 
-    let (create_status, create_body) = api_post(
-        app.clone(),
-        &cookie,
-        "/api/accounts",
-        json!({
-            "alias": "mockmatrix",
-            "provider_id": "openai",
-            "api_key": "sk-mock",
-            "base_url": upstream_a,
-            "chat_endpoint": upstream_a,
-            "responses_endpoint": upstream_b,
-            "messages_endpoint": upstream_a,
-            "anthropic_base_url": upstream_a,
-            "default_protocol": "chat",
-            "skip_validation": true,
-        }),
-    )
-    .await;
-    assert_eq!(create_status, StatusCode::OK, "{create_body:?}");
-    let acct_id = create_body["id"].as_i64().expect("account id");
-
-    for (alias, upstream_api) in [("mx-chat", "chat"), ("mx-msg", "messages"), ("mx-resp", "responses")] {
-        let (st, body) = api_post(
-            app.clone(),
-            &cookie,
-            "/api/aggregate-aliases",
-            json!({
-                "alias": alias,
-                "candidates": [{"account_id": acct_id, "model": "gpt-4o"}],
-                "upstream_api": upstream_api,
-            }),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "aggregate {alias}: {body:?}");
+    for (alias, protocol) in [("mx-chat", "chat"), ("mx-msg", "messages"), ("mx-resp", "responses")] {
+        let mut account = json!({"alias": format!("account-{alias}"), "provider_id": "openai", "api_key": "sk-mock", "default_protocol": protocol, "skip_validation": true});
+        account[format!("{protocol}_endpoint")] = if protocol == "responses" { json!(upstream_b) } else { json!(upstream_a) };
+        let acct_id = create_test_account(app.clone(), &cookie, account).await;
+        let (st, body) = api_post(app.clone(), &cookie, "/api/aggregate-aliases", json!({"alias": alias, "candidates": [{"account_id": acct_id, "model": "gpt-4o"}]})).await;
+        assert_eq!(st, StatusCode::OK, "{alias}: {body:?}");
     }
 
     let mk_body = |ingress: &str| match ingress {
@@ -1644,43 +1601,14 @@ async fn e2e_cross_protocol_streams_before_upstream_finishes() {
         .unwrap();
     let cookie = login(app.clone()).await;
 
-    let (create_status, create_body) = api_post(
-        app.clone(),
-        &cookie,
-        "/api/accounts",
-        json!({
-            "alias": "mocklive",
-            "provider_id": "openai",
-            "api_key": "sk-mock",
-            "base_url": upstream_a,
-            "chat_endpoint": upstream_a,
-            "responses_endpoint": upstream_b,
-            "messages_endpoint": upstream_a,
-            "anthropic_base_url": upstream_a,
-            "default_protocol": "chat",
-            "skip_validation": true,
-        }),
-    )
-    .await;
-    assert_eq!(create_status, StatusCode::OK, "{create_body:?}");
-    let acct_id = create_body["id"].as_i64().expect("account id");
-
-    for (alias, upstream_api) in [("lv-chat", "chat"), ("lv-msg", "messages"), ("lv-resp", "responses")] {
-        let (st, body) = api_post(
-            app.clone(),
-            &cookie,
-            "/api/aggregate-aliases",
-            json!({
-                "alias": alias,
-                "candidates": [{"account_id": acct_id, "model": "gpt-4o"}],
-                "upstream_api": upstream_api,
-            }),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "aggregate {alias}: {body:?}");
+    for (alias, protocol) in [("lv-chat", "chat"), ("lv-msg", "messages"), ("lv-resp", "responses")] {
+        let mut account = json!({"alias": format!("account-{alias}"), "provider_id": "openai", "api_key": "sk-mock", "default_protocol": protocol, "skip_validation": true});
+        account[format!("{protocol}_endpoint")] = if protocol == "responses" { json!(upstream_b) } else { json!(upstream_a) };
+        let acct_id = create_test_account(app.clone(), &cookie, account).await;
+        let (st, body) = api_post(app.clone(), &cookie, "/api/aggregate-aliases", json!({"alias": alias, "candidates": [{"account_id": acct_id, "model": "gpt-4o"}]})).await;
+        assert_eq!(st, StatusCode::OK, "{alias}: {body:?}");
     }
 
-    // (ingress path, ingress protocol, request body, expected upstream marker)
     let ingresses = [
         ("/v1/chat/completions", "chat", json!({"messages": [{"role": "user", "content": "hi"}]})),
         ("/v1/responses", "responses", json!({"input": "hi"})),
@@ -1767,42 +1695,12 @@ async fn e2e_ordinary_cross_protocol_streams_before_upstream_finishes() {
         .unwrap();
     let cookie = login(app.clone()).await;
 
-    let (create_status, create_body) = api_post(
-        app.clone(),
-        &cookie,
-        "/api/accounts",
-        json!({
-            "alias": "mockliveord",
-            "provider_id": "openai",
-            "api_key": "sk-mock",
-            "base_url": upstream_a,
-            "chat_endpoint": upstream_a,
-            "responses_endpoint": upstream_b,
-            "messages_endpoint": upstream_a,
-            "anthropic_base_url": upstream_a,
-            "default_protocol": "chat",
-            "skip_validation": true,
-        }),
-    )
-    .await;
-    assert_eq!(create_status, StatusCode::OK, "{create_body:?}");
-    let acct_id = create_body["id"].as_i64().expect("account id");
-
-    for (alias, upstream_api) in [("lv2-chat", "chat"), ("lv2-msg", "messages"), ("lv2-resp", "responses")] {
-        let (st, body) = api_post(
-            app.clone(),
-            &cookie,
-            "/api/models/aliases",
-            json!({
-                "alias": alias,
-                "target_model": "gpt-4o",
-                "account_ids": [acct_id],
-                "upstream_api": upstream_api,
-                "provider_id": "openai",
-            }),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "alias {alias}: {body:?}");
+    for (alias, protocol) in [("lv2-chat", "chat"), ("lv2-msg", "messages"), ("lv2-resp", "responses")] {
+        let mut account = json!({"alias": format!("account-{alias}"), "provider_id": "openai", "api_key": "sk-mock", "default_protocol": protocol, "skip_validation": true});
+        account[format!("{protocol}_endpoint")] = if protocol == "responses" { json!(upstream_b) } else { json!(upstream_a) };
+        let acct_id = create_test_account(app.clone(), &cookie, account).await;
+        let (st, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({"alias": alias, "target_model": "gpt-4o", "account_ids": [acct_id], "provider_id": "openai"})).await;
+        assert_eq!(st, StatusCode::OK, "{alias}: {body:?}");
     }
 
     let ingresses = [
@@ -1954,6 +1852,42 @@ const INGRESSES: [(&str, &str); 3] = [
     ("/v1/messages", "messages"),
 ];
 
+/// Candidate order is independent of ingress: selecting a later native endpoint
+/// to avoid conversion would silently change the selected model.
+#[tokio::test]
+async fn mixed_candidates_select_first_before_protocol_for_all_ingresses() {
+    let (a, b) = spawn_mock_upstreams().await;
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name,key,allowed_models) VALUES ('mixed-matrix','sk-mixed-matrix','*')")
+        .execute(&state.pool).await.unwrap();
+    let cookie = login(app.clone()).await;
+    let mut ids = Vec::new();
+    for (name, endpoint, url) in [("chat", "chat_endpoint", &a), ("responses", "responses_endpoint", &b), ("messages", "messages_endpoint", &a)] {
+        let mut account = json!({"alias": format!("mixed-{name}"), "provider_id": "openai", "api_key": "sk-mock", "skip_validation": true});
+        account[endpoint] = json!(url);
+        ids.push(create_test_account(app.clone(), &cookie, account).await);
+    }
+    for (first, marker) in [(0, "A-chat"), (1, "B-resp"), (2, "A-msg")] {
+        let alias = format!("mixed-first-{first}");
+        let candidates: Vec<Value> = (0..3).map(|i| (first + i) % 3)
+            .map(|i| json!({"account_id": ids[i], "model": format!("model-{i}")})).collect();
+        let (status, body) = api_post(app.clone(), &cookie, "/api/aggregate-aliases", json!({"alias": alias, "candidates": candidates})).await;
+        assert_eq!(status, StatusCode::OK, "mixed candidates: {body:?}");
+        for (path, ingress) in INGRESSES {
+            for stream in [false, true] {
+                let mut body = ingress_request(ingress, &alias);
+                body["stream"] = json!(stream);
+                let (status, value, raw) = v1_post(app.clone(), "sk-mixed-matrix", path, body).await;
+                assert_eq!(status, StatusCode::OK, "{alias}/{ingress}/{stream}: {raw}");
+                assert!(raw.contains(marker), "{alias}/{ingress}/{stream}: wrong candidate: {raw}");
+                if stream { assert_ingress_stream(ingress, &raw); }
+                else { assert_ingress_shape(ingress, &value, &raw); assert!(usage_nonzero(&value)); }
+            }
+        }
+    }
+}
+
 /// `default` + Messages-only account: every ingress must reach the configured
 /// Messages endpoint. Before the fix, Chat/Responses ingress silently fell back
 /// to `https://api.openai.com/v1`.
@@ -2063,11 +1997,9 @@ async fn spawn_unsupported_chat_upstream() -> String {
     format!("http://{addr}")
 }
 
-/// `unsupported_api_for_model` fallback now applies to all three ingresses: the
-/// same candidate is retried with a Messages target and the response is
-/// back-translated to whatever the downstream speaks.
+/// A free-text protocol suggestion cannot authorize replay.
 #[tokio::test]
-async fn e2e_aggregate_unsupported_api_fallback_all_ingresses() {
+async fn e2e_aggregate_ambiguous_chat_rejection_does_not_replay() {
     let upstream = spawn_unsupported_chat_upstream().await;
 
     let state = llmux_server::test_state().await;
@@ -2087,23 +2019,16 @@ async fn e2e_aggregate_unsupported_api_fallback_all_ingresses() {
         "default_protocol": "chat",
         "skip_validation": true,
     })).await;
-    // Forced chat: every ingress starts on /chat/completions, so the fallback
-    // (not the routing table) is what makes Messages ingress work.
-    create_aggregate(app.clone(), &cookie, "unsupported-agg", account, "chat").await;
-
-    for (path, ingress) in INGRESSES {
-        let (status, resp, raw) = v1_post(app.clone(), "sk-unsupported", path,
-            ingress_request(ingress, "unsupported-agg")).await;
-        assert_eq!(status, StatusCode::OK, "{ingress}: {status:?}\nraw={raw}");
-        assert!(raw.contains("C-msg"), "{ingress} must fall back to /v1/messages: {raw}");
-        assert_ingress_shape(ingress, &resp, &raw);
-
-        let mut stream_body = ingress_request(ingress, "unsupported-agg");
-        stream_body["stream"] = json!(true);
-        let (status, _resp, raw) = v1_post(app.clone(), "sk-unsupported", path, stream_body).await;
-        assert_eq!(status, StatusCode::OK, "{ingress} stream: {status:?}\nraw={raw}");
-        assert!(raw.contains("C-msg-stream"), "{ingress} stream fallback marker: {raw}");
-        assert_ingress_stream(ingress, &raw);
+    // Avoid save-time probes: a successful Messages probe would legitimately win over unknown Chat.
+    sqlx::query("INSERT INTO aggregate_aliases(alias,candidates) VALUES ('unsupported-agg',?)")
+        .bind(json!([{"account_id":account,"model":"gpt-4o"}]).to_string())
+        .execute(&state.pool).await.unwrap();
+    for stream in [false, true] {
+        let mut body = ingress_request("chat", "unsupported-agg");
+        body["stream"] = json!(stream);
+        let (status, _, raw) = v1_post(app.clone(), "sk-unsupported", "/v1/chat/completions", body).await;
+        assert!(!status.is_success(), "ambiguous rejection must not replay: {raw}");
+        assert!(raw.contains("unsupported_api_for_model") && !raw.contains("C-msg"), "ambiguous rejection reached another protocol: {raw}");
     }
 }
 
@@ -2583,5 +2508,5 @@ async fn prefixed_route_does_not_inherit_shorter_grant() {
     let (code, resp, raw) = v1_post(app, "sk-pfx-full", "/v1/chat/completions",
         json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "hi"}]})).await;
     assert_eq!(code, StatusCode::OK, "exact prefixed grant: {code} {raw}");
-    assert!(resp.to_string().contains("A-resp"), "exact alias must win over prefix stripping: {raw}");
+    assert!(resp.to_string().contains("A-chat-exact"), "exact alias must win over prefix stripping: {raw}");
 }

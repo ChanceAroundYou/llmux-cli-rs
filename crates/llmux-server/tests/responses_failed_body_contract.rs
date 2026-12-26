@@ -13,44 +13,26 @@
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
-use axum::response::IntoResponse;
 use serde_json::{json, Value};
 
 const FAILURE_CODE: &str = "server_is_overloaded";
 const FAILURE_MESSAGE: &str = "Our servers are currently overloaded. Please try again later.";
 
-/// 上游：任何请求都回 HTTP 200 + 失败的 Responses body。
+/// 只有备用模型成功；其余模型按协议返回 HTTP 200 错误体。
 async fn spawn_failed_body_upstream() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = axum::Router::new()
-        .route(
-            "/responses",
-            axum::routing::post(|| async move {
-                (
-                    StatusCode::OK,
-                    axum::Json(json!({
-                        "id": "resp_overloaded",
-                        "object": "response",
-                        "status": "failed",
-                        "error": {"code": FAILURE_CODE, "message": FAILURE_MESSAGE},
-                    })),
-                )
-                    .into_response()
-            }),
-        )
-        .fallback(|| async {
-            (
-                StatusCode::OK,
-                axum::Json(json!({
-                    "id": "resp_overloaded",
-                    "object": "response",
-                    "status": "failed",
-                    "error": {"code": FAILURE_CODE, "message": FAILURE_MESSAGE},
-                })),
-            )
-                .into_response()
-        });
+    let router = axum::Router::new().fallback(|uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| async move {
+        axum::Json(if body["model"] == "backup" {
+            json!({"error":null,"choices":[{"message":{"role":"assistant","content":"backup succeeded"},"finish_reason":"stop"}]})
+        } else if uri.path().ends_with("/messages") {
+            json!({"type":"error","error":{"type":"overloaded_error","message":FAILURE_MESSAGE}})
+        } else if uri.path().ends_with("/chat/completions") {
+            json!({"error":{"code":FAILURE_CODE,"message":FAILURE_MESSAGE}})
+        } else {
+            json!({"object":"response","status":"failed","error":{"code":FAILURE_CODE,"message":FAILURE_MESSAGE}})
+        })
+    });
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -95,7 +77,7 @@ async fn call(app: axum::Router, cookie: &str, method: Method, path: &str, body:
 }
 
 /// 建账户 + 一条普通别名，返回 (app, cookie, account_id)。
-async fn setup_ordinary(upstream: &str) -> (axum::Router, String, i64, sqlx::SqlitePool) {
+async fn setup_ordinary(upstream: &str, multi: bool) -> (axum::Router, String, i64, sqlx::SqlitePool) {
     let state = llmux_server::test_state().await;
     let app = llmux_server::app(state.clone());
     sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
@@ -117,8 +99,10 @@ async fn setup_ordinary(upstream: &str) -> (axum::Router, String, i64, sqlx::Sql
                 "alias": "codex-upstream",
                 "provider_id": "openai",
                 "api_key": "sk-upstream",
-                "base_url": upstream,
+                "base_url": multi.then_some(upstream),
                 "responses_endpoint": upstream,
+                "chat_endpoint": multi.then_some(upstream),
+                "messages_endpoint": multi.then_some(upstream),
                 "default_protocol": "responses",
                 "skip_validation": true,
             })
@@ -149,7 +133,7 @@ async fn setup_ordinary(upstream: &str) -> (axum::Router, String, i64, sqlx::Sql
 }
 
 async fn setup_aggregate(upstream: &str) -> (axum::Router, String, sqlx::SqlitePool, i64) {
-    let (app, cookie, id, pool) = setup_ordinary(upstream).await;
+    let (app, cookie, id, pool) = setup_ordinary(upstream, false).await;
     // 直接走管理 API 建聚合别名（与生产同一条校验路径）。
     let req = Request::builder()
         .method(Method::POST)
@@ -193,7 +177,7 @@ fn assert_failure_passthrough(label: &str, status: StatusCode, raw: &str) {
 #[tokio::test]
 async fn failed_body_from_responses_upstream_is_an_error_not_an_empty_success() {
     let upstream = spawn_failed_body_upstream().await;
-    let (app, cookie, _, _) = setup_ordinary(&upstream).await;
+    let (app, cookie, _, _) = setup_ordinary(&upstream, false).await;
 
     for (path, body) in [
         (
@@ -244,4 +228,93 @@ async fn aggregate_candidate_with_failed_body_is_marked_failed() {
         }
     }).await.unwrap();
     assert_eq!(rows, vec![(id, "gpt-6.2-astra".to_owned(), 1); 2]);
+}
+
+#[tokio::test]
+async fn chat_and_messages_errors_cannot_be_converted_to_success() {
+    let upstream = spawn_failed_body_upstream().await;
+    let (app, cookie, id, pool) = setup_ordinary(&upstream, true).await;
+    let mut failures = Vec::new();
+    for protocol in ["chat", "messages"] {
+        sqlx::query("UPDATE accounts SET messages_endpoint=?, responses_endpoint=NULL WHERE id=?")
+            .bind((protocol == "messages").then_some(&upstream)).bind(id).execute(&pool).await.unwrap();
+        let ordinary = format!("ordinary-{protocol}");
+        let aggregate = format!("aggregate-{protocol}");
+        sqlx::query("INSERT INTO model_aliases(alias,target_model,provider_id,account_ids,upstream_api) VALUES (?, 'mock', '', ?, ?)")
+            .bind(&ordinary).bind(json!([id]).to_string()).bind(protocol).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO aggregate_aliases(alias,candidates,upstream_api) VALUES (?,?,?)")
+            .bind(&aggregate).bind(json!([{"account_id":id,"model":"mock"}]).to_string()).bind(protocol).execute(&pool).await.unwrap();
+        for alias in [ordinary, aggregate] {
+            let (status, raw) = call(app.clone(), &cookie, Method::POST, "/v1/messages",
+                json!({"model":alias,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]})).await;
+            if status != StatusCode::BAD_GATEWAY || !raw.contains(FAILURE_MESSAGE) {
+                failures.push(format!("{alias}: {status} {raw}"));
+            }
+        }
+    }
+    sqlx::query("UPDATE accounts SET messages_endpoint=NULL WHERE id=?").bind(id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO aggregate_aliases(alias,candidates,upstream_api) VALUES ('with-backup',?,'chat')")
+        .bind(json!([{"account_id":id,"model":"mock"},{"account_id":id,"model":"backup"}]).to_string())
+        .execute(&pool).await.unwrap();
+    let (status, raw) = call(app, &cookie, Method::POST, "/v1/messages",
+        json!({"model":"with-backup","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})).await;
+    if status != StatusCode::OK || !raw.contains("backup succeeded") {
+        failures.push(format!("fallback: {status} {raw}"));
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn automatic_protocol_retry_requires_definite_rejection() {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new().fallback(move |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let model = body["model"].as_str().unwrap().to_string();
+            seen.lock().unwrap().push((model.clone(),uri.path().to_string()));
+            if model == "backup" || uri.path().ends_with("/chat/completions") {
+                return (StatusCode::OK, axum::Json(json!({"choices":[{"message":{"role":"assistant","content":"converted"},"finish_reason":"stop"}]})));
+            }
+            let mut result = json!({"error":{"code":"ModelProtocolUnsupported","message":"not available"}});
+            let status = match model.as_str() {
+                "charged" => { result["usage"] = json!({"input_tokens":17,"output_tokens":2}); StatusCode::BAD_REQUEST },
+                "ambiguous" => StatusCode::BAD_GATEWAY,
+                "shell" => { result = json!({}); StatusCode::OK },
+                "unknown" => StatusCode::OK,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (status,axum::Json(result))
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let (app, cookie, id, pool) = setup_ordinary(&format!("http://{addr}"), true).await;
+    for model in ["charged", "ambiguous", "unknown", "shell", "definite"] {
+        let alias = format!("auto-{model}");
+        sqlx::query("INSERT INTO aggregate_aliases(alias,candidates,upstream_api) VALUES (?,?,'messages')")
+            .bind(&alias).bind(json!([{"account_id":id,"model":model},{"account_id":id,"model":"backup"}]).to_string())
+            .execute(&pool).await.unwrap();
+        for n in 0..2 {
+            calls.lock().unwrap().clear();
+            let (status, raw) = call(app.clone(), &cookie, Method::POST, "/v1/messages",
+                json!({"model":alias,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]})).await;
+            let observed = calls.lock().unwrap().clone();
+            assert!(observed.iter().all(|(m,_)| m == model),"{observed:?}");
+            if model == "definite" {
+                assert_eq!(status,StatusCode::OK,"{raw}");
+                assert!(raw.contains("converted"));
+                assert_eq!(observed.len(), 2-n,"{observed:?}");
+                assert!(observed.last().unwrap().1.ends_with("/chat/completions"));
+            } else {
+                assert!(!status.is_success(),"{raw}");
+                assert_eq!(observed.len(),1,"{observed:?}");
+            }
+        }
+    }
+    let rows = sqlx::query_as::<_, (i64, String, i64, i64, String)>(
+        "SELECT account_id,model,input_tokens,output_tokens,protocol_path FROM usage_logs WHERE aggregate_alias='auto-charged' AND success=0 AND candidate_idx=0"
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(rows, vec![(id, "charged".into(), 17, 2, "Messages → Messages".into()); 2]);
 }
