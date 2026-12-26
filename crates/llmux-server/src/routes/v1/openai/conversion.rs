@@ -32,32 +32,33 @@ pub(super) struct StreamReply<'a> {
 pub(super) async fn stream_reply(resp: UpstreamByteStream, reply: StreamReply<'_>) -> Response {
     let StreamReply { back, messages, model, account, pool, start, body,
         usage_override, gemini_model, custom_tools, tracker } = reply;
-    match back {
+    let converter = match back {
         Back::Passthrough if gemini_model.is_some() => {
             let usage_model = gemini_model.unwrap_or(model);
-            gemini_pro_chat_streaming(resp, model, usage_model, account, pool, start, usage_override, tracker).await
+            return gemini_pro_chat_streaming(resp, model, usage_model, account, pool, start, usage_override, tracker).await
         }
         Back::Passthrough => {
-            if messages {
+            return if messages {
                 crate::routes::v1::anthropic::anthropic_streaming_passthrough(resp, model, account, pool, &account.provider_id, start, crate::routes::v1::helpers::diagnostic_body(body), usage_override, tracker).await
             } else {
                 openai_streaming_passthrough(resp, model, account, pool, start, crate::routes::v1::helpers::diagnostic_body(body), tracker).await
             }
         }
-        Back::ChatFromResponses => responses_to_chat_streaming(resp, model, account, pool, start, tracker).await,
-        Back::ChatFromMessages => messages_to_chat_streaming(resp, model, account, pool, start, tracker).await,
-        Back::MessagesFromResponses => crate::routes::v1::anthropic::responses_to_anthropic_streaming(resp, model, account, pool, &account.provider_id, start, crate::routes::v1::helpers::diagnostic_body(body), usage_override, tracker).await,
+        Back::ChatFromResponses => Translation::responses_to_chat(model),
+        Back::ChatFromMessages => Translation::messages_to_chat(model),
+        Back::MessagesFromResponses => return crate::routes::v1::anthropic::responses_to_anthropic_streaming(resp, model, account, pool, &account.provider_id, start, crate::routes::v1::helpers::diagnostic_body(body), usage_override, tracker).await,
         Back::MessagesFromChat => {
-            if gemini_model.is_some() {
+            return if gemini_model.is_some() {
                 let usage_model = gemini_model.unwrap_or(model);
                 crate::routes::v1::anthropic::gemini_to_anthropic_streaming(resp, model, usage_model, account, pool, &account.provider_id, start, crate::routes::v1::helpers::diagnostic_body(body), usage_override, tracker).await
             } else {
                 crate::routes::v1::anthropic::anthropic_to_openai_streaming(resp, model, account, pool, &account.provider_id, start, crate::routes::v1::helpers::diagnostic_body(body), usage_override, tracker).await
             }
         }
-        Back::ResponsesFromChat => chat_to_responses_streaming(resp, model, account, pool, start, custom_tools.clone(), tracker).await,
-        Back::ResponsesFromMessages => anthropic_to_responses_streaming(resp, model, account, pool, start, tracker).await,
-    }
+        Back::ResponsesFromChat => Translation::chat_to_responses(model, custom_tools.clone()),
+        Back::ResponsesFromMessages => Translation::messages_to_responses(model),
+    };
+    translated_stream(resp, converter, model, account, pool, start, tracker)
 }
 
 /// Build the forward body and the matching back-conversion for one
