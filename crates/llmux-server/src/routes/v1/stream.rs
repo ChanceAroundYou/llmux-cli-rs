@@ -53,6 +53,7 @@ pub(crate) struct AggregateStreamTracker {
     anchor_attempted: bool,
     router: std::sync::Arc<std::sync::Mutex<llmux_core::aggregate::AggregateRouter>>,
     pool: sqlx::SqlitePool,
+    pub(crate) decision: Option<llmux_core::smart_route::StreamDecision>,
     settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// In-flight concurrency guard for the winning upstream call. Kept in the
     /// tracker so a streaming response holds it until the async stream task
@@ -78,6 +79,7 @@ impl AggregateStreamTracker {
             anchor_attempted,
             router,
             pool,
+            decision: None,
             settled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             smart_in_flight: None,
             adaptive: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -184,6 +186,15 @@ impl AggregateStreamTracker {
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             return;
+        }
+        if let Some(decision) = &self.decision {
+            use llmux_core::smart_route::DispatchStatus as Status;
+            decision.finish(match outcome {
+                StreamOutcome::Completed => Status::StreamCompleted,
+                StreamOutcome::Failed => Status::StreamFailed,
+                StreamOutcome::Truncated => Status::StreamTruncated,
+                StreamOutcome::Cancelled => Status::StreamCancelled,
+            });
         }
         let snapshot = self.adaptive_snapshot();
         let trial_token = self

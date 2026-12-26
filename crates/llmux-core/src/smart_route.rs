@@ -216,6 +216,10 @@ pub enum DispatchStatus {
     Pending,
     Response,
     StreamStarted,
+    StreamCompleted,
+    StreamFailed,
+    StreamTruncated,
+    StreamCancelled,
     Failed,
     NotSent,
 }
@@ -400,10 +404,26 @@ struct InFlightKey {
     model_hash: u64,
 }
 
+const HISTORY_LIMIT: usize = 128;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DispatchRecord {
+    #[serde(skip)]
+    generation: u64,
+    alias: String,
+    observed_at: i64,
+    mode: SmartRouteMode,
+    reason: RouteDecisionReason,
+    planned_index: Option<usize>,
+    actual_index: Option<usize>,
+    dispatch_status: DispatchStatus,
+}
+
 #[derive(Debug)]
 pub struct SmartRouteRegistry {
     generation: u64,
     decisions: HashMap<String, RouteDecision>,
+    history: std::collections::VecDeque<DispatchRecord>,
     in_flight: HashMap<InFlightKey, u32>,
 }
 
@@ -418,6 +438,7 @@ impl SmartRouteRegistry {
         Self {
             generation: 0,
             decisions: HashMap::new(),
+            history: Default::default(),
             in_flight: HashMap::new(),
         }
     }
@@ -478,6 +499,7 @@ impl SmartRouteRegistry {
 
     pub fn invalidate_alias(&mut self, alias: &str) {
         self.decisions.remove(alias);
+        self.history.retain(|d| d.alias != alias);
         crate::session_affinity::global()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -486,6 +508,7 @@ impl SmartRouteRegistry {
 
     pub fn invalidate_all(&mut self) {
         self.decisions.clear();
+        self.history.clear();
         self.in_flight.clear();
         crate::session_affinity::global()
             .lock()
@@ -496,6 +519,13 @@ impl SmartRouteRegistry {
     // Two requests for one alias may start in the same millisecond and finish
     // out of order. Invalidation must not let a late result recreate a row.
     fn record_dispatch(&mut self, plan: &RouteDecision, status: DispatchStatus, index: Option<usize>, timeout: Option<(u64, u64)>) {
+        if !matches!(status, DispatchStatus::Response | DispatchStatus::StreamStarted | DispatchStatus::Failed | DispatchStatus::NotSent) { return; }
+        if let Some(row) = self.history.iter_mut().find(|r| r.generation == plan.generation) {
+            if row.dispatch_status != DispatchStatus::Pending { return; }
+            row.dispatch_status = status;
+            row.actual_index = index;
+            if timeout.is_some() { row.reason = RouteDecisionReason::FirstTokenEscape; }
+        }
         let Some(d) = self.decisions.get_mut(&plan.alias) else { return };
         if d.generation != plan.generation || d.dispatch_status != DispatchStatus::Pending { return; }
         d.dispatch_status = status;
@@ -522,7 +552,26 @@ impl SmartRouteRegistry {
                 self.decisions.remove(&key);
             }
         }
+        if self.history.len() == HISTORY_LIMIT { self.history.pop_back(); }
+        self.history.push_front(DispatchRecord {
+            generation: decision.generation, alias: alias.to_string(), observed_at: decision.observed_at,
+            mode: decision.mode, reason: decision.reason, planned_index: decision.planned_index,
+            actual_index: None, dispatch_status: DispatchStatus::Pending,
+        });
         self.decisions.insert(alias.to_string(), decision);
+    }
+
+    fn settle(&mut self, stream: &StreamDecision, status: DispatchStatus) {
+        if !matches!(status, DispatchStatus::StreamCompleted | DispatchStatus::StreamFailed |
+            DispatchStatus::StreamCancelled | DispatchStatus::StreamTruncated) { return; }
+        if let Some(row) = self.history.iter_mut().find(|d| d.generation == stream.generation) {
+            if row.dispatch_status == DispatchStatus::StreamStarted { row.dispatch_status = status; }
+        }
+        if let Some(d) = self.decisions.get_mut(&stream.alias) {
+            if d.generation == stream.generation && d.dispatch_status == DispatchStatus::StreamStarted {
+                d.dispatch_status = status;
+            }
+        }
     }
 
     fn blocked_by(candidate: &RouteCandidate<'_>, signals: CandidateSignals) -> Option<CandidateBlock> {
@@ -904,7 +953,25 @@ pub fn snapshot_decisions() -> Vec<RouteDecision> {
     out
 }
 
+pub fn snapshot_history() -> Vec<DispatchRecord> {
+    GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).history.iter().cloned().collect()
+}
+
+#[derive(Clone)]
+pub struct StreamDecision { alias: String, generation: u64 }
+
+impl StreamDecision {
+    pub fn finish(&self, status: DispatchStatus) {
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).settle(self, status);
+    }
+}
+
 impl RouteDecision {
+    pub fn start_stream(&self, index: usize) -> StreamDecision {
+        self.record_dispatch(DispatchStatus::StreamStarted, Some(index));
+        StreamDecision { alias: self.alias.clone(), generation: self.generation }
+    }
+
     pub fn record_dispatch(&self, status: DispatchStatus, index: Option<usize>) {
         GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).record_dispatch(self, status, index, None);
     }
@@ -1316,13 +1383,24 @@ mod tests {
             true,
         );
         let latest = plan(&mut registry, &mut circuit, 0, SmartRouteMode::Live, true, now, None, true);
+        registry.record_dispatch(&old.decision, DispatchStatus::StreamStarted, Some(1), None);
+        let stream = StreamDecision { alias: old.decision.alias.clone(), generation: old.decision.generation };
+        registry.settle(&stream, DispatchStatus::StreamCancelled);
+        registry.settle(&stream, DispatchStatus::StreamCompleted);
+        assert_eq!(registry.history[1].dispatch_status, DispatchStatus::StreamCancelled);
         registry.record_dispatch(&old.decision, DispatchStatus::Failed, Some(1), Some((15100, 15000)));
         assert_eq!(registry.decision_for("G").unwrap().dispatch_status, DispatchStatus::Pending);
         registry.record_dispatch(&latest.decision, DispatchStatus::Failed, Some(0), Some((15100, 15000)));
         let d = registry.decision_for("G").unwrap();
         assert_eq!(d.reason, RouteDecisionReason::FirstTokenEscape);
         assert!(d.reason_text.contains("候选 #1"));
+        for _ in 0..=HISTORY_LIMIT {
+            plan(&mut registry, &mut circuit, 0, SmartRouteMode::Live, true, now, None, true);
+        }
+        assert_eq!(registry.history.len(), HISTORY_LIMIT);
+        assert!(registry.history.iter().all(|row| row.generation > latest.decision.generation));
         registry.invalidate_alias("G");
+        assert!(registry.history.is_empty());
         assert!(registry.decision_for("G").is_none());
     }
 

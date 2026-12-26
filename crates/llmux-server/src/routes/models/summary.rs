@@ -6,6 +6,10 @@ use sqlx::Row;
 
 use crate::app::AppState;
 
+pub async fn route_history() -> impl IntoResponse {
+    Json(llmux_core::smart_route::snapshot_history())
+}
+
 pub async fn get_models_summary(Extension(state): Extension<AppState>) -> Response {
     let (aliases_r, agg_r, accounts_r, health_r, queue_r) = tokio::join!(
         fetch_aliases(&state),

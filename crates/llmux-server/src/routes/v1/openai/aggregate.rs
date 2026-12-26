@@ -528,7 +528,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                         uncached_est_tokens, first_frame_excess_ms, active, account.id, cand.model.clone());
                 }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &cand.model);
-                smart_plan.decision.record_dispatch(DispatchStatus::StreamStarted, Some(i));
+                tracker.decision = Some(smart_plan.decision.start_stream(i));
                 return stream_reply(stream_resp, StreamReply {
                     back, messages: is_anthropic, model: &cand.model, account: &account,
                     pool: state.pool.clone(), start, body: &body,

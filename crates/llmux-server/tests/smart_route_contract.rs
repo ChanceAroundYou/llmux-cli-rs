@@ -406,6 +406,13 @@ async fn adaptive_live_shadow_overflow_sticky_and_summary_contract() {
         chat_prompt(&app, key, "smart-route", "OVERFLOW-FRESH-PROMPT").await,
         "SECONDARY"
     );
+    let (code, history) = api(&app, &cookie, Method::GET, "/api/models/route-history", None).await;
+    assert_eq!(code, StatusCode::OK);
+    let rows = history.as_array().unwrap();
+    assert!(rows.len() >= 2 && rows.len() <= 128);
+    assert_eq!(rows[0]["alias"], "smart-route");
+    assert_eq!(rows[0]["dispatch_status"], "response");
+    assert!(rows[0].get("candidates").is_none());
     let overflow = decision_for(&app, &cookie, "smart-route").await.unwrap();
     assert_eq!(overflow["reason"], "concurrency_overflow");
     assert_eq!(overflow["planned_index"], 1);

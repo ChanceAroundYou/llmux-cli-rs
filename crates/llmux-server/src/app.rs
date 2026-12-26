@@ -344,6 +344,7 @@ fn core_router() -> AppRouter {
             get(accounts::export_account_usage),
         )
         .route("/api/models/summary", get(models::get_models_summary))
+        .route("/api/models/route-history", get(models::summary::route_history))
         .route("/api/models/available", get(models::get_available_models))
         .route("/api/models/available/stream", get(models::stream_available_models))
         .route(

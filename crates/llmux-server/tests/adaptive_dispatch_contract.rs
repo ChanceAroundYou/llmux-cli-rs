@@ -1861,6 +1861,7 @@ async fn non_stream_and_last_candidate_are_not_gated() {
     assert_eq!(ctx.mock.hits("primary"), 1);
     assert_eq!(ctx.mock.hits("backup"), 0);
     let d = decision("last-only").unwrap();
+    assert_eq!(serde_json::to_value(&d).unwrap()["dispatch_status"], "stream_completed");
     assert_eq!(d.reason, RouteDecisionReason::Primary);
     assert_eq!(d.selected_index, Some(0));
     let status = circuit_status(&ctx.state, ctx.primary, "last-m");
