@@ -28,7 +28,7 @@ import { Pagination, paginate, paginationMeta } from '@/components/Models/Pagina
 import { ModelGridCard } from '@/components/Models/ModelGridCard';
 import { RouteDecisions } from '@/components/Models/RouteDecisions';
 import { ModelsHealthTab } from '@/components/Models/ModelsHealthTab';
-import { healthKey, mergeHealthRows } from '@/components/Models/healthRows';
+import { healthKey, healthPollChanged, mergeHealthRows } from '@/components/Models/healthRows';
 import type { ModelHealthResult } from '@/components/Models/types';
 
 const ALIAS_PAGE_SIZE = 12;
@@ -225,22 +225,39 @@ export default function Models() {
     // 失败则不动：暂停状态等下一条 health 回来时由后端裁定。
   };
 
+  const healthRefreshRef = useRef<AbortController | null>(null);
+  const healthQueued = useRef(false);
+  useEffect(() => () => {
+    clearTimeout(bgVerifyTimer.current ?? undefined);
+    healthRefreshRef.current?.abort();
+    healthRefreshRef.current = null;
+    healthQueued.current = false;
+  }, []);
   const fetchHealth = async () => {
+    if (healthRefreshRef.current) {
+      healthQueued.current = true;
+      return;
+    }
+    const controller = new AbortController();
+    healthRefreshRef.current = controller;
     setHealthLoading(true);
     try {
-      const res = await apiFetch('/api/models/health');
-      if (!res.ok) {
-        setHealthError(`HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`);
-        return;
-      }
-      const data: any[] = await res.json();
+      const res = await apiFetch('/api/models/health', { signal: controller.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`.trim());
+      const data = await res.json();
+      if (controller.signal.aborted) return;
       setHealthError(null);
       setTestResults(prev => mergeHealthRows(prev, data));
     } catch (e) {
-      console.error("Failed to fetch models health", e);
-      setHealthError(e instanceof Error ? e.message : String(e));
+      if (!controller.signal.aborted) setHealthError(e instanceof Error ? e.message : String(e));
     } finally {
-      setHealthLoading(false);
+      if (healthRefreshRef.current === controller) {
+        healthRefreshRef.current = null;
+        if (healthQueued.current) {
+          healthQueued.current = false;
+          void fetchHealth();
+        } else setHealthLoading(false);
+      }
     }
   };
 
@@ -306,8 +323,15 @@ export default function Models() {
   useEffect(() => {
     if (!queueBusy) return;
 
+    let previous: QueueStatus | undefined;
+    let disposed = false;
+    let polling = false;
     const timer = setInterval(async () => {
-      const status = await fetchTestQueueStatus();
+      if (polling) return;
+      polling = true;
+      const status = await fetchTestQueueStatus().finally(() => { polling = false; });
+      if (disposed || !healthPollChanged(previous, status)) return;
+      previous = status;
       // runningScope 未知时（队列是别处起的）只更新本地那份，不强行归属某个入口。
       if (runningScope) setQueueForScope(runningScope, status);
       if (!status.isRunning) {
@@ -318,7 +342,7 @@ export default function Models() {
       fetchHealth();
     }, 2000);
 
-    return () => clearInterval(timer);
+    return () => { disposed = true; clearInterval(timer); };
   }, [queueBusy, runningScope]);
 
   const providers = useMemo(() => {

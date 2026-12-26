@@ -1,3 +1,4 @@
+import { ModelLimits } from './ModelLimits';
 import React from 'react';
 import { 
   Zap, 
@@ -49,34 +50,6 @@ export const ModelCard: React.FC<ModelCardProps> = ({
   t,
   i18n
 }) => {
-  const limits = testResult?.limitsCache;
-  const limitsUpdatedAt = testResult?.limitsUpdatedAt;
-  
-  const renderLimits = () => {
-    if (!limits) return null;
-    const remaining = parseInt(limits['x-ratelimit-remaining-tokens'] ?? limits['x-quota-remaining'] ?? -1);
-    const total = parseInt(limits['x-ratelimit-limit-tokens'] ?? limits['x-quota-total'] ?? -1);
-    if (remaining < 0 || total <= 0) return null;
-    
-    const pct = Math.max(0, Math.min(100, (remaining / total) * 100));
-    const color = pct > 50 ? 'bg-success' : pct > 15 ? 'bg-warning' : 'bg-destructive';
-    
-    return (
-      <div className="mt-3 space-y-1.5">
-        <div className="flex justify-between text-[10px] font-black text-muted-foreground/40 uppercase tracking-widest">
-          <span>Tokens</span>
-          <span>{remaining.toLocaleString()} / {total.toLocaleString()}</span>
-        </div>
-        <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden border border-border/50">
-          <div
-            className={cn("h-full rounded-full transition-all duration-1000 ease-out shadow-[0_0_8px_rgba(var(--primary),0.3)]", color)}
-            style={{ width: `${pct}%` }}
-          />
-        </div>
-      </div>
-    );
-  };
-
   return (
     <Card className="group flex flex-col justify-between min-h-[200px] hover:border-primary/40 hover:shadow-[0_8px_30px_-4px_rgba(0,0,0,0.05)] dark:hover:shadow-[0_8px_30px_-4px_rgba(0,0,0,0.3)] transition-all duration-300 relative overflow-hidden border-border/60">
       <div className="absolute left-0 top-0 w-1 h-full bg-primary/5 group-hover:bg-primary/20 transition-colors" />
@@ -144,7 +117,7 @@ export const ModelCard: React.FC<ModelCardProps> = ({
           </p>
         )}
 
-        {renderLimits()}
+        <ModelLimits result={testResult} language={i18n.language} />
       </CardContent>
       
       <CardFooter className="p-4 border-t border-border/40 bg-muted/5 flex items-center justify-between">

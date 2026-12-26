@@ -110,3 +110,16 @@ export function balanceStatusLabel(status: BalanceStatus | undefined, language: 
   }
   return statusLabels[status ?? 'unknown']?.[language?.toLowerCase().startsWith('zh') ? 0 : 1] ?? '';
 }
+
+export function tokenLimit(headers?: Record<string, unknown>) {
+  const count = (value: unknown) => typeof value === 'number' ||
+    (typeof value === 'string' && /^\d+$/.test(value)) ? Number(value) : NaN;
+  for (const [left, cap] of [['x-ratelimit-remaining-tokens', 'x-ratelimit-limit-tokens'], ['x-quota-remaining', 'x-quota-total']]) {
+    const remaining = count(headers?.[left]);
+    const total = count(headers?.[cap]);
+    if (Number.isSafeInteger(remaining) && remaining >= 0 && Number.isSafeInteger(total) && total > 0) {
+      return { remaining, total, pct: Math.min(100, remaining / total * 100) };
+    }
+  }
+  return null;
+}

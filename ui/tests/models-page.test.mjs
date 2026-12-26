@@ -137,6 +137,32 @@ test('models route lazily streams models and never deletes before rename', async
   assert.ok(source.includes("activeTab === 'catalog' || isModalOpen || isAggregateModalOpen"), 'SSE starts only for catalog or model-using editors');
 });
 
+test('queue polling skips unchanged progress but refreshes on completion', async () => {
+  const { healthPollChanged } = await server.ssrLoadModule('/src/components/Models/healthRows.ts');
+  const status = current => ({ isRunning: true, current, total: 10 });
+  let previous;
+  const sequence = [0,0,0,1,1,2].map(status).concat({...status(2), isRunning:false});
+  assert.deepEqual(sequence.map(next => {
+    const changed = healthPollChanged(previous, next);
+    previous = next;
+    return changed;
+  }), [true,false,false,true,false,true,true]);
+});
+
+test('model cards ignore invalid and mixed units in historical quota headers', async () => {
+  const { tokenLimit } = await server.ssrLoadModule('/src/lib/balance.ts');
+  assert.equal(tokenLimit({'x-quota-remaining':'bad','x-quota-total':'12'}), null);
+  assert.equal(tokenLimit({'x-ratelimit-remaining-tokens':'2','x-quota-total':'12'}), null);
+  assert.deepEqual(tokenLimit({'x-quota-remaining':'0','x-quota-total':'12'}), {remaining:0,total:12,pct:0});
+});
+
+test('route preview clearly distinguishes static configuration from live automatic decisions', async () => {
+  const { routeText } = await server.ssrLoadModule('/src/components/Models/routeEditorText.ts');
+  assert.match(routeText('en', 'previewTitle'), /Static/);
+  assert.match(routeText('en', 'previewDisclaimer'), /automatic routing decisions can differ/);
+  assert.match(routeText('zh', 'previewDisclaimer'), /自动路由决策可能不同/);
+});
+
 test('route references include redirects and expanded candidates, not bound model names', async () => {
   const { routeReferences } = await server.ssrLoadModule('/src/components/Models/routeReferences.ts');
   const routes = [

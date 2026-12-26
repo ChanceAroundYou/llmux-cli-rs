@@ -3,8 +3,9 @@ export type RouteLanguage = 'zh' | 'en';
 
 const routeTextResources = {
   en: {
-    previewTitle: 'Live path preview',
-    previewEmpty: 'Enter a name or target to preview the route.',
+    previewTitle: 'Static route preview',
+    previewDisclaimer: 'Configured path only — automatic routing decisions can differ at request time.',
+    previewEmpty: 'Enter a name or target to preview the configured route.',
     ordinary: 'Ordinary alias',
     aggregate: 'Aggregate alias',
     directPath: 'Direct target',
@@ -132,8 +133,9 @@ const routeTextResources = {
     unsupportedModeDefault: 'The selected accounts do not support the "{{mode}}" downstream mode. Unselect them or change the mode.',
   },
   zh: {
-    previewTitle: '实时路径预览',
-    previewEmpty: '填写名称或目标后实时显示路径。',
+    previewTitle: '静态路由预览',
+    previewDisclaimer: '这里只显示已配置路径；请求时的自动路由决策可能不同。',
+    previewEmpty: '填写名称或目标后预览已配置的路由。',
     ordinary: '普通别名',
     aggregate: '聚合别名',
     directPath: '指定目标',

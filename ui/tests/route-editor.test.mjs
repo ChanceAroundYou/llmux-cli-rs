@@ -374,9 +374,11 @@ test('RoutePreview renders in both English and Chinese through the independent r
   }, lang);
   const en = renderToStaticMarkup(React.createElement(RoutePreview, { data: makeData('en'), language: 'en-US' }));
   const zh = renderToStaticMarkup(React.createElement(RoutePreview, { data: makeData('zh'), language: 'zh-CN' }));
-  assert.match(en, /Live path preview/);
+  assert.match(en, /Static route preview/);
+  assert.match(en, /automatic routing decisions can differ at request time/);
   assert.match(en, /Active #2/);
-  assert.match(zh, /实时路径预览/);
+  assert.match(zh, /静态路由预览/);
+  assert.match(zh, /请求时的自动路由决策可能不同/);
   assert.match(zh, /活跃候选 #2/);
   assert.equal(routeText('en', 'ordinary'), 'Ordinary alias');
   assert.equal(routeText('zh', 'ordinary'), '普通别名');

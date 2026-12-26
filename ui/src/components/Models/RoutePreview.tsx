@@ -703,6 +703,7 @@ export function RoutePreview({
         <div className="min-w-0">
           <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">{t('previewTitle')}</div>
           <div className="text-sm font-semibold break-all">{data.title}</div>
+          <p className="mt-1 text-[11px] text-muted-foreground">{t('previewDisclaimer')}</p>
         </div>
         <span className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 text-[10px] font-bold">
           {t(data.mode === 'direct' ? 'directPath'

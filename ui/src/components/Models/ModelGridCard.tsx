@@ -10,7 +10,7 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { CopyButton } from '@/components/CopyButton';
-import { parseServerDate } from '@/utils/date';
+import { ModelLimits } from './ModelLimits';
 import { fmtSec } from '@/utils/format';
 import { cn } from '@/lib/utils';
 import type { AvailableModel } from '@/stores/models';
@@ -154,38 +154,7 @@ export function ModelGridCard({
             >{cardResult?.error}</p>
           )
         )}
-        {/* 限额进度条：只有厂商返回了 ratelimit 数据才显示 */}
-        {(() => {
-          const limits = cardResult?.limitsCache;
-          const limitsUpdatedAt = cardResult?.limitsUpdatedAt;
-          if (!limits) return null;
-          const remaining = parseInt(limits['x-ratelimit-remaining-tokens'] ?? limits['x-quota-remaining'] ?? -1);
-          const total = parseInt(limits['x-ratelimit-limit-tokens'] ?? limits['x-quota-total'] ?? -1);
-          if (remaining < 0 || total <= 0) return null;
-          const pct = Math.max(0, Math.min(100, (remaining / total) * 100));
-          const color = pct > 50 ? 'bg-success' : pct > 15 ? 'bg-warning' : 'bg-destructive';
-          return (
-            <div className="mt-1.5 space-y-0.5">
-              <div className="flex justify-between text-xs text-muted-foreground">
-                <span>Tokens</span>
-                <span>{remaining.toLocaleString()} / {total.toLocaleString()}</span>
-              </div>
-              <div className="h-1 w-full rounded-full bg-muted/50 overflow-hidden">
-                <div
-                  className={cn("h-full rounded-full transition-all duration-700", color)}
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
-              {limitsUpdatedAt && (
-                <div className="text-xs text-muted-foreground/40 text-right">
-                  更新于 {parseServerDate(limitsUpdatedAt).toLocaleString(i18n.language, {
-                    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
-                  })}
-                </div>
-              )}
-            </div>
-          );
-        })()}
+        <ModelLimits result={cardResult} language={i18n.language} />
       </div>
 
       <div className="pt-3 mt-3 border-t border-border/40 flex items-center justify-between text-xs font-bold text-muted-foreground uppercase tracking-tighter">

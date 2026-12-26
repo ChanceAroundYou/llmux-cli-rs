@@ -247,6 +247,7 @@ function BalanceLine({ balance, loading, unsupported, onRefresh }: {
   onRefresh: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const { t } = useTranslation();
   const hasData = !!balance;
   const showBtn = !unsupported;
   const windowGroups = useMemo(() => groupWindows(balance?.windows ?? []), [balance?.windows]);
@@ -282,13 +283,13 @@ function BalanceLine({ balance, loading, unsupported, onRefresh }: {
       return <span className="text-muted-foreground/40 text-xs">{balance!.detail || ''}</span>;
     }
     if (hasData && !balance!.ok) {
-      return <span className="text-warning truncate max-w-[16rem] text-xs" title={balance!.error}>{t_balanceError(balance!.error)}</span>;
+      return <span className="text-warning truncate max-w-[16rem] text-xs" title={balance!.error}>{balance!.error || t('accounts.balanceError')}</span>;
     }
     if (!hasData && !loading) {
-      return <span className="text-muted-foreground/40 text-xs">{unsupported ? '' : t_balanceHint()}</span>;
+      return <span className="text-muted-foreground/40 text-xs">{unsupported ? '' : t('accounts.balanceHint')}</span>;
     }
     if (loading) {
-      return <span className="text-muted-foreground/40 text-xs inline-flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> 查询中…</span>;
+      return <span className="text-muted-foreground/40 text-xs inline-flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> {t('accounts.balanceLoading')}</span>;
     }
     return null;
   })();
@@ -310,7 +311,7 @@ function BalanceLine({ balance, loading, unsupported, onRefresh }: {
           {showBtn && (
             <button
               type="button"
-              aria-label="Refresh balance"
+              aria-label={t('accounts.refreshBalance')}
               onClick={e => { e.stopPropagation(); onRefresh(); }}
               disabled={loading}
               className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-background transition-colors shrink-0 disabled:opacity-50"
@@ -327,13 +328,6 @@ function BalanceLine({ balance, loading, unsupported, onRefresh }: {
       )}
     </div>
   );
-}
-
-function t_balanceError(err?: string): string {
-  return err || '查询失败';
-}
-function t_balanceHint(): string {
-  return '余额未查询';
 }
 
 /// 固定端点账户的只读端点展示 —— 与其摆三个可编辑输入框，
@@ -755,14 +749,14 @@ export default function Accounts() {
                       {acc.gemini_configured ? t('accounts.geminiConfigured') : t('accounts.geminiNotConfigured')}
                     </span>
                   )}
-                  <Button variant="ghost" size="icon" onClick={() => openEdit(acc)} className="text-warning hover:text-warning hover:bg-warning/10" title="Edit account"><Pencil size={16} /></Button>
+                  <Button variant="ghost" size="icon" onClick={() => openEdit(acc)} className="text-warning hover:text-warning hover:bg-warning/10" title={t('accounts.editAccount')}><Pencil size={16} /></Button>
                   <Button variant="ghost" size="icon" onClick={() => toggleActive(acc.id, acc.is_active)} className={acc.is_active === 1 ? "text-success hover:text-success hover:bg-success/10" : "text-muted-foreground/40 hover:text-muted-foreground hover:bg-muted"} title={acc.is_active === 1 ? t('common.online') : t('accounts.offline')}><Power size={16} /></Button>
                   <Button variant="ghost" size="icon" onClick={() => setAccountToDelete({ id: acc.id, name: acc.alias })} className="text-destructive hover:text-destructive hover:bg-destructive/10"><Trash2 size={16} /></Button>
                 </div>
               </div>
               <div className="text-xs text-muted-foreground mt-2 flex items-start gap-1.5 uppercase tracking-tight">
                 <Key size={10} className="mt-0.5 shrink-0" /> {t('accounts.apiKey')}: {visibleKeyId === acc.id ? (revealing === acc.id ? <span className="font-mono normal-case lowercase text-muted-foreground/50">…</span> : ((revealedKeys[acc.id] ?? keys[acc.id]) ? <span className="font-mono normal-case lowercase break-all min-w-0">{revealedKeys[acc.id] ?? keys[acc.id]}</span> : <span className="text-muted-foreground/50">—</span>)) : '****'}
-                <button type="button" aria-label={visibleKeyId === acc.id ? 'Hide API key' : 'Show API key'} onClick={() => toggleReveal(acc.id)} disabled={revealing === acc.id} className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0 disabled:opacity-50">{visibleKeyId === acc.id ? <EyeOff size={12} /> : <Eye size={12} />}</button>
+                <button type="button" aria-label={visibleKeyId === acc.id ? t('accounts.hideKey') : t('accounts.showKey')} onClick={() => toggleReveal(acc.id)} disabled={revealing === acc.id} className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0 disabled:opacity-50">{visibleKeyId === acc.id ? <EyeOff size={12} /> : <Eye size={12} />}</button>
               </div>
               <div className="text-xs text-muted-foreground">
                 {balanceStatusLabel(acc.balance_status, i18n.language, balances[acc.id])}
@@ -822,7 +816,7 @@ export default function Accounts() {
                   <button
                     type="button"
                     tabIndex={-1}
-                    aria-label={formShowKey ? 'Hide API key' : 'Show API key'}
+                    aria-label={formShowKey ? t('accounts.hideKey') : t('accounts.showKey')}
                     onClick={() => setFormShowKey(v => !v)}
                     className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground"
                   >
@@ -940,7 +934,7 @@ export default function Accounts() {
                   <button
                     type="button"
                     tabIndex={-1}
-                    aria-label={editShowKey ? 'Hide API key' : 'Show API key'}
+                    aria-label={editShowKey ? t('accounts.hideKey') : t('accounts.showKey')}
                     onClick={() => setEditShowKey(v => !v)}
                     className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground"
                   >

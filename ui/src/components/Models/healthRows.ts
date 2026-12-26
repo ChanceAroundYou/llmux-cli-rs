@@ -29,3 +29,10 @@ export function mergeHealthRows(previous: Record<string, ModelHealthResult>, row
   }
   return next;
 }
+
+type QueueProgress = { current: number; total: number; isRunning: boolean; scope?: string };
+
+export function healthPollChanged(previous: QueueProgress | undefined, next: QueueProgress) {
+  return !previous || !next.isRunning || previous.scope !== next.scope ||
+    previous.current !== next.current || previous.total !== next.total;
+}
