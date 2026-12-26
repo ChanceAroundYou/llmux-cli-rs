@@ -1,0 +1,43 @@
+use axum::{routing::get, Extension, Router, body::{Body, to_bytes}, http::Request};
+use llmux_server::{app::test_state, routes::accounts::get_account_balance};
+use tower::ServiceExt;
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn fresh_cache_skips_probe_and_failed_refresh_preserves_success() {
+    let state = test_state().await;
+    let saved = json!({"ok":true,"provider":"newapi","summary":"42"});
+    let id = sqlx::query("INSERT INTO accounts(alias,provider_id,api_key,balance_provider,limits_cache,limits_cache_updated_at) VALUES('cache','custom','','newapi',?,CURRENT_TIMESTAMP)")
+        .bind(saved.to_string()).execute(&state.pool).await.unwrap().last_insert_rowid();
+    let app = Router::new().route("/balance/:id",get(get_account_balance)).layer(Extension(state.clone()));
+    for (query, failed) in [("",false),("?force=true",true),("",true)] {
+        let req = Request::builder().uri(format!("/balance/{id}{query}")).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let body: Value = serde_json::from_slice(&to_bytes(res.into_body(),65536).await.unwrap()).unwrap();
+        assert_eq!(body["balance"]["summary"], "42", "{body}");
+        assert_eq!(body["balance"]["stale"], failed);
+        assert_eq!(body["balance"]["refresh_failed"],failed);
+        assert!(body["balance"]["cached_at"].as_u64().unwrap() > 1_000_000_000_000);
+    }
+}
+
+#[tokio::test]
+async fn failed_first_probe_backs_off_but_never_crosses_providers() {
+    let state = test_state().await;
+    let saved = json!({"ok":false,"provider":"newapi","error":"previous failure"});
+    let id = sqlx::query("INSERT INTO accounts(alias,provider_id,api_key,balance_provider,limits_cache,limits_cache_updated_at) VALUES('first','custom','','newapi',?,CURRENT_TIMESTAMP)")
+        .bind(saved.to_string()).execute(&state.pool).await.unwrap().last_insert_rowid();
+    let app = Router::new().route("/balance/:id",get(get_account_balance)).layer(Extension(state.clone()));
+    for (provider, age, hit) in [("newapi",0,true), ("newapi",60,false), ("chatgpt",0,false)] {
+        let mut entry = saved.clone();
+        entry["provider"] = json!(provider);
+        sqlx::query("UPDATE accounts SET limits_cache=?, limits_cache_updated_at=datetime(unixepoch()-?, 'unixepoch') WHERE id=?")
+            .bind(entry.to_string()).bind(age).bind(id).execute(&state.pool).await.unwrap();
+        let req = Request::builder().uri(format!("/balance/{id}")).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let body: Value = serde_json::from_slice(&to_bytes(res.into_body(),65536).await.unwrap()).unwrap();
+        assert_eq!(body["balance"]["error"] == "previous failure", hit, "{body}");
+        assert_eq!(body["balance"]["ok"], false);
+        assert_eq!(body["balance"]["stale"], false);
+    }
+}

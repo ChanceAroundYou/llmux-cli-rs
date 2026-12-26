@@ -359,7 +359,7 @@ pub async fn import_codex_auth(
         Ok(c) => c,
         Err(e) => return crate::error::simple_error(format!("Invalid auth.json: {e}"), StatusCode::BAD_REQUEST),
     };
-    match sqlx::query("UPDATE accounts SET codex_auth_json = ? WHERE id = ?")
+    match sqlx::query("UPDATE accounts SET codex_auth_json = ?, limits_cache = NULL, limits_cache_updated_at = NULL WHERE id = ?")
         .bind(&content)
         .bind(account_id)
         .execute(&state.pool)

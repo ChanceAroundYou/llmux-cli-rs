@@ -50,16 +50,33 @@ fn pin_fixed_endpoints(
     *default_protocol = "responses".to_string();
 }
 
+#[derive(serde::Deserialize, Default)]
+pub struct BalanceQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+fn balance_response(mut value: Value, at: u64, failed: bool) -> Response {
+    value["cached_at"] = json!(at * 1000);
+    value["stale"] = json!(failed && value["ok"] == true);
+    value["refresh_failed"] = json!(failed);
+    Json(json!({"success": value["ok"], "balance": value, "updated_at": at})).into_response()
+}
+
 /// GET /api/accounts/:id/balance — probe the upstream balance/usage endpoint
 /// for this account and cache the normalized result into `limits_cache`.
 pub async fn get_account_balance(
     Extension(state): Extension<AppState>,
     Path(id): Path<i64>,
+    axum::extract::Query(query): axum::extract::Query<BalanceQuery>,
 ) -> Response {
     use sqlx::Row as _;
-
+    // Striped locks bound memory; queued readers recheck SQLite after the probe.
+    static LOCKS: std::sync::LazyLock<Vec<tokio::sync::Mutex<()>>> = std::sync::LazyLock::new(||
+        (0..256).map(|_| tokio::sync::Mutex::new(())).collect());
+    let _guard = LOCKS[id as usize % LOCKS.len()].lock().await;
     let row = match sqlx::query(
-        "SELECT alias, category, provider_id, api_key, base_url, anthropic_base_url, chat_endpoint, responses_endpoint, messages_endpoint, balance_provider, balance_auth, codex_auth_json FROM accounts WHERE id = ? AND COALESCE(category,'') NOT IN ('dots','zen_free','zen-free')",
+        "SELECT limits_cache, unixepoch(limits_cache_updated_at) AS cache_ts, alias, category, provider_id, api_key, base_url, anthropic_base_url, chat_endpoint, responses_endpoint, messages_endpoint, balance_provider, balance_auth, codex_auth_json FROM accounts WHERE id = ? AND COALESCE(category,'') NOT IN ('dots','zen_free','zen-free')",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -83,7 +100,7 @@ pub async fn get_account_balance(
     let category: String = row.try_get("category").unwrap_or_else(|_| "custom".to_string());
     let provider_id: String = row.try_get("provider_id").unwrap_or_default();
     let alias: String = row.try_get("alias").unwrap_or_default();
-    let enc_key: String = row.try_get("api_key").unwrap_or_default();
+    let mut enc_key: String = row.try_get("api_key").unwrap_or_default();
     let auth_cipher: String = row.try_get("balance_auth").unwrap_or_default();
     let endpoints: Vec<String> = ["base_url", "anthropic_base_url", "chat_endpoint", "responses_endpoint", "messages_endpoint"]
         .iter()
@@ -101,6 +118,20 @@ pub async fn get_account_balance(
         return crate::error::simple_error("此账户未配置余额查询方式", StatusCode::UNPROCESSABLE_ENTITY);
     };
 
+    let at = row.try_get::<i64, _>("cache_ts").unwrap_or_default().max(0) as u64;
+    let previous = row.try_get::<String, _>("limits_cache").ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|v| at > 0 && v["provider"] == kind.as_str() && v["ok"].is_boolean());
+    if let Some(old) = &previous {
+        let now = chrono_now_secs();
+        let failed = old["ok"] == false || old["refresh_failed"].as_bool().unwrap_or(false);
+        let (since, ttl) = if failed { (old["failed_at"].as_u64().unwrap_or(at), 30) } else { (at, 300) };
+        if !query.force && now >= since && now - since < ttl {
+            return balance_response(old.clone(), at, failed);
+        }
+    }
+
+    let previous = previous.filter(|v| v["ok"] == true);
     // Dedicated balance_auth (cookie/token) wins; the upstream API key is the fallback —
     // except for opencode-go accounts that also carry an API key (see the helper).
     // codex 原生账户例外：余额凭据是 codex_auth_json 里的 access_token，
@@ -188,6 +219,16 @@ pub async fn get_account_balance(
         )
         .await;
         if !fresh.api_key.trim().is_empty() {
+            if fresh.api_key != credential {
+                // Gemini 自动续期会重写 api_key；仅接受本次续期对应的密文。
+                let stored = sqlx::query_scalar::<_, String>("SELECT api_key FROM accounts WHERE id = ?")
+                    .bind(id).fetch_optional(&state.pool).await;
+                if let Ok(Some(cipher)) = stored {
+                    if llmux_core::crypto::decrypt_api_key(&cipher, &state.master_key).ok().as_ref() == Some(&fresh.api_key) {
+                        enc_key = cipher;
+                    }
+                }
+            }
             credential = fresh.api_key;
         }
     }
@@ -199,21 +240,37 @@ pub async fn get_account_balance(
     .await
     .unwrap_or_else(|_| json!({"provider": kind.as_str(), "ok": false, "error": "timeout"}));
 
-    // Cache (including failures — they're informative) into limits_cache.
-    let _ = sqlx::query(
-        "UPDATE accounts SET limits_cache = ?, limits_cache_updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-    )
-    .bind(result.to_string())
-    .bind(id)
-    .execute(&state.pool)
-    .await;
-
-    Json(json!({
-        "success": result.get("ok").and_then(Value::as_bool).unwrap_or(false),
-        "balance": result,
-        "updated_at": chrono_now_secs(),
-    }))
-    .into_response()
+    let now = chrono_now_secs();
+    let failed = result["ok"] != true;
+    let (value, timestamp) = match (failed, previous) {
+        (true, Some(mut old)) => {
+            old["refresh_failed"] = json!(true);
+            old["failed_at"] = json!(now);
+            (old, at)
+        }
+        _ => (result, now),
+    };
+    let saved = sqlx::query("UPDATE accounts SET limits_cache = ?, limits_cache_updated_at = datetime(?, 'unixepoch') WHERE id = ? AND limits_cache IS ? AND COALESCE(api_key,'') = ? AND COALESCE(balance_auth,'') = ? AND COALESCE(balance_provider,'') = ?
+        AND category IS ? AND provider_id IS ? AND codex_auth_json IS ? AND base_url IS ?
+        AND anthropic_base_url IS ? AND chat_endpoint IS ? AND responses_endpoint IS ? AND messages_endpoint IS ?")
+        .bind(value.to_string()).bind(timestamp as i64).bind(id)
+        .bind(row.try_get::<Option<String>,_>("limits_cache").unwrap_or_default())
+        .bind(&enc_key).bind(&auth_cipher).bind(&balance_provider)
+        .bind(row.get::<Option<String>, _>("category"))
+        .bind(row.get::<Option<String>, _>("provider_id"))
+        .bind(row.get::<Option<String>, _>("codex_auth_json"))
+        .bind(row.get::<Option<String>, _>("base_url"))
+        .bind(row.get::<Option<String>, _>("anthropic_base_url"))
+        .bind(row.get::<Option<String>, _>("chat_endpoint"))
+        .bind(row.get::<Option<String>, _>("responses_endpoint"))
+        .bind(row.get::<Option<String>, _>("messages_endpoint"))
+        .execute(&state.pool).await;
+    match saved {
+        Ok(r) if r.rows_affected() == 0 => return crate::error::simple_error("账户配置已变更，请刷新", StatusCode::CONFLICT),
+        Err(e) => tracing::warn!("balance cache write failed for {id}: {e}"),
+        _ => {}
+    }
+    balance_response(value, timestamp, failed)
 }
 
 fn chrono_now_secs() -> u64 {
@@ -992,7 +1049,7 @@ pub async fn update_account(
     };
 
     let update_res = sqlx::query(
-        "UPDATE accounts SET alias = ?, provider_id = ?, api_key = ?, base_url = ?, anthropic_base_url = ?, is_active = ?, weight = ?, notes = ?, openai_compatible = ?, chat_endpoint = ?, responses_endpoint = ?, messages_endpoint = ?, default_protocol = ?, balance_provider = ?, balance_auth = ?, codex_auth_json = ?, category = ? WHERE id = ?",
+        "UPDATE accounts SET limits_cache = NULL, limits_cache_updated_at = NULL, alias = ?, provider_id = ?, api_key = ?, base_url = ?, anthropic_base_url = ?, is_active = ?, weight = ?, notes = ?, openai_compatible = ?, chat_endpoint = ?, responses_endpoint = ?, messages_endpoint = ?, default_protocol = ?, balance_provider = ?, balance_auth = ?, codex_auth_json = ?, category = ? WHERE id = ?",
     )
     .bind(&alias)
     .bind(&provider_id)

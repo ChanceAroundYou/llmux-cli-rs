@@ -534,7 +534,7 @@ async fn finish_login(
 ) {
     // 与 import_codex_auth 同一个字段、同一道校验（`auth_json_from_exchange` 里已经
     // 过了 `CodexCreds::from_auth_json`，所以这里不需要再校验一遍）。
-    let saved = sqlx::query("UPDATE accounts SET codex_auth_json = ? WHERE id = ?")
+    let saved = sqlx::query("UPDATE accounts SET codex_auth_json = ?, limits_cache = NULL, limits_cache_updated_at = NULL WHERE id = ?")
         .bind(&auth_json)
         .bind(account_id)
         .execute(&state.pool)
