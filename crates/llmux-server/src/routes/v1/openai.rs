@@ -492,6 +492,52 @@ enum Back {
     ResponsesFromMessages,
 }
 
+/// Both dispatchers select the same converter. Only aggregate streams carry a terminal tracker.
+struct StreamReply<'a> {
+    back: Back,
+    messages: bool,
+    model: &'a str,
+    account: &'a adapters::Account,
+    pool: sqlx::SqlitePool,
+    start: Instant,
+    body: &'a Value,
+    usage_override: Option<i64>,
+    gemini_model: Option<&'a str>,
+    custom_tools: &'a HashSet<String>,
+    tracker: Option<AggregateStreamTracker>,
+}
+
+async fn stream_reply(resp: UpstreamByteStream, reply: StreamReply<'_>) -> Response {
+    let StreamReply { back, messages, model, account, pool, start, body,
+        usage_override, gemini_model, custom_tools, tracker } = reply;
+    match back {
+        Back::Passthrough if gemini_model.is_some() => {
+            let usage_model = gemini_model.unwrap_or(model);
+            gemini_pro_chat_streaming(resp, model, usage_model, account, pool, start, usage_override, tracker).await
+        }
+        Back::Passthrough => {
+            if messages {
+                super::anthropic::anthropic_streaming_passthrough(resp, model, account, pool, &account.provider_id, start, super::helpers::diagnostic_body(body), usage_override, tracker).await
+            } else {
+                openai_streaming_passthrough(resp, model, account, pool, start, super::helpers::diagnostic_body(body), tracker).await
+            }
+        }
+        Back::ChatFromResponses => responses_to_chat_streaming(resp, model, account, pool, start, tracker).await,
+        Back::ChatFromMessages => anthropic_fallback_streaming(resp, model, account, pool, start, tracker).await,
+        Back::MessagesFromResponses => super::anthropic::responses_to_anthropic_streaming(resp, model, account, pool, &account.provider_id, start, super::helpers::diagnostic_body(body), usage_override, tracker).await,
+        Back::MessagesFromChat => {
+            if gemini_model.is_some() {
+                let usage_model = gemini_model.unwrap_or(model);
+                super::anthropic::gemini_to_anthropic_streaming(resp, model, usage_model, account, pool, &account.provider_id, start, super::helpers::diagnostic_body(body), usage_override, tracker).await
+            } else {
+                super::anthropic::anthropic_to_openai_streaming(resp, model, account, pool, &account.provider_id, start, super::helpers::diagnostic_body(body), usage_override, tracker).await
+            }
+        }
+        Back::ResponsesFromChat => chat_to_responses_streaming(resp, model, account, pool, start, custom_tools.clone(), tracker).await,
+        Back::ResponsesFromMessages => anthropic_to_responses_streaming(resp, model, account, pool, start, tracker).await,
+    }
+}
+
 /// Upstream-failure detection, limited to upstreams that speak the Responses API.
 ///
 /// The codex backend reports capacity/rate errors as HTTP 200 with
@@ -1055,33 +1101,12 @@ pub(crate) async fn dispatch_with_conversion(
                     r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
                 }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return match back {
-                    Back::Passthrough => gemini_pro_chat_streaming(
-                        response.into(),
-                        &model_name,
-                        provider_request.logged_model(&effective_model),
-                        account,
-                        state.pool.clone(),
-                        start,
-                        usage_override,
-                        None,
-                    )
-                    .await,
-                    Back::MessagesFromChat => super::anthropic::gemini_to_anthropic_streaming(
-                        response.into(),
-                        &model_name,
-                        provider_request.logged_model(&effective_model),
-                        account,
-                        state.pool.clone(),
-                        &account.provider_id,
-                        start,
-                        super::helpers::diagnostic_body(&provider_request.body),
-                        usage_override,
-                        None,
-                    )
-                    .await,
-                    _ => unreachable!("back was checked above"),
-                };
+                return stream_reply(response.into(), StreamReply {
+                    back, messages: is_anthropic, model: &model_name, account,
+                    pool: state.pool.clone(), start, body: &provider_request.body, usage_override,
+                    gemini_model: Some(provider_request.logged_model(&effective_model)),
+                    custom_tools: &custom_tools, tracker: None,
+                }).await;
             }
             let body_bytes = match response.bytes().await {
                 Ok(b) => b,
@@ -1170,14 +1195,19 @@ pub(crate) async fn dispatch_with_conversion(
             send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
             return Json(payload).into_response();
         }
-        match (back, streaming) {
-            (Back::Passthrough, true) => {
-                if is_anthropic {
-                    return super::anthropic::anthropic_streaming_passthrough(response.into(), &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
-                }
-                return openai_streaming_passthrough(response.into(), &model_name, account, state.pool.clone(), start, super::helpers::diagnostic_body(&forward_body), None).await;
+        if streaming {
+            if !matches!(back, Back::Passthrough) {
+                state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
+                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
             }
-            (Back::Passthrough, false) => {
+            return stream_reply(response.into(), StreamReply {
+                back, messages: is_anthropic, model: &model_name, account,
+                pool: state.pool.clone(), start, body: &forward_body, usage_override,
+                gemini_model: None, custom_tools: &custom_tools, tracker: None,
+            }).await;
+        }
+        match back {
+            Back::Passthrough => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
@@ -1212,12 +1242,7 @@ pub(crate) async fn dispatch_with_conversion(
                 }
                 return Json(data).into_response();
             }
-            (Back::ChatFromResponses, true) => {
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return responses_to_chat_streaming(response.into(), &model_name, account, state.pool.clone(), start, None).await;
-            }
-            (Back::ChatFromResponses, false) => {
+            Back::ChatFromResponses => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
@@ -1247,12 +1272,7 @@ pub(crate) async fn dispatch_with_conversion(
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
                 return Json(chat_resp).into_response();
             }
-            (Back::ResponsesFromChat, true) => {
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return chat_to_responses_streaming(response.into(), &model_name, account, state.pool.clone(), start, custom_tools.clone(), None).await;
-            }
-            (Back::ResponsesFromChat, false) => {
+            Back::ResponsesFromChat => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
@@ -1281,12 +1301,7 @@ pub(crate) async fn dispatch_with_conversion(
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
                 return Json(resp_body).into_response();
             }
-            (Back::ResponsesFromMessages, true) => {
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return anthropic_to_responses_streaming(response.into(), &model_name, account, state.pool.clone(), start, None).await;
-            }
-            (Back::ResponsesFromMessages, false) => {
+            Back::ResponsesFromMessages => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
@@ -1307,12 +1322,7 @@ pub(crate) async fn dispatch_with_conversion(
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
                 return Json(resp_body).into_response();
             }
-            (Back::ChatFromMessages, true) => {
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return anthropic_fallback_streaming(response.into(), &model_name, account, state.pool.clone(), start, None).await;
-            }
-            (Back::ChatFromMessages, false) => {
+            Back::ChatFromMessages => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
@@ -1335,12 +1345,7 @@ pub(crate) async fn dispatch_with_conversion(
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
                 return Json(chat_resp).into_response();
             }
-            (Back::MessagesFromResponses, true) => {
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return super::anthropic::responses_to_anthropic_streaming(response.into(), &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
-            }
-            (Back::MessagesFromResponses, false) => {
+            Back::MessagesFromResponses => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
@@ -1371,12 +1376,7 @@ pub(crate) async fn dispatch_with_conversion(
                 }
                 return Json(anth_resp).into_response();
             }
-            (Back::MessagesFromChat, true) => {
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return super::anthropic::anthropic_to_openai_streaming(response.into(), &model_name, account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&forward_body), usage_override, None).await;
-            }
-            (Back::MessagesFromChat, false) => {
+            Back::MessagesFromChat => {
                 let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
                 let data: Value = match serde_json::from_slice(&body_bytes) {
                     Ok(v) => v,
@@ -2566,32 +2566,12 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         }
         tracker_entry.set_trial(hit_trial.take());
         let tracker = Some(tracker_entry);
-        return match back {
-            Back::Passthrough if hit_gemini => {
-                let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);
-                gemini_pro_chat_streaming(resp, &cand_model, usage_model, &account, state.pool.clone(), start, hit_usage_override, tracker).await
-            }
-            Back::Passthrough => {
-                if ingress == Protocol::Messages {
-                    super::anthropic::anthropic_streaming_passthrough(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&body), hit_usage_override, tracker).await
-                } else {
-                    openai_streaming_passthrough(resp, &cand_model, &account, state.pool.clone(), start, super::helpers::diagnostic_body(&body), tracker).await
-                }
-            }
-            Back::ChatFromResponses => responses_to_chat_streaming(resp, &cand_model, &account, state.pool.clone(), start, tracker).await,
-            Back::ChatFromMessages => anthropic_fallback_streaming(resp, &cand_model, &account, state.pool.clone(), start, tracker).await,
-            Back::MessagesFromResponses => super::anthropic::responses_to_anthropic_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&body), hit_usage_override, tracker).await,
-            Back::MessagesFromChat => {
-                if hit_gemini {
-                    let usage_model = hit_upstream_model.as_deref().unwrap_or(&cand_model);
-                    super::anthropic::gemini_to_anthropic_streaming(resp, &cand_model, usage_model, &account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&body), hit_usage_override, tracker).await
-                } else {
-                    super::anthropic::anthropic_to_openai_streaming(resp, &cand_model, &account, state.pool.clone(), &account.provider_id, start, super::helpers::diagnostic_body(&body), hit_usage_override, tracker).await
-                }
-            }
-            Back::ResponsesFromChat => chat_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, custom_tools.clone(), tracker).await,
-            Back::ResponsesFromMessages => anthropic_to_responses_streaming(resp, &cand_model, &account, state.pool.clone(), start, tracker).await,
-        };
+        return stream_reply(resp, StreamReply {
+            back, messages: is_anthropic, model: &cand_model, account: &account,
+            pool: state.pool.clone(), start, body: &body, usage_override: hit_usage_override,
+            gemini_model: hit_gemini.then_some(hit_upstream_model.as_deref().unwrap_or(&cand_model)),
+            custom_tools: &custom_tools, tracker,
+        }).await;
     }
     if let Some(token) = unconsumed_trial.take() {
         let now = Instant::now();
