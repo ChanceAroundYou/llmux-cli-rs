@@ -164,7 +164,7 @@ async fn persist(
         creds.email = i.email.clone();
         creds.sub = i.sub.clone();
     }
-    gemini_auth::save_doc(&state.pool, account_id, &creds, &state.master_key)
+    gemini_auth::save_login_doc(&state.pool, account_id, &creds, &state.master_key)
         .await
         .map_err(|e| format!("凭据保存失败：{e}"))?;
     // 清掉这台账户的持久模型缓存占位与进程内缓存，下一次加载会走

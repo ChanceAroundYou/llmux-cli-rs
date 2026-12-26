@@ -258,6 +258,23 @@ pub async fn save_doc(
     Ok(())
 }
 
+/// Persist a newly authorized/imported login and invalidate its balance cache.
+pub async fn save_login_doc(
+    pool: &SqlitePool,
+    account_id: i64,
+    creds: &GeminiCreds,
+    secret: &str,
+) -> Result<()> {
+    let doc_cipher = encrypt_api_key(&creds.to_json(), secret)?;
+    let access_cipher = encrypt_api_key(&creds.access_token, secret)?;
+    let project = creds.project_id.clone().unwrap_or_default();
+    sqlx::query("UPDATE accounts SET api_key = ?, gemini_auth_json = ?, gemini_project = ?, limits_cache = NULL, limits_cache_updated_at = NULL WHERE id = ?")
+        .bind(access_cipher).bind(doc_cipher).bind(project).bind(account_id)
+        .execute(pool).await.context("failed to persist gemini-pro login credentials")?;
+    crate::protocol::invalidate_account(account_id);
+    Ok(())
+}
+
 pub async fn refresh_and_save(
     pool: &SqlitePool,
     account: &crate::adapters::Account,
