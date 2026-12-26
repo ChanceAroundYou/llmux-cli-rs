@@ -1,6 +1,7 @@
 import React, { useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Activity, AlertTriangle, ArrowRight, Check, ChevronRight, Eye, Inbox } from 'lucide-react';
+import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { SERIES_COLORS } from '@/utils/thresholds';
 
@@ -66,7 +67,7 @@ export interface RouteDecision {
   active_index?: number | null;
   planned_index?: number | null;
   actual_index?: number | null;
-  dispatch_status?: 'pending' | 'response' | 'stream_started' | 'failed' | 'not_sent';
+  dispatch_status?: 'pending' | 'response' | 'stream_started' | 'stream_completed' | 'stream_failed' | 'stream_truncated' | 'stream_cancelled' | 'failed' | 'not_sent';
   selected_index?: number | null;
   candidates: RouteDecisionCandidate[];
   samples?: number | null;
@@ -451,13 +452,19 @@ function MetricCell({
   );
 }
 
-function dispatchLabel(d: RouteDecision, zh: boolean) {
+type HistoryRow = Pick<RouteDecision, 'alias' | 'observed_at' | 'mode' | 'reason' | 'planned_index' | 'actual_index' | 'dispatch_status'>;
+
+function dispatchLabel(d: HistoryRow, zh: boolean) {
   const index = isFiniteNumber(d.actual_index) ? `#${d.actual_index + 1}` : null;
   if (d.dispatch_status === 'pending') return zh ? '等待派发结果' : 'Awaiting dispatch result';
   if (d.dispatch_status === 'not_sent') return zh ? '未发送' : 'Not sent';
   if (!index) return '';
   switch (d.dispatch_status) {
     case 'response': return zh ? `实际响应 ${index}` : `Response from ${index}`;
+    case 'stream_completed': return zh ? `流已完成 ${index}` : `Stream completed ${index}`;
+    case 'stream_failed': return zh ? `上游失败 ${index}` : `Upstream failed ${index}`;
+    case 'stream_truncated': return zh ? `流被截断 ${index}` : `Stream truncated ${index}`;
+    case 'stream_cancelled': return zh ? `客户端取消 ${index}` : `Client cancelled ${index}`;
     case 'stream_started': return zh ? `开始转发流 ${index}` : `Stream started from ${index}`;
     case 'failed': return zh ? `最后尝试 ${index}（失败）` : `Last attempt ${index} (failed)`;
     default: return '';
@@ -477,6 +484,35 @@ const blockLabels = {
   cooldown: ['请求冷却中', 'Request cooldown'],
   unavailable: ['不可用', 'Unavailable'],
 } as const;
+
+function DecisionHistory({ lang, copy }: { lang: string; copy: Copy }) {
+  const zh = lang.startsWith('zh');
+  const [open, setOpen] = React.useState(false);
+  const [rows, setRows] = React.useState<HistoryRow[] | 'error' | null>(null);
+  React.useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    apiFetch('/api/models/route-history', { signal }).then(async res => {
+      if (!res.ok) throw new Error(String(res.status));
+      const data = await res.json();
+      if (!signal.aborted) setRows(Array.isArray(data) ? data : 'error');
+    }).catch(() => { if (!signal.aborted) setRows('error'); });
+    return () => controller.abort();
+  }, [open]);
+  return <div className="px-3 py-2 text-xs">
+    <button type="button" aria-expanded={open} className="underline" onClick={() => { setRows(null); setOpen(!open); }}>
+      {zh ? '决策历史（最近 128 条）' : 'Decision history (latest 128)'}
+    </button>
+    {open && <div className="mt-2 max-h-72 overflow-auto" aria-live="polite">
+      {rows === null ? (zh ? '加载中…' : 'Loading…') : rows === 'error' ? (zh ? '加载失败，请重新展开' : 'Load failed. Reopen to retry.') :
+        !rows.length ? copy.emptyTitle : rows.map((row, i) => <div key={i} className="border-b py-1 break-words">
+          {isFiniteNumber(row.observed_at) && formatObservedAt(row.observed_at, lang)} · <b>{row.alias}</b> · {row.mode === 'shadow' ? copy.shadow : copy.live} · {reasonCopy(row.reason, copy).label}
+          {isFiniteNumber(row.planned_index) && ` · ${copy.planned} #${row.planned_index + 1}`} · {dispatchLabel(row, zh)}
+        </div>)}
+    </div>}
+  </div>;
+}
 
 export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
   const { i18n } = useTranslation();
@@ -509,6 +545,7 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
           </span>
         </div>
       </summary>
+      <DecisionHistory lang={lang} copy={copy} />
 
       <div className="min-w-0 space-y-3 border-t border-border px-3 py-3">
       {list.length === 0 ? (

@@ -470,3 +470,12 @@ test('dispatch outcome is distinct from plan and does not claim timeout replay',
   assert.ok(failed.includes('最后尝试 #1（失败）'));
   assert.ok(!failed.includes('已改派'));
 });
+
+test('stream outcomes and history are separate from initial dispatch', async () => {
+  await i18n.changeLanguage('zh');
+  for (const [status, label] of Object.entries({completed:'流已完成', failed:'上游失败', truncated:'流被截断', cancelled:'客户端取消'})) {
+    const html = render([baseDecision({ planned_index: 0, actual_index: 0, dispatch_status: `stream_${status}` })]);
+    assert.ok(html.includes(`${label} #1`));
+    assert.ok(html.includes('决策历史'));
+  }
+});
