@@ -7,6 +7,7 @@ import { SERIES_COLORS } from '@/utils/thresholds';
 export type RouteDecisionStrategy = 'direct' | 'fallback' | 'adaptive';
 export type RouteDecisionMode = 'shadow' | 'live';
 export type RouteDecisionReason =
+  | 'quota_preference'
   | 'primary'
   | 'spill'
   | 'sticky_backup'
@@ -35,6 +36,7 @@ export interface RouteDecisionCandidate {
   /** Considered only in shadow evaluation. */
   shadow?: boolean;
   selected?: boolean;
+  quota?: keyof typeof quotaLabels;
   blocked_by?: 'stale_source' | 'account_or_protocol' | 'cooldown' | 'unavailable';
   metrics?: RouteDecisionMetrics | null;
   /** Metric keys with no fresh samples; empty means complete. */
@@ -132,6 +134,7 @@ const COPY: Record<'zh' | 'en', Copy> = {
       adaptive: '自适应分流',
     },
     reasons: {
+      quota_preference: { label: '额度避让', description: '优先选择未确认耗尽的候选，已耗尽的候选保留兜底。' },
       primary: { label: '主候选', description: '主候选健康，按正常顺序处理。' },
       spill: { label: '性能分流', description: '旧版按比例分流，已由自适应调度替代。' },
       sticky_backup: { label: '会话粘性', description: '沿用该会话上次成交的备用候选，保持 KV 缓存命中。' },
@@ -203,6 +206,7 @@ const COPY: Record<'zh' | 'en', Copy> = {
       adaptive: 'Adaptive spill',
     },
     reasons: {
+      quota_preference: { label: 'Quota preference', description: 'Prefer candidates without confirmed exhaustion; keep depleted candidates as fallbacks.' },
       primary: { label: 'Primary', description: 'Primary candidate is healthy and handles traffic.' },
       spill: { label: 'Spill', description: 'Legacy percentage spill, replaced by adaptive routing.' },
       sticky_backup: { label: 'Session sticky', description: 'Reuses the backup that completed this session to keep KV cache warm.' },
@@ -444,6 +448,13 @@ function MetricCell({
     </div>
   );
 }
+
+const quotaLabels = {
+  unknown: ['额度未知', 'Quota unknown'],
+  remaining: ['额度有剩余', 'Remaining quota'],
+  model_exhausted: ['模型额度耗尽', 'Model quota exhausted'],
+  account_exhausted: ['账户额度耗尽', 'Account quota exhausted'],
+} as const;
 
 const blockLabels = {
   stale_source: ['引用来源已失效', 'Stale reference'],
@@ -741,6 +752,7 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
                             const candidateActive =
                               activeIndex !== null && candidate.index === activeIndex;
                             const candidateShadow = candidate.shadow === true;
+                            const quota = candidate.quota && quotaLabels[candidate.quota]?.[lang.startsWith('zh') ? 0 : 1];
                             const blocked = candidate.blocked_by && blockLabels[candidate.blocked_by]?.[lang.startsWith('zh') ? 0 : 1];
 
                             const missingKeys = new Set<string>(declaredMissing);
@@ -825,6 +837,7 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
                                     )}
                                   </div>
                                   <div className="flex flex-wrap items-center gap-1">
+                                    {quota && <SignalBadge>{quota}</SignalBadge>}
                                     {blocked && <SignalBadge>{blocked}</SignalBadge>}
                                     {candidateActive && (
                                       <SignalBadge>

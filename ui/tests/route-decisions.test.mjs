@@ -451,3 +451,13 @@ test('candidate details distinguish cooldown from an unavailable account or prot
   assert.match(html, /请求冷却中/);
   assert.match(html, /账户或协议不可用/);
 });
+
+test('quota preferences explain the shadow pick without implying a live switch', async () => {
+  await i18n.changeLanguage('zh');
+  const html = render([baseDecision({ mode: 'shadow', reason: 'quota_preference', selected_index: 1, planned_index: 0, candidates: [
+    { index: 0, model: 'a', quota: 'model_exhausted' },
+    { index: 1, model: 'b', quota: 'unknown' },
+    { index: 2, model: 'c', quota: 'account_exhausted' },
+  ] })]);
+  for (const text of ['额度避让', '模型额度耗尽', '额度未知', '账户额度耗尽', '保留兜底']) assert.ok(html.includes(text), text);
+});
