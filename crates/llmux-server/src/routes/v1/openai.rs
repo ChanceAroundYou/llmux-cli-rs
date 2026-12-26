@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::LazyLock;
 use std::time::Instant;
+use super::stream::send_event;
 
 static DISPATCH_TIME_FMT: LazyLock<Vec<time::format_description::BorrowedFormatItem<'static>>> = LazyLock::new(|| time::format_description::parse_borrowed::<1>("[hour]:[minute]:[second]").unwrap());
 
@@ -69,19 +70,45 @@ impl UpstreamByteStream {
         }
     }
 
-    pub(crate) fn bytes_stream(
-        self,
-    ) -> Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> {
-        if self.prefix.is_empty() {
-            self.rest
-        } else {
-            let replay = stream::iter(
-                self.prefix
-                    .into_iter()
-                    .map(|b| Ok::<Bytes, reqwest::Error>(b)),
-            );
-            Box::pin(replay.chain(self.rest))
+    pub(crate) fn bytes_stream(self) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
+        let replay = stream::iter(self.prefix.into_iter().map(Ok));
+        let input = replay.chain(self.rest);
+        Box::pin(input.scan(Some(EventBudget::default()), |budget, chunk| {
+            let result = budget.as_mut().map(|budget| {
+                let bytes = chunk.map_err(std::io::Error::other)?;
+                budget.check(&bytes)?;
+                Ok(bytes)
+            });
+            if matches!(result, Some(Err(_))) { *budget = None; }
+            std::future::ready(result)
+        }))
+    }
+}
+
+/// Count bytes between blank lines, including replayed bytes. Never retain the payload here.
+#[derive(Default)]
+struct EventBudget {
+    size: usize,
+    after_lf: bool,
+    after_lf_cr: bool,
+}
+
+impl EventBudget {
+    fn check(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        const MAX_EVENT: usize = 4 * 1024 * 1024;
+        for &byte in chunk {
+            self.size += 1;
+            if self.size > MAX_EVENT {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "SSE event exceeds 4 MiB"));
+            }
+            if byte == b'\n' && (self.after_lf || self.after_lf_cr) {
+                *self = Self::default();
+            } else {
+                self.after_lf_cr = self.after_lf && byte == b'\r';
+                self.after_lf = byte == b'\n';
+            }
         }
+        Ok(())
     }
 }
 
@@ -2762,10 +2789,7 @@ async fn responses_to_chat_streaming(
                     buffer.extend_from_slice(&c);
                     for event_text in parse_sse_chunks(&mut buffer, 0) {
                         for out in converter.feed(&event_text) {
-                            let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-                            if sent && ttft_ms.is_none() {
-                                ttft_ms = Some(start.elapsed().as_millis() as i64);
-                            }
+                            let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
                             if !sent {
                                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                                 return;
@@ -2784,10 +2808,7 @@ async fn responses_to_chat_streaming(
                 if events.is_empty() { break; }
                 for event_text in events {
                     for out in converter.feed(&event_text) {
-                        let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-                        if sent && ttft_ms.is_none() {
-                            ttft_ms = Some(start.elapsed().as_millis() as i64);
-                        }
+                        let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
                         if !sent {
                             report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                             return;
@@ -2799,10 +2820,7 @@ async fn responses_to_chat_streaming(
             }
         }
         for out in converter.finish() {
-            let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-            if sent && ttft_ms.is_none() {
-                ttft_ms = Some(start.elapsed().as_millis() as i64);
-            }
+            let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
             if !sent {
                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                 return;
@@ -2882,10 +2900,7 @@ async fn chat_to_responses_streaming(
                             continue;
                         };
                         for out in converter.feed(&parsed) {
-                            let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-                            if sent && ttft_ms.is_none() {
-                                ttft_ms = Some(start.elapsed().as_millis() as i64);
-                            }
+                            let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
                             if !sent {
                                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                                 return;
@@ -2917,10 +2932,7 @@ async fn chat_to_responses_streaming(
                         continue;
                     };
                     for out in converter.feed(&parsed) {
-                        let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-                        if sent && ttft_ms.is_none() {
-                            ttft_ms = Some(start.elapsed().as_millis() as i64);
-                        }
+                        let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
                         if !sent {
                             report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                             return;
@@ -2930,10 +2942,7 @@ async fn chat_to_responses_streaming(
             }
         }
         for out in converter.finish() {
-            let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-            if sent && ttft_ms.is_none() {
-                ttft_ms = Some(start.elapsed().as_millis() as i64);
-            }
+            let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
             if !sent {
                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                 return;
@@ -3034,10 +3043,7 @@ async fn anthropic_to_responses_streaming(
                             continue;
                         };
                         for out in converter.feed(&parsed) {
-                            let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-                            if sent && ttft_ms.is_none() {
-                                ttft_ms = Some(start.elapsed().as_millis() as i64);
-                            }
+                            let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
                             if !sent {
                                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                                 return;
@@ -3065,10 +3071,7 @@ async fn anthropic_to_responses_streaming(
                         continue;
                     };
                     for out in converter.feed(&parsed) {
-                        let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-                        if sent && ttft_ms.is_none() {
-                            ttft_ms = Some(start.elapsed().as_millis() as i64);
-                        }
+                        let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
                         if !sent {
                             report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                             return;
@@ -3080,10 +3083,7 @@ async fn anthropic_to_responses_streaming(
             }
         }
         for out in converter.finish() {
-            let sent = tx.send(Ok(Bytes::from(out))).await.is_ok();
-            if sent && ttft_ms.is_none() {
-                ttft_ms = Some(start.elapsed().as_millis() as i64);
-            }
+            let sent = send_event(&tx, Bytes::from(out), &mut ttft_ms, start).await;
             if !sent {
                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                 return;
@@ -4379,6 +4379,9 @@ async fn gemini_pro_chat_streaming(
                         report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                         return;
                     }
+                    if acc.generated_content && acc.ttft_ms.is_none() {
+                        acc.ttft_ms = Some(start.elapsed().as_millis() as i64);
+                    }
                 }
             }
             if acc.failed {
@@ -5377,10 +5380,7 @@ async fn anthropic_fallback_streaming(
                     Some("message_stop") => {
                         // End of the Anthropic stream.
                         for line in converter.finish(usage.as_ref()) {
-                            let sent = tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_ok();
-                            if sent && ttft_ms.is_none() {
-                                ttft_ms = Some(start.elapsed().as_millis() as i64);
-                            }
+                            let sent = send_event(&tx, Bytes::from(format!("{line}\n\n")), &mut ttft_ms, start).await;
                             if !sent {
                                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                                 return;
@@ -5425,8 +5425,7 @@ async fn anthropic_fallback_streaming(
                     _ => {}
                 }
                 for line in converter.feed(&parsed) {
-                    let sent = tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_ok();
-                    if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
+                    let sent = send_event(&tx, Bytes::from(format!("{line}\n\n")), &mut ttft_ms, start).await;
                     if !sent {
                         report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                         return;
@@ -5469,8 +5468,7 @@ async fn anthropic_fallback_streaming(
                     return;
                 }
                 for line in converter.feed(&parsed) {
-                    let sent = tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_ok();
-                    if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
+                    let sent = send_event(&tx, Bytes::from(format!("{line}\n\n")), &mut ttft_ms, start).await;
                     if !sent {
                         report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                         return;
@@ -5503,4 +5501,31 @@ async fn anthropic_fallback_streaming(
         .body(body)
         .unwrap()
         .into_response()
+}
+
+#[cfg(test)]
+mod stream_bounds_contract {
+    use super::*;
+
+    #[tokio::test]
+    async fn replay_and_live_data_share_one_event_limit() {
+        let prefix = vec![Bytes::from(vec![b'a'; 4 * 1024 * 1024])];
+        let rest = stream::iter([Ok(Bytes::from_static(b"b")), Ok(Bytes::from_static(b"\n\n"))]);
+        let mut input = UpstreamByteStream::from_parts(prefix, Box::pin(rest)).bytes_stream();
+        assert!(input.next().await.unwrap().is_ok());
+        assert!(input.next().await.unwrap().is_err());
+        assert!(input.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn split_blank_lines_reset_the_event_limit() {
+        let mut prefix = Vec::new();
+        for end in ["\n", "\r\n", "\n"] {
+            prefix.push(Bytes::from(vec![b'a'; 2 * 1024 * 1024]));
+            prefix.push(Bytes::from_static(b"\r\n"));
+            prefix.push(Bytes::from_static(end.as_bytes()));
+        }
+        let mut input = UpstreamByteStream::from_parts(prefix.clone(), Box::pin(stream::empty())).bytes_stream();
+        for part in prefix { assert_eq!(input.next().await.unwrap().unwrap(), part); }
+    }
 }

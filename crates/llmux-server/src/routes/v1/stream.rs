@@ -425,3 +425,15 @@ pub(crate) async fn report_stream_outcome(
         tracker.finish(outcome).await;
     }
 }
+/// Only a successfully queued content frame counts, not role, start or finish events.
+pub(super) async fn send_event(
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, axum::Error>>,
+    event: bytes::Bytes,
+    ttft: &mut Option<i64>,
+    start: Instant,
+) -> bool {
+    let generated = ttft.is_none() && llmux_core::streaming::sse_has_generated_content(&event);
+    if tx.send(Ok(event)).await.is_err() { return false; }
+    if generated { *ttft = Some(start.elapsed().as_millis() as i64); }
+    true
+}

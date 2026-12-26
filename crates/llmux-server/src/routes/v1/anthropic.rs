@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::Instant;
+use super::stream::send_event;
 
 static DISPATCH_TIME_FMT: LazyLock<Vec<time::format_description::BorrowedFormatItem<'static>>> = LazyLock::new(|| time::format_description::parse_borrowed::<1>("[hour]:[minute]:[second]").unwrap());
 
@@ -741,6 +742,18 @@ mod tests {
     /// Gemini 的 functionCall 回合回 `finishReason: STOP`，Anthropic 侧必须是
     /// `stop_reason: tool_use`，否则 Claude Code 把工具调用当成回合结束。
     #[tokio::test]
+    async fn gemini_terminal_only_has_no_content_time() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let mut conv = llmux_core::proxy::anthropic_openai::OpenAISseConverter::new("gemini");
+        let mut ttft = None;
+        let payload = json!({"response":{"candidates":[{"finishReason":"STOP","content":{"parts":[]}}]}});
+        super::feed_gemini_event(&payload.to_string(), &mut conv, "gemini", &mut false,
+            &tx, None, &mut ttft, std::time::Instant::now()).await;
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(ttft, None);
+    }
+
+    #[tokio::test]
     async fn gemini_stream_tool_call_becomes_anthropic_tool_use() {
         use super::{feed_gemini_event, GeminiFeedOutcome};
         use llmux_core::proxy::anthropic_openai::OpenAISseConverter;
@@ -771,6 +784,7 @@ mod tests {
         )
         .await;
         assert!(matches!(outcome, GeminiFeedOutcome::Done));
+        assert!(ttft.is_some());
         for out in conv.finish() {
             tx.send(Ok(bytes::Bytes::from(out))).await.unwrap();
         }
@@ -920,8 +934,8 @@ fn sse_event_boundary(buf: &[u8]) -> Option<usize> {
         if i + 1 < buf.len() && buf[i] == b'\n' && buf[i + 1] == b'\n' {
             return Some(i + 2);
         }
-        if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
-            return Some(i + 4);
+        if buf[i..].starts_with(b"\n\r\n") {
+            return Some(i + 3);
         }
         i += 1;
     }
@@ -1046,6 +1060,7 @@ pub(crate) async fn anthropic_streaming_passthrough(
         // 是 RSS 386MiB 的主因）。头部给详情页，尾部保住结束符与最终 usage。
         let mut received = crate::routes::v1::helpers::StreamCapture::new(131072);
         let mut sse = response.bytes_stream();
+        let mut content_line = Vec::new();
         let mut ttft_ms: Option<i64> = None;
         let mut rewriter = usage_override.map(UsageOverrideStream::new);
         let mut end = MessageEnd::default();
@@ -1071,8 +1086,17 @@ pub(crate) async fn anthropic_streaming_passthrough(
             if outbound.is_empty() {
                 continue; // 事件还没收完，等下一个 chunk 再发
             }
+            // Native passthrough can split JSON at any byte, including within UTF-8.
+            let generated = ttft_ms.is_none() && outbound.split_inclusive(|&b| b == b'\n').any(|part| {
+                content_line.extend_from_slice(part);
+                if !part.ends_with(b"\n") { return false; }
+                let found = llmux_core::streaming::sse_has_generated_content(&content_line);
+                content_line.clear();
+                found
+            });
             let sent = tx.send(Ok(outbound)).await.is_ok();
-            if sent && ttft_ms.is_none() {
+            if sent && generated {
+                content_line = Vec::new();
                 ttft_ms = Some(start.elapsed().as_millis() as i64);
             }
             if !sent {
@@ -1236,10 +1260,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
                     failed = true;
                 }
                 for ev in converter.feed(&parsed) {
-                    let sent = tx.send(Ok(outbound_event(ev, usage_override))).await.is_ok();
-                    if sent && ttft_ms.is_none() {
-                        ttft_ms = Some(start.elapsed().as_millis() as i64);
-                    }
+                    let sent = send_event(&tx, outbound_event(ev, usage_override), &mut ttft_ms, start).await;
                     if !sent {
                         super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                         return;
@@ -1276,10 +1297,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
                     failed = true;
                 }
                 for ev in converter.feed(&parsed) {
-                    let sent = tx.send(Ok(outbound_event(ev, usage_override))).await.is_ok();
-                    if sent && ttft_ms.is_none() {
-                        ttft_ms = Some(start.elapsed().as_millis() as i64);
-                    }
+                    let sent = send_event(&tx, outbound_event(ev, usage_override), &mut ttft_ms, start).await;
                     if !sent {
                         super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                         return;
@@ -1302,10 +1320,7 @@ pub(crate) async fn anthropic_to_openai_streaming(
                             failed = true;
                         }
                         for ev in converter.feed(&parsed) {
-                            let sent = tx.send(Ok(outbound_event(ev, usage_override))).await.is_ok();
-                            if sent && ttft_ms.is_none() {
-                                ttft_ms = Some(start.elapsed().as_millis() as i64);
-                            }
+                            let sent = send_event(&tx, outbound_event(ev, usage_override), &mut ttft_ms, start).await;
                             if !sent {
                                 super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                                 return;
@@ -1450,8 +1465,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
             if let Some(received) = &mut received { received.push(&c); }
             for ev in llmux_core::proxy::anthropic_openai::parse_sse_chunks(&mut buffer, 0) {
                 for out in conv.feed(&ev) {
-                    let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
-                    if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
+                    let sent = send_event(&tx, outbound_event(out, usage_override), &mut ttft_ms, start).await;
                     if !sent {
                         super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                         return;
@@ -1465,8 +1479,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
         if !conv.is_done() {
             for ev in llmux_core::proxy::anthropic_openai::parse_sse_chunks(&mut buffer, 0) {
                 for out in conv.feed(&ev) {
-                    let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
-                    if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
+                    let sent = send_event(&tx, outbound_event(out, usage_override), &mut ttft_ms, start).await;
                     if !sent {
                         super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                         return;
@@ -1476,8 +1489,7 @@ pub(crate) async fn responses_to_anthropic_streaming(
             }
         }
         for out in conv.finish() {
-            let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
-            if sent && ttft_ms.is_none() { ttft_ms = Some(start.elapsed().as_millis() as i64); }
+            let sent = send_event(&tx, outbound_event(out, usage_override), &mut ttft_ms, start).await;
             if !sent {
                 let outcome = if conv.is_failed() {
                     super::openai::StreamOutcome::Failed
@@ -1595,10 +1607,7 @@ async fn feed_gemini_event(
             .map(|r| !r.is_null())
             .unwrap_or(false);
         for out in converter.feed(chunk) {
-            let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
-            if sent && ttft_ms.is_none() {
-                *ttft_ms = Some(start.elapsed().as_millis() as i64);
-            }
+            let sent = send_event(tx, outbound_event(out, usage_override), ttft_ms, start).await;
             if !sent {
                 return GeminiFeedOutcome::ClientGone;
             }
@@ -1736,10 +1745,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
                 "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
             });
             for out in converter.feed(&synthetic) {
-                let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
-                if sent && ttft_ms.is_none() {
-                    ttft_ms = Some(start.elapsed().as_millis() as i64);
-                }
+                let sent = send_event(&tx, outbound_event(out, usage_override), &mut ttft_ms, start).await;
                 if !sent {
                     super::openai::report_stream_outcome(tracker.as_ref(), super::openai::StreamOutcome::Cancelled).await;
                     return;
@@ -1747,10 +1753,7 @@ pub(crate) async fn gemini_to_anthropic_streaming(
             }
         }
         for out in converter.finish() {
-            let sent = tx.send(Ok(outbound_event(out, usage_override))).await.is_ok();
-            if sent && ttft_ms.is_none() {
-                ttft_ms = Some(start.elapsed().as_millis() as i64);
-            }
+            let sent = send_event(&tx, outbound_event(out, usage_override), &mut ttft_ms, start).await;
             if !sent {
                 let outcome = if failed.is_some() {
                     super::openai::StreamOutcome::Failed
