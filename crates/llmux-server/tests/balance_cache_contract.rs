@@ -41,3 +41,33 @@ async fn failed_first_probe_backs_off_but_never_crosses_providers() {
         assert_eq!(body["balance"]["stale"], false);
     }
 }
+
+#[tokio::test]
+async fn alias_and_account_views_share_cache_state_without_exposing_balance_data() {
+    use llmux_server::routes::{accounts::list_accounts, models::get_models_summary};
+    let state = test_state().await;
+    let cases = [
+        ("fresh", "newapi", 0, json!({"ok":true,"provider":"newapi","windows":[{"group":"model","exceeded":true}]})),
+        ("stale", "newapi", -301, json!({"ok":true,"provider":"newapi"})),
+        ("refresh_failed", "newapi", -10, json!({"ok":true,"provider":"newapi","refresh_failed":true})),
+        ("failed", "newapi", -2, json!({"ok":false,"provider":"newapi"})),
+        ("unknown", "newapi", 0, json!({"ok":true,"provider":"other"})),
+        ("disabled", "none", 0, json!({"ok":true,"provider":"newapi"})),
+    ];
+    for (name, kind, age, mut cache) in cases {
+        cache["summary"] = json!("private-balance");
+        sqlx::query("INSERT INTO accounts(alias,provider_id,api_key,balance_provider,limits_cache,limits_cache_updated_at,is_active) VALUES(?,'custom','',?,?,datetime('now', ?),1)")
+            .bind(name).bind(kind).bind(cache.to_string()).bind(format!("{age} seconds")).execute(&state.pool).await.unwrap();
+    }
+    for response in [list_accounts(Extension(state.clone())).await, get_models_summary(Extension(state)).await] {
+        assert_eq!(response.status(), 200);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        let rows = body.as_array().or_else(|| body["accounts"].as_array()).unwrap();
+        assert_eq!(rows.len(), 6);
+        for row in rows {
+            assert_eq!(row["balance_status"], row["alias"]);
+            assert_eq!(row["is_active"], 1);
+            assert!(!row.to_string().contains("private-balance"));
+        }
+    }
+}

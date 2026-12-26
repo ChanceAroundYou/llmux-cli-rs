@@ -56,6 +56,41 @@ pub struct BalanceQuery {
     force: bool,
 }
 
+const BALANCE_TTL: u64 = 300;
+const FAILURE_TTL: u64 = 30;
+
+fn balance_endpoints(row: &sqlx::sqlite::SqliteRow) -> Vec<String> {
+    use sqlx::Row;
+    ["base_url", "anthropic_base_url", "chat_endpoint", "responses_endpoint", "messages_endpoint"]
+        .iter().filter_map(|col| row.try_get::<String, _>(*col).ok()).collect()
+}
+
+fn cached_balance(row: &sqlx::sqlite::SqliteRow, provider: &str) -> Option<(u64, Value)> {
+    use sqlx::Row;
+    let at = u64::try_from(row.try_get::<i64, _>("cache_ts").ok()?).ok()?;
+    let value: Value = serde_json::from_str(row.try_get::<&str, _>("limits_cache").ok()?).ok()?;
+    (at > 0 && value["provider"] == provider && value["ok"].is_boolean()).then_some((at, value))
+}
+
+/// Cache state only. Individual quota windows do not determine account availability.
+pub(crate) fn balance_status(row: &sqlx::sqlite::SqliteRow) -> &'static str {
+    use sqlx::Row;
+    let explicit = row.try_get::<&str, _>("balance_provider").unwrap_or_default();
+    if explicit.trim().eq_ignore_ascii_case("none") { return "disabled"; }
+    let endpoints = balance_endpoints(row);
+    let Some(kind) = llmux_core::balance::detect_kind(
+        row.try_get("provider_id").unwrap_or_default(),
+        &endpoints.iter().map(String::as_str).collect::<Vec<_>>(), explicit,
+    ) else { return "unknown"; };
+    let Some((at, value)) = cached_balance(row, kind.as_str()) else { return "unknown"; };
+    if value["ok"] == false { return "failed"; }
+    if value["refresh_failed"] == true { return "refresh_failed"; }
+    match chrono_now_secs().checked_sub(at) {
+        Some(age) if age < BALANCE_TTL => "fresh",
+        _ => "stale",
+    }
+}
+
 fn balance_response(mut value: Value, at: u64, failed: bool) -> Response {
     value["cached_at"] = json!(at * 1000);
     value["stale"] = json!(failed && value["ok"] == true);
@@ -102,11 +137,7 @@ pub async fn get_account_balance(
     let alias: String = row.try_get("alias").unwrap_or_default();
     let mut enc_key: String = row.try_get("api_key").unwrap_or_default();
     let auth_cipher: String = row.try_get("balance_auth").unwrap_or_default();
-    let endpoints: Vec<String> = ["base_url", "anthropic_base_url", "chat_endpoint", "responses_endpoint", "messages_endpoint"]
-        .iter()
-        .filter_map(|col| row.try_get::<Option<String>, _>(col).unwrap_or_default())
-        .collect();
-
+    let endpoints = balance_endpoints(&row);
     let balance_provider: String = row.try_get("balance_provider").unwrap_or_default();
 
     // Explicit balance_provider (form dropdown) wins; host sniffing is fallback.
@@ -118,14 +149,12 @@ pub async fn get_account_balance(
         return crate::error::simple_error("此账户未配置余额查询方式", StatusCode::UNPROCESSABLE_ENTITY);
     };
 
-    let at = row.try_get::<i64, _>("cache_ts").unwrap_or_default().max(0) as u64;
-    let previous = row.try_get::<String, _>("limits_cache").ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(|v| at > 0 && v["provider"] == kind.as_str() && v["ok"].is_boolean());
+    let (at, previous) = cached_balance(&row, kind.as_str())
+        .map(|(at, value)| (at, Some(value))).unwrap_or_default();
     if let Some(old) = &previous {
         let now = chrono_now_secs();
         let failed = old["ok"] == false || old["refresh_failed"].as_bool().unwrap_or(false);
-        let (since, ttl) = if failed { (old["failed_at"].as_u64().unwrap_or(at), 30) } else { (at, 300) };
+        let (since, ttl) = if failed { (old["failed_at"].as_u64().unwrap_or(at), FAILURE_TTL) } else { (at, BALANCE_TTL) };
         if !query.force && now >= since && now - since < ttl {
             return balance_response(old.clone(), at, failed);
         }
@@ -302,7 +331,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
         "SELECT a.id, a.alias, a.provider_id, a.base_url, a.anthropic_base_url, \
                 a.is_active, a.weight, a.notes, a.openai_compatible, a.created_at, \
                 a.chat_endpoint, a.responses_endpoint, a.messages_endpoint, \
-                a.default_protocol, a.balance_provider, a.limits_cache, a.codex_auth_json, a.gemini_auth_json, a.category, \
+                a.default_protocol, a.balance_provider, a.limits_cache, unixepoch(a.limits_cache_updated_at) AS cache_ts, a.codex_auth_json, a.gemini_auth_json, a.category, \
                 COALESCE(s.c5, 0) AS c5, COALESCE(s.c24, 0) AS c24, COALESCE(s.c7, 0) AS c7 \
          FROM accounts a \
          LEFT JOIN ( \
@@ -345,7 +374,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
         messages_endpoint: Option<String>,
         default_protocol: Option<String>,
         balance_provider: Option<String>,
-        limits_cache: Option<String>,
+        balance_status: &'static str,
         codex_auth_json: Option<String>,
         gemini_auth_json: Option<String>,
         category: Option<String>,
@@ -353,19 +382,6 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
         c24: f64,
         c7: f64,
         raw: f64,
-    }
-
-    fn balance_healthy(raw: &Option<String>, balance_provider: &Option<String>) -> bool {
-        if balance_provider.as_deref().map(|s| s.trim().to_lowercase() == "none").unwrap_or(false) {
-            return false;
-        }
-        let Some(s) = raw else { return false; };
-        let t = s.trim();
-        if t.is_empty() { return false; }
-        match serde_json::from_str::<Value>(t) {
-            Ok(v) => v.get("ok").and_then(Value::as_bool).unwrap_or(false),
-            Err(_) => false,
-        }
     }
 
     let items: Vec<RowOut> = rows
@@ -392,7 +408,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
                 messages_endpoint: r.try_get::<Option<String>, _>("messages_endpoint").unwrap_or_default(),
                 default_protocol: r.try_get::<Option<String>, _>("default_protocol").unwrap_or_default(),
                 balance_provider: r.try_get::<Option<String>, _>("balance_provider").unwrap_or_default(),
-                limits_cache: r.try_get::<Option<String>, _>("limits_cache").unwrap_or_default(),
+                balance_status: balance_status(r),
                 codex_auth_json: r.try_get::<Option<String>, _>("codex_auth_json").unwrap_or_default(),
                 gemini_auth_json: r.try_get::<Option<String>, _>("gemini_auth_json").unwrap_or_default(),
                 category: r.try_get::<Option<String>, _>("category").unwrap_or_default(),
@@ -414,7 +430,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
             let bucket = (score * 20.0).floor() / 20.0;
             // clamp to [0,1] for safety
             let bucket = bucket.clamp(0.0, 1.0);
-            let healthy = balance_healthy(&it.limits_cache, &it.balance_provider);
+            let healthy = it.balance_status == "fresh";
             let tier: i32 = if it.is_active == 0 { 2 } else if healthy { 0 } else { 1 };
             (tier, healthy, score, bucket, it)
         })
@@ -457,6 +473,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
                 "requests_7d": r.c7,
                 "activity_score": score,
                 "activity_bucket": bucket,
+                "balance_status": r.balance_status,
                 "balance_ok": healthy,
                 "balance_tier": tier,
             })

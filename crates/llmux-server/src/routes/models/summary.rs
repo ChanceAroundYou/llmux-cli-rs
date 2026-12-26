@@ -62,7 +62,7 @@ async fn fetch_aggregate_aliases(state: &AppState) -> anyhow::Result<Value> {
 
 async fn fetch_accounts_light(state: &AppState) -> anyhow::Result<Value> {
     let rows = sqlx::query(
-        "SELECT id, alias, provider_id, category, base_url, anthropic_base_url, is_active, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol FROM accounts WHERE COALESCE(category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY id DESC",
+        "SELECT id, alias, provider_id, category, base_url, anthropic_base_url, is_active, chat_endpoint, responses_endpoint, messages_endpoint, default_protocol, balance_provider, limits_cache, unixepoch(limits_cache_updated_at) AS cache_ts FROM accounts WHERE COALESCE(category, '') NOT IN ('dots','zen_free','zen-free') ORDER BY id DESC",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -80,6 +80,7 @@ async fn fetch_accounts_light(state: &AppState) -> anyhow::Result<Value> {
                 "chat_endpoint": r.try_get::<Option<String>, _>("chat_endpoint").unwrap_or_default(),
                 "responses_endpoint": r.try_get::<Option<String>, _>("responses_endpoint").unwrap_or_default(),
                 "messages_endpoint": r.try_get::<Option<String>, _>("messages_endpoint").unwrap_or_default(),
+                "balance_status": crate::routes::accounts::balance_status(r),
                 "default_protocol": r.try_get::<Option<String>, _>("default_protocol").unwrap_or_default(),
             })
         })
