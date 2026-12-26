@@ -157,7 +157,7 @@ async fn editing_an_alias_with_its_own_id_still_updates() {
 
     let list = aliases(&app, &cookie).await;
     assert_eq!(find_alias(&list, "dup")["target_model"], "v2");
-    assert_eq!(find_alias(&list, "dup")["upstream_api"], "responses");
+    assert_eq!(find_alias(&list, "dup")["upstream_api"], "default");
     assert_eq!(
         list.iter().filter(|a| a["alias"] == "dup").count(),
         1,

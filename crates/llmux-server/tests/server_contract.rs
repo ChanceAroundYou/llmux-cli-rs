@@ -710,12 +710,9 @@ async fn server_rejects_alias_forced_protocol_unsupported_by_bound_account() {
     assert_eq!(status, StatusCode::OK, "forced-mode save must pass, got {:?}", body);
 }
 
-/// 绑定 codex 账户的别名：无论客户端传什么 upstream_api，存下来都是
-/// responses —— codex 上游只有一种形状，留个 /chat 只会让每轮拨测报一次
-/// 「配置可能写错了」。运行时 (protocol::target_protocol) 也会兜底，这里是把
-/// 错误挡在写入侧，让库里的状态与行为一致。
+/// Codex 由账户限定为 Responses，别名不再保存强制协议。
 #[tokio::test]
-async fn alias_bound_to_codex_account_stores_responses_whatever_was_sent() {
+async fn alias_bound_to_codex_account_ignores_legacy_protocol() {
     use http::header;
     let state = llmux_server::test_state().await;
     let app = llmux_server::app(state.clone());
@@ -776,7 +773,7 @@ async fn alias_bound_to_codex_account_stores_responses_whatever_was_sent() {
             .fetch_one(&state.pool)
             .await
             .unwrap();
-    assert_eq!(stored, "responses", "codex 别名不该留下 /chat");
+    assert_eq!(stored, "default", "codex 别名不该留下 /chat");
 }
 
 #[tokio::test]
