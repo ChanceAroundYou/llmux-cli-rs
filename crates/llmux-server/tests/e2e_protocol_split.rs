@@ -2532,3 +2532,71 @@ async fn prefixed_route_does_not_inherit_shorter_grant() {
     assert!(resp.to_string().contains("A-chat-exact"), "exact alias must win over prefix stripping: {raw}");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
+
+/// Exercise real request conversion at the mock boundary, not just response markers.
+#[tokio::test]
+async fn contract_complex_chat_to_responses_and_structured_preflight() {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new().route("/responses", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        let captured = captured.clone();
+        async move {
+            captured.lock().unwrap().push(body);
+            axum::Json(responses_body("converted"))
+        }
+    }));
+    tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    sqlx::query("INSERT INTO api_keys (name,key,allowed_models) VALUES ('complex-contract','sk-complex-contract','*')")
+        .execute(&state.pool).await.unwrap();
+    let cookie = login(app.clone()).await;
+    let account = create_test_account(app.clone(), &cookie, json!({
+        "alias":"complex-account", "provider_id":"openai", "api_key":"sk-mock",
+        "responses_endpoint":format!("http://{addr}"), "default_protocol":"responses", "skip_validation":true
+    })).await;
+    let (status, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
+        "alias":"complex-contract", "target_model":"gpt-4o", "account_ids":[account], "provider_id":"openai"
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Alias validation may probe the mock; count only the following ingress requests.
+    seen.lock().unwrap().clear();
+
+    let request = json!({
+        "model":"complex-contract",
+        "reasoning":{"effort":"high"},
+        "messages":[
+            {"role":"user","content":[{"type":"text","text":"inspect"}, {"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj","detail":"high"}}]},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"x\":1}"}},
+                {"id":"call_b","type":"function","function":{"name":"beta","arguments":"{\"x\":2}"}}
+            ]},
+            {"role":"tool","tool_call_id":"call_b","content":"second"},
+            {"role":"tool","tool_call_id":"call_a","content":"first"}
+        ]
+    });
+    let (status, response, raw) = v1_post(app.clone(), "sk-complex-contract", "/v1/chat/completions", request).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(response["choices"][0]["message"]["content"], "converted");
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "exactly one upstream request: {calls:?}");
+    let upstream = &calls[0];
+    assert_eq!(upstream["reasoning"]["effort"], "high");
+    assert_eq!(upstream["input"][0]["content"][1], json!({"type":"input_image","image_url":"data:image/png;base64,YWJj","detail":"high"}));
+    assert_eq!(upstream["input"][1]["call_id"], "call_a");
+    assert_eq!(upstream["input"][2]["call_id"], "call_b");
+    assert_eq!(upstream["input"][3], json!({"type":"function_call_output","call_id":"call_b","output":"second"}));
+    assert_eq!(upstream["input"][4], json!({"type":"function_call_output","call_id":"call_a","output":"first"}));
+    assert_eq!(upstream["input"][1]["name"], "alpha");
+    assert_eq!(serde_json::from_str::<Value>(upstream["input"][1]["arguments"].as_str().unwrap()).unwrap(), json!({"x":1}));
+
+    let (status, _, raw) = v1_post(app, "sk-complex-contract", "/v1/chat/completions", json!({
+        "model":"complex-contract", "messages":[{"role":"user","content":"return JSON"}],
+        "response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object"}}}
+    })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    assert!(raw.contains("Structured output"), "{raw}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "structured output must not reach incompatible upstream");
+}
