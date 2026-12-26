@@ -39,8 +39,7 @@ import { Input } from '@/components/ui/input';
 import { StatusDot } from '@/components/shared/StatusDot';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 
-const PROTOCOLS = ['chat', 'responses', 'messages'] as const;
-type Protocol = typeof PROTOCOLS[number];
+import { PROTOCOLS, type Protocol, toggleEndpoint, endpointPayload } from '../lib/account-endpoints';
 type AccountCategory = 'custom' | 'codex' | 'zen' | 'gemini-pro';
 const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini-pro'];
 
@@ -57,11 +56,6 @@ type FixedCategory = 'codex' | 'gemini-pro';
 /// 协议 / 哪个地址），否则 null。
 const fixedEndpointCategory = (category: string): FixedCategory | null =>
   category === 'codex' || category === 'gemini-pro' ? (category as FixedCategory) : null;
-
-/// 固定端点账户提交时的默认协议：codex 只有 responses，gemini-pro 只有 chat，
-/// 其余走用户选择。
-const defaultProtocolFor = (category: string, fallback: string): string =>
-  category === 'codex' ? 'responses' : category === 'gemini-pro' ? 'chat' : fallback;
 
 // 需要网页登录凭据（Cookie/Token）而非 API Key 的余额查询类型。
 const COOKIE_KINDS = ['copilot', 'commandcode', 'opencode', 'opencode-go', 'opencode-zen', 'deepseek', 'chatgpt', 'openai', 'bailian', 'newapi'];
@@ -568,30 +562,65 @@ export default function Accounts() {
 
   // 固定端点账户（codex / gemini-pro）的地址由后端钉死：表单里没有可配的端点，
   // 所以也不该报「至少要启用一个端点」——那条规则只对 custom 账户成立。
-  const formFixedCategory = fixedEndpointCategory(formData.category);
-  const formEnabledProtocols = PROTOCOLS.filter(p => formEnabled[p]);
-  const formError = formFixedCategory
-    ? null
-    : formEnabledProtocols.length === 0
-    ? t('accounts.needEndpoint', 'At least one endpoint must be enabled')
-    : (!formData.default_protocol || !formEnabledProtocols.includes(formData.default_protocol as Protocol))
-      ? t('accounts.defaultInEnabled', 'Default protocol must be one of the enabled endpoints')
-      : null;
+  function endpoints(data: typeof formData, enabled: typeof formEnabled) {
+    const fixed = fixedEndpointCategory(data.category);
+    const available = PROTOCOLS.filter(p => enabled[p]);
+    const error = fixed ? null : !available.length
+      ? t('accounts.needEndpoint', 'At least one endpoint must be enabled')
+      : !available.some(p => p === data.default_protocol)
+        ? t('accounts.defaultInEnabled', 'Default protocol must be one of the enabled endpoints') : null;
+    return { fixed, available, error };
+  }
+  function renderEndpoints<T extends typeof formData>(data: T, enabled: typeof formEnabled,
+    setData: (value: T) => void, setEnabled: typeof setFormEnabled, urls: string[], config: ReturnType<typeof endpoints>) {
+    return <>
+      {config.fixed ? (
+        <FixedEndpointNotice label={t('accounts.endpoints', 'Endpoints')} category={config.fixed} />
+      ) : (
+        <div className="space-y-3 border-t border-border pt-3">
+          <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.endpoints', 'Endpoints')}</label>
+          {PROTOCOLS.map(p => <EndpointRow key={p} label={p} enabled={enabled[p]}
+            url={data[`${p}_endpoint`]} urls={urls}
+            onToggle={value => {
+              const next = toggleEndpoint(enabled, data.default_protocol, p, value);
+              setEnabled(next.enabled);
+              setData({ ...data, default_protocol: next.default_protocol });
+            }}
+            onChange={value => setData({ ...data, [`${p}_endpoint`]: value })} />)}
+          {config.error && (
+            <p className="text-xs font-medium text-destructive">{config.error}</p>
+          )}
+        </div>
+      )}
 
-  const editFixedCategory = fixedEndpointCategory(editData.category);
-  const editEnabledProtocols = PROTOCOLS.filter(p => editEnabled[p]);
-  const editError = editFixedCategory
-    ? null
-    : editEnabledProtocols.length === 0
-    ? t('accounts.needEndpoint', 'At least one endpoint must be enabled')
-    : (!editData.default_protocol || !editEnabledProtocols.includes(editData.default_protocol as Protocol))
-      ? t('accounts.defaultInEnabled', 'Default protocol must be one of the enabled endpoints')
-      : null;
+      {!config.fixed && (
+        <div className="space-y-1.5">
+          <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.defaultProtocol', 'Default protocol')}</label>
+          <ToggleGroup
+            type="single"
+            variant="outline"
+            value={data.default_protocol}
+            disabled={config.available.length === 0 || isValidating}
+            onValueChange={v => { if (v) setData({ ...data, default_protocol: v }); }}
+            className="justify-start flex-wrap"
+          >
+            {config.available.map(p => (
+              <ToggleGroupItem key={p} value={p} className="capitalize">{p}</ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+          <p className="text-xs text-muted-foreground">{t('accounts.defaultProtocolHint', 'Used when a request does not specify a protocol')}</p>
+        </div>
+      )}
+    </>;
+  }
+
+  const form = endpoints(formData, formEnabled);
+  const edit = endpoints(editData, editEnabled);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (formError) {
-      setValidationError(formError);
+    if (form.error) {
+      setValidationError(form.error);
       return;
     }
     setIsValidating(true);
@@ -601,12 +630,8 @@ export default function Accounts() {
         alias: formData.alias,
         provider_id: 'custom',
         category: formData.category,
-        ...(formFixedCategory ? {} : { api_key: formData.api_key }),
-        // 固定端点账户传 null，让服务端钉死（传什么都不生效）。
-        chat_endpoint: !formFixedCategory && formEnabled.chat ? formData.chat_endpoint.trim() || null : null,
-        responses_endpoint: !formFixedCategory && formEnabled.responses ? formData.responses_endpoint.trim() || null : null,
-        messages_endpoint: !formFixedCategory && formEnabled.messages ? formData.messages_endpoint.trim() || null : null,
-        default_protocol: defaultProtocolFor(formData.category, formData.default_protocol),
+        ...(form.fixed ? {} : { api_key: formData.api_key }),
+        ...endpointPayload(formData, formEnabled),
         balance_provider: formData.balance_provider,
         balance_auth: COOKIE_KINDS.includes(formData.balance_provider) ? formData.balance_auth : '',
         openai_compatible: 0,
@@ -657,8 +682,8 @@ export default function Accounts() {
 
   const handleEditSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (editError) {
-      setValidationError(editError);
+    if (edit.error) {
+      setValidationError(edit.error);
       return;
     }
     if (!editingAccount) return;
@@ -670,16 +695,12 @@ export default function Accounts() {
         provider_id: editingAccount.provider_id,
         category: editData.category,
         notes: editData.notes,
-        // 固定端点账户传 null，让服务端钉死（传什么都不生效）。
-        chat_endpoint: !editFixedCategory && editEnabled.chat ? editData.chat_endpoint.trim() || null : null,
-        responses_endpoint: !editFixedCategory && editEnabled.responses ? editData.responses_endpoint.trim() || null : null,
-        messages_endpoint: !editFixedCategory && editEnabled.messages ? editData.messages_endpoint.trim() || null : null,
-        default_protocol: defaultProtocolFor(editData.category, editData.default_protocol),
+        ...endpointPayload(editData, editEnabled),
         balance_provider: editData.balance_provider,
       };
       // 凭据只在填入且类型匹配时提交；留空 = 不修改已有值。
       if (editData.balance_auth && COOKIE_KINDS.includes(editData.balance_provider)) payload.balance_auth = editData.balance_auth;
-      if (editData.api_key && !editFixedCategory) payload.api_key = editData.api_key;
+      if (editData.api_key && !edit.fixed) payload.api_key = editData.api_key;
       await updateAccount(editingAccount.id, payload);
       // 余额配置可能变了：清掉旧的"不支持"标记与旧结果，让刷新按钮重新出现
       const updatedId = editingAccount.id;
@@ -696,23 +717,6 @@ export default function Accounts() {
 
   const getSyncScript = () => {
     return `(async()=>{const p="custom";console.log("🚀 LLMux Syncing...");const t=localStorage.getItem("token")||document.cookie;fetch("http://localhost:25975/api/auth/sync",{method:"POST",body:JSON.stringify({provider:p,token:t})})})();`;
-  };
-
-  const handleToggle = (proto: Protocol, v: boolean) => {
-    setFormEnabled(prev => ({ ...prev, [proto]: v }));
-    // Auto-pick default when turning on the first endpoint or when current default no longer valid.
-    setFormData(prev => {
-      if (v && !prev.default_protocol) return { ...prev, default_protocol: proto };
-      return prev;
-    });
-  };
-
-  const handleEditToggle = (proto: Protocol, v: boolean) => {
-    setEditEnabled(prev => ({ ...prev, [proto]: v }));
-    setEditData(prev => {
-      if (v && !prev.default_protocol) return { ...prev, default_protocol: proto };
-      return prev;
-    });
   };
 
   return (
@@ -853,7 +857,7 @@ export default function Accounts() {
                 {ACCOUNT_CATEGORIES.map(category => <option key={category} value={category}>{t(`accounts.categoryOptions.${category}`, category)}</option>)}
               </select>
             </div>
-            {!formFixedCategory && (
+            {!form.fixed && (
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.apiKey')}</label>
                 <div className="relative">
@@ -877,12 +881,12 @@ export default function Accounts() {
               </div>
             )}
 
-            {formFixedCategory && (
+            {form.fixed && (
               <div className="flex items-center justify-between rounded-md border border-border p-3">
                 <span className="text-xs text-muted-foreground">
-                  {t(formFixedCategory === 'codex' ? 'accounts.codexNotConfigured' : 'accounts.geminiNotConfigured')}
+                  {t(form.fixed === 'codex' ? 'accounts.codexNotConfigured' : 'accounts.geminiNotConfigured')}
                 </span>
-                {formFixedCategory === 'codex' && (
+                {form.fixed === 'codex' && (
                   <Button type="submit" size="sm" disabled={isValidating}>
                     <LogIn size={14} />
                     {t('codex.login.start')}
@@ -891,59 +895,7 @@ export default function Accounts() {
               </div>
             )}
 
-            {formFixedCategory ? (
-              <FixedEndpointNotice label={t('accounts.endpoints', 'Endpoints')} category={formFixedCategory} />
-            ) : (
-              <div className="space-y-3 border-t border-border pt-3">
-                <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.endpoints', 'Endpoints')}</label>
-                <EndpointRow
-                  label="chat"
-                  enabled={formEnabled.chat}
-                  url={formData.chat_endpoint}
-                  urls={distinctUrls}
-                  onToggle={v => handleToggle('chat', v)}
-                  onChange={v => setFormData({ ...formData, chat_endpoint: v })}
-                />
-                <EndpointRow
-                  label="responses"
-                  enabled={formEnabled.responses}
-                  url={formData.responses_endpoint}
-                  urls={distinctUrls}
-                  onToggle={v => handleToggle('responses', v)}
-                  onChange={v => setFormData({ ...formData, responses_endpoint: v })}
-                />
-                <EndpointRow
-                  label="messages"
-                  enabled={formEnabled.messages}
-                  url={formData.messages_endpoint}
-                  urls={distinctUrls}
-                  onToggle={v => handleToggle('messages', v)}
-                  onChange={v => setFormData({ ...formData, messages_endpoint: v })}
-                />
-                {formError && (
-                  <p className="text-xs font-medium text-destructive">{formError}</p>
-                )}
-              </div>
-            )}
-
-            {!formFixedCategory && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.defaultProtocol', 'Default protocol')}</label>
-                <ToggleGroup
-                  type="single"
-                  variant="outline"
-                  value={formData.default_protocol}
-                  disabled={formEnabledProtocols.length === 0 || isValidating}
-                  onValueChange={v => { if (v) setFormData({ ...formData, default_protocol: v }); }}
-                  className="justify-start flex-wrap"
-                >
-                  {formEnabledProtocols.map(p => (
-                    <ToggleGroupItem key={p} value={p} className="capitalize">{p}</ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-                <p className="text-xs text-muted-foreground">{t('accounts.defaultProtocolHint', 'Used when a request does not specify a protocol')}</p>
-              </div>
-            )}
+            {renderEndpoints(formData, formEnabled, setFormData, setFormEnabled, distinctUrls, form)}
 
             <BalanceProviderField
               value={formData.balance_provider}
@@ -965,7 +917,7 @@ export default function Accounts() {
                </Button>
                <Button
                  type="submit"
-                 disabled={isValidating || !!formError}
+                 disabled={isValidating || !!form.error}
                  className="flex-1"
                >
                  {isValidating ? (
@@ -1020,7 +972,7 @@ export default function Accounts() {
                 {ACCOUNT_CATEGORIES.map(category => <option key={category} value={category}>{t(`accounts.categoryOptions.${category}`, category)}</option>)}
               </select>
             </div>
-            {!editFixedCategory && (
+            {!edit.fixed && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold text-muted-foreground uppercase">API Key</label>
@@ -1081,59 +1033,7 @@ export default function Accounts() {
               </div>
             )}
 
-            {editFixedCategory ? (
-              <FixedEndpointNotice label={t('accounts.endpoints', 'Endpoints')} category={editFixedCategory} />
-            ) : (
-              <div className="space-y-3 border-t border-border pt-3">
-                <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.endpoints', 'Endpoints')}</label>
-                <EndpointRow
-                  label="chat"
-                  enabled={editEnabled.chat}
-                  url={editData.chat_endpoint}
-                  urls={editUrlSuggestions}
-                  onToggle={v => handleEditToggle('chat', v)}
-                  onChange={v => setEditData({ ...editData, chat_endpoint: v })}
-                />
-                <EndpointRow
-                  label="responses"
-                  enabled={editEnabled.responses}
-                  url={editData.responses_endpoint}
-                  urls={editUrlSuggestions}
-                  onToggle={v => handleEditToggle('responses', v)}
-                  onChange={v => setEditData({ ...editData, responses_endpoint: v })}
-                />
-                <EndpointRow
-                  label="messages"
-                  enabled={editEnabled.messages}
-                  url={editData.messages_endpoint}
-                  urls={editUrlSuggestions}
-                  onToggle={v => handleEditToggle('messages', v)}
-                  onChange={v => setEditData({ ...editData, messages_endpoint: v })}
-                />
-                {editError && (
-                  <p className="text-xs font-medium text-destructive">{editError}</p>
-                )}
-              </div>
-            )}
-
-            {!editFixedCategory && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.defaultProtocol', 'Default protocol')}</label>
-                <ToggleGroup
-                  type="single"
-                  variant="outline"
-                  value={editData.default_protocol}
-                  disabled={editEnabledProtocols.length === 0 || isValidating}
-                  onValueChange={v => { if (v) setEditData({ ...editData, default_protocol: v }); }}
-                  className="justify-start flex-wrap"
-                >
-                  {editEnabledProtocols.map(p => (
-                    <ToggleGroupItem key={p} value={p} className="capitalize">{p}</ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-                <p className="text-xs text-muted-foreground">{t('accounts.defaultProtocolHint', 'Used when a request does not specify a protocol')}</p>
-              </div>
-            )}
+            {renderEndpoints(editData, editEnabled, setEditData, setEditEnabled, editUrlSuggestions, edit)}
 
             <BalanceProviderField
               value={editData.balance_provider}
@@ -1155,7 +1055,7 @@ export default function Accounts() {
                </Button>
                <Button
                  type="submit"
-                 disabled={isValidating || !!editError}
+                 disabled={isValidating || !!edit.error}
                  className="flex-1"
                >
                  {isValidating ? (
