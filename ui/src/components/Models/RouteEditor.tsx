@@ -182,7 +182,7 @@ export function aggregateDraftFromRoute(agg: AggregateAlias): AggregateDraft {
     intervalSecs: (agg as any).interval_secs ?? undefined,
     firstByteTimeoutSecs: (agg as any).first_byte_timeout_secs ?? '',
     adaptiveSplit: !!(agg as any).adaptive_split,
-    adaptiveMaxSpillPct: 100,
+    adaptiveMaxSpillPct: agg.adaptive_max_spill_pct ?? 100,
   };
 }
 
