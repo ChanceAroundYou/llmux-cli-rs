@@ -182,21 +182,13 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             Ok(None) => {}
             Err(error) => { last_error = Some(error); unavailable_skips += 1; continue; }
         }
-        let mut patched = body.clone();
-        patched["model"] = Value::String(cand.model.clone());
-        let cand_effective_model = attempt::effective_model(&account, &cand.model, &patched);
-        patched["model"] = Value::String(cand_effective_model.clone());
-        let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-        let targets = attempts.targets(ingress, &account, &cand_effective_model, &custom_tools, &patched);
-        for target in targets {
+        let candidate = attempt::Candidate::plan(&state, &mut attempts, ingress,
+            &account, &cand.model, &body, &custom_tools);
+        for &target in &candidate.targets {
             let observed_at = Instant::now();
-            attempts.capacity = false;
-            let (forward_body, back) = match forward_and_back(ingress, target, &patched, &cand_effective_model, add_bp) {
+            let (forward_body, back) = match candidate.convert(target, &mut attempts) {
                 Ok(pair) => pair,
-                Err(e) => {
-                    last_error = Some(format!("Request conversion failed: {e}"));
-                    continue;
-                }
+                Err(error) => { last_error = Some(error); continue; }
             };
             let gemini_upstream_agg = llmux_core::adapters::is_gemini_pro(&account);
             let upstream = attempt::Upstream { state: &state, target, body: &forward_body,
@@ -238,7 +230,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             // 走到这里说明前面那些「没试过」的分支都没触发 —— 锚点被真的尝试了。
             UsageAttribution::note_aggregate_candidate(&alias, i);
             last_attempt = Some(i);
-            note_protocol_attempt(ingress, target, &cand_effective_model, observed_at);
+            note_protocol_attempt(ingress, target, &candidate.model, observed_at);
             if i == active { anchor_attempted = true; }
             let adaptive_enabled = agg.adaptive_split && !agg.locked;
             let gate_now = Instant::now();
@@ -357,8 +349,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             let response = match outcome {
                 attempt::Outcome::Success(response) => response,
                 attempt::Outcome::UnsupportedProtocol => {
-                    llmux_core::protocol::observe_protocol(&account, &cand_effective_model, target, false, observed_at);
-                    last_error = Some(format!("Upstream rejected {target:?} for {}", cand_effective_model));
+                    llmux_core::protocol::observe_protocol(&account, &candidate.model, target, false, observed_at);
+                    last_error = Some(format!("Upstream rejected {target:?} for {}", candidate.model));
                     drop(in_flight_guard);
                     if i == active { anchor_attempted = false; unconsumed_trial = candidate_trial.take(); }
                     continue;
@@ -501,51 +493,12 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                                 &mut failed_candidates,
                                 next_candidate,
                             );
-                            if candidate_trial.is_some() {
-                                settle_trial_failure(
-                                    &state,
-                                    account.id,
-                                    &cand.model,
-                                    &mut candidate_trial,
-                                );
-                            }
                             break 'candidate;
                         }
-                        FirstFrameRead::UpstreamError { reason } => {
-                            settle_trial_failure(
-                                &state,
-                                account.id,
-                                &cand.model,
-                                &mut candidate_trial,
-                            );
-                            state
-                                .aggregate_router
-                                .lock()
-                                .unwrap()
-                                .note_candidate_failure(&alias, i, len);
-                            last_error = Some(format!(
-                                "Candidate {i} ({}) returned failed first stream frame: {reason}",
-                                account.alias
-                            ));
-                            failed_candidates += 1;
-                            break 'candidate;
-                        }
-                        FirstFrameRead::Eof { reason } | FirstFrameRead::ReadError { reason } => {
-                            settle_trial_failure(
-                                &state,
-                                account.id,
-                                &cand.model,
-                                &mut candidate_trial,
-                            );
-                            state
-                                .aggregate_router
-                                .lock()
-                                .unwrap()
-                                .note_candidate_failure(&alias, i, len);
-                            last_error = Some(format!(
-                                "Candidate {i} ({}) stream ended before first frame: {reason}",
-                                account.alias
-                            ));
+                        FirstFrameRead::Failed(detail) => {
+                            settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
+                            state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                            last_error = Some(format!("Candidate {i} ({}) {detail}", account.alias));
                             failed_candidates += 1;
                             break 'candidate;
                         }
@@ -585,7 +538,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                 }).await;
             }
             let (converted, pt, ct, cr, cc) = match nonstream_reply(response, &account, &provider_request.body,
-                target, observed_at, &mut attempts, back, gemini_upstream_agg, &cand_effective_model, &custom_tools).await {
+                target, observed_at, &mut attempts, back, gemini_upstream_agg, &candidate.model, &custom_tools).await {
                 Ok(reply) => reply,
                 Err(reason) => {
                     settle_trial_failure(&state, account.id, &cand.model, &mut candidate_trial);
@@ -606,7 +559,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                     aff.overwrite_warm(account.id, &analysis, warm_tokens, now);
                 }
             }
-            spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&cand_effective_model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
+            spawn_log_usage(state.pool.clone(), account.clone(), provider_request.logged_model(&candidate.model).to_string(), account.provider_id.clone(), pt, ct, cr, cc, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
             provider_request.effort.record_success();
             state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
             release_unused_trial(&state, account.id, &cand.model, &mut candidate_trial);

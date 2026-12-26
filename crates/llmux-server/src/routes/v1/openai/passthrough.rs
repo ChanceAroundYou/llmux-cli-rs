@@ -487,27 +487,13 @@ pub(super) async fn openai_streaming_passthrough(
             }
         }
 
-        // Drain any complete events still buffered. The read loop above already
-        // forwarded everything it parsed; anything left here arrived in a chunk
-        // that ended mid-event and only completed at EOF, so it is bookkeeping
-        // only (the trailing partial below is what actually goes to the client).
-        loop {
-            let events = parse_sse_chunks(&mut buffer, 0);
-            if events.is_empty() {
-                break;
-            }
-            for event_text in events {
-                observe_event(&event_text, &mut acc);
-            }
-        }
-
         // trailing partial without blank-line terminator — forward it too, or the
         // final event (commonly `data: [DONE]`) would never reach the client.
         if !buffer.is_empty() {
             let text = String::from_utf8_lossy(&buffer).to_string();
             let keep = observe_and_should_forward(&text, &mut acc);
             if keep {
-                if tx.send(Ok(Bytes::from(buffer.clone()))).await.is_err() {
+                if tx.send(Ok(Bytes::from(buffer))).await.is_err() {
                     report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                     return;
                 }
@@ -653,15 +639,7 @@ pub(super) async fn openai_streaming_passthrough(
         )
     });
 
-    let body = Body::from_stream(ReceiverStream::new(rx));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("connection", "keep-alive")
-        .body(body)
-        .unwrap()
-        .into_response()
+    sse_response(rx)
 }
 
 #[path = "gemini_stream.rs"]

@@ -62,6 +62,14 @@ use passthrough::*;
 pub(crate) use super::stream::{AggregateStreamTracker, StreamOutcome, report_stream_outcome};
 use super::executor::{build_target_request, refresh_for_dispatch};
 
+fn sse_response(rx: mpsc::Receiver<Result<Bytes, axum::Error>>) -> Response {
+    Response::builder().status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .body(Body::from_stream(ReceiverStream::new(rx))).unwrap()
+}
+
 /// Transparent byte-stream wrapper for upstream streaming converters.
 ///
 /// The adaptive first-frame gate may have already read a few raw chunks while

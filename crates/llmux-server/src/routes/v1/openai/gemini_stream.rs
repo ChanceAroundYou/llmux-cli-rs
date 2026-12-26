@@ -213,13 +213,5 @@ pub(in crate::routes::v1::openai) async fn gemini_pro_chat_streaming(
         )
     });
 
-    let body = Body::from_stream(ReceiverStream::new(rx));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("connection", "keep-alive")
-        .body(body)
-        .unwrap()
-        .into_response()
+    sse_response(rx)
 }

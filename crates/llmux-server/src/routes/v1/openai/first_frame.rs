@@ -149,15 +149,7 @@ pub(super) enum FirstFrameRead {
         prefix: Vec<Bytes>,
         rest: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     },
-    UpstreamError {
-        reason: String,
-    },
-    Eof {
-        reason: String,
-    },
-    ReadError {
-        reason: String,
-    },
+    Failed(String),
     Timeout,
 }
 
@@ -175,16 +167,9 @@ pub(super) async fn read_first_stream_frame(
     loop {
         match tokio::time::timeout_at(deadline, rest.next()).await {
             Err(_) => return FirstFrameRead::Timeout,
-            Ok(None) => {
-                return FirstFrameRead::Eof {
-                    reason: "upstream stream ended before first valid frame".to_string(),
-                };
-            }
-            Ok(Some(Err(e))) => {
-                return FirstFrameRead::ReadError {
-                    reason: e.to_string(),
-                };
-            }
+            Ok(None) => return FirstFrameRead::Failed(
+                "stream ended before first frame: upstream stream ended before first valid frame".into()),
+            Ok(Some(Err(e))) => return FirstFrameRead::Failed(format!("stream ended before first frame: {e}")),
             Ok(Some(Ok(chunk))) => {
                 prefix.push(chunk.clone());
                 scan.extend_from_slice(&chunk);
@@ -196,16 +181,12 @@ pub(super) async fn read_first_stream_frame(
                 match result {
                     SseScan::NeedMore => {
                         if scan.len() > FIRST_FRAME_MAX_BYTES {
-                            return FirstFrameRead::UpstreamError {
-                                reason: format!(
-                                    "first stream frame exceeded {} bytes without a valid data payload",
-                                    FIRST_FRAME_MAX_BYTES
-                                ),
-                            };
+                            return FirstFrameRead::Failed(format!(
+                                "returned failed first stream frame: first stream frame exceeded {FIRST_FRAME_MAX_BYTES} bytes without a valid data payload"));
                         }
                     }
                     SseScan::Arrived => return FirstFrameRead::Arrived { prefix, rest },
-                    SseScan::Failed(reason) => return FirstFrameRead::UpstreamError { reason },
+                    SseScan::Failed(reason) => return FirstFrameRead::Failed(format!("returned failed first stream frame: {reason}")),
                 }
             }
         }
@@ -269,7 +250,7 @@ pub(super) fn handle_stream_escape_timeout(
         gate.escape.budget_ms as u64,
     );
     tracing::info!(
-        "⏱️ [agg:{}] 候选 #{} ({}/{}) 流式首包超时 ({:.1}s > 预算 {:.1}s, 未缓存≈{:.1}k) → 切换下一候选",
+        "⏱️ [agg:{}] 候选 #{} ({}/{}) 流式首包超时 ({:.1}s > 预算 {:.1}s, 未缓存≈{:.1}k) → 停止重放",
         alias,
         i,
         account.alias,

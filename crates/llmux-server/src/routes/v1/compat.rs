@@ -48,9 +48,8 @@ impl Attempts {
         plan
     }
 
-    pub fn allow_auth_retry(&mut self, body: Option<&str>) -> bool {
-        let Some(data) = body.and_then(|raw| serde_json::from_str(raw).ok()) else { return false };
-        llmux_core::protocol::rejection_only(&data) && std::mem::take(&mut self.auth)
+    pub fn allow_auth_retry(&mut self, data: &serde_json::Value) -> bool {
+        llmux_core::protocol::rejection_only(data) && std::mem::take(&mut self.auth)
     }
 
     pub fn classify(&mut self, status: u16, data: &serde_json::Value) -> Rejection {
@@ -84,9 +83,9 @@ fn execution_evidence_blocks_replay() {
 fn auth_retry_requires_complete_unbilled_rejection_and_is_shared() {
     let mut attempts = Attempts::new();
     for body in ["{", r#"{"error":{"code":"auth"},"usage":{"input_tokens":3}}"#, r#"{"error":{"output":[]}}"#] {
-        assert!(!attempts.allow_auth_retry(Some(body)));
+        assert!(!attempts.allow_auth_retry(&serde_json::from_str(body).unwrap_or_default()));
     }
-    let clean = Some(r#"{"error":{"message":"expired"}}"#);
-    assert!(attempts.allow_auth_retry(clean));
-    assert!(!attempts.allow_auth_retry(clean));
+    let clean = serde_json::json!({"error":{"message":"expired"}});
+    assert!(attempts.allow_auth_retry(&clean));
+    assert!(!attempts.allow_auth_retry(&clean));
 }

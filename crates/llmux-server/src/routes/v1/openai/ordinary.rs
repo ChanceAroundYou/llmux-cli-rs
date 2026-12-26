@@ -90,22 +90,14 @@ pub(crate) async fn dispatch_with_conversion(
             cooled_skips += 1;
             continue;
         }
-        let add_bp = state.cache_breakpoint_ok(&account.provider_id);
-        let effective_model = attempt::effective_model(account, &model_name, &patched);
-        let mut patched = patched.clone();
-        patched["model"] = Value::String(effective_model.clone());
-        let targets = attempts.targets(ingress, account, &effective_model, &custom_tools, &patched);
-        for target in targets {
+        let candidate = attempt::Candidate::plan(&state, &mut attempts, ingress,
+            account, &model_name, &patched, &custom_tools);
+        for &target in &candidate.targets {
             let observed_at = Instant::now();
-            attempts.capacity = false;
-            let (forward_body, back) = match forward_and_back(ingress, target, &patched, &effective_model, add_bp) {
+            let (forward_body, back) = match candidate.convert(target, &mut attempts) {
                 Ok(pair) => pair,
-                Err(e) => {
-                    last_error = Some(format!("Request conversion failed: {e}"));
-                    continue;
-                }
+                Err(error) => { last_error = Some(error); continue; }
             };
-
             let mut owned = match refresh_for_dispatch(&state, account).await {
                 Ok(fresh) => fresh.unwrap_or_else(|| (*account).clone()),
                 Err(error) => { last_error = Some(error); failed_candidates += 1; continue 'candidate; }
@@ -114,7 +106,7 @@ pub(crate) async fn dispatch_with_conversion(
             let gemini_upstream = adapters::is_gemini_pro(account);
             let upstream = attempt::Upstream { state: &state, target, body: &forward_body,
                 model: &model_name, streaming, beta: &anthropic_beta, timeout: res.first_byte_timeout_secs };
-            let mut provider_request = match upstream.build(&account).await {
+            let mut provider_request = match upstream.build(account).await {
                 Ok(req) => req,
                 Err(e) => {
                     last_error = Some(format!("Gemini Pro request build failed: {e}"));
@@ -125,7 +117,7 @@ pub(crate) async fn dispatch_with_conversion(
             tracing::info!("⚡ {} → {} [ingress={:?} target={:?}]", account.alias, model_name, ingress, target);
             upstream.notify_dispatch(account, &provider_request, dispatch_tag.clone());
             attempted_account = Some(account.id);
-            note_protocol_attempt(ingress, target, &effective_model, observed_at);
+            note_protocol_attempt(ingress, target, &candidate.model, observed_at);
             let outcome = match upstream.send(account, &mut provider_request, None, &mut attempts).await {
                 Err(GatedExecError::Refresh) => {
                     last_error = Some("Upstream authentication refresh or rebuild failed".into());
@@ -147,8 +139,8 @@ pub(crate) async fn dispatch_with_conversion(
             let response = match outcome {
                 attempt::Outcome::Success(response) => response,
                 attempt::Outcome::UnsupportedProtocol => {
-                    llmux_core::protocol::observe_protocol(account, &effective_model, target, false, observed_at);
-                    last_error = Some(format!("Upstream rejected {target:?} for {}", effective_model));
+                    llmux_core::protocol::observe_protocol(account, &candidate.model, target, false, observed_at);
+                    last_error = Some(format!("Upstream rejected {target:?} for {}", candidate.model));
                     continue;
                 }
                 attempt::Outcome::NoVision => {
@@ -179,7 +171,7 @@ pub(crate) async fn dispatch_with_conversion(
                         continue 'candidate;
                     }
                     let latency_ms = start.elapsed().as_millis() as i64;
-                    spawn_log_usage(state.pool.clone(), (*account).clone(), provider_request.logged_model(&effective_model).to_string(), res.provider_id.clone(), attempts.usage.0, attempts.usage.1, attempts.usage.2, attempts.usage.3, latency_ms, false, last_error.clone(), Some(latency_ms), streaming, UsageAttribution::current());
+                    spawn_log_usage(state.pool.clone(), (*account).clone(), provider_request.logged_model(&candidate.model).to_string(), res.provider_id.clone(), attempts.usage.0, attempts.usage.1, attempts.usage.2, attempts.usage.3, latency_ms, false, last_error.clone(), Some(latency_ms), streaming, UsageAttribution::current());
                     send_tui_request(&state.tui_tx, normalized_uri.path(), status.as_u16(), start, &model_name);
                     if let Ok(v) = serde_json::from_str::<Value>(&error_body) { return (status, Json(v)).into_response(); }
                     return (status, error_body).into_response();
@@ -197,12 +189,12 @@ pub(crate) async fn dispatch_with_conversion(
                     back, messages: is_anthropic, model: &model_name, account,
                     pool: state.pool.clone(), start, usage_override,
                     body: if gemini_upstream { &provider_request.body } else { &forward_body },
-                    gemini_model: gemini_upstream.then(|| provider_request.logged_model(&effective_model)),
+                    gemini_model: gemini_upstream.then(|| provider_request.logged_model(&candidate.model)),
                     custom_tools: &custom_tools, tracker: None,
                 }).await;
             }
             let (mut payload, pt, ct, cr, cc) = match nonstream_reply(response, account, &provider_request.body,
-                target, observed_at, &mut attempts, back, gemini_upstream, &effective_model, &custom_tools).await {
+                target, observed_at, &mut attempts, back, gemini_upstream, &candidate.model, &custom_tools).await {
                 Ok(reply) => reply,
                 Err(reason) => {
                     last_error = Some(reason);
@@ -218,8 +210,8 @@ pub(crate) async fn dispatch_with_conversion(
             provider_request.effort.record_success();
             let latency = start.elapsed().as_millis() as i64;
             let (logged_model, provider) = if gemini_upstream {
-                (provider_request.logged_model(&effective_model).to_string(), account.provider_id.clone())
-            } else { (effective_model.clone(), res.provider_id.clone()) };
+                (provider_request.logged_model(&candidate.model).to_string(), account.provider_id.clone())
+            } else { (candidate.model.clone(), res.provider_id.clone()) };
             spawn_log_usage(state.pool.clone(), (*account).clone(), logged_model, provider,
                 pt, ct, cr, cc, latency, true, None, Some(latency), false, UsageAttribution::current());
             state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);

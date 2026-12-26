@@ -11,15 +11,38 @@ async fn refresh_gemini(state: &AppState, account: &adapters::Account) -> anyhow
     llmux_core::gemini_auth::refresh_and_save(&state.pool, account, &state.master_key).await
 }
 
-/// The native Gemini adapter handles family names itself. Only compatible
-/// relays need the effort-specific virtual model expansion.
-pub(super) fn effective_model(account: &adapters::Account, model: &str, body: &Value) -> String {
-    if !adapters::is_gemini_pro(account) {
-        if let Some(bottom) = llmux_core::gemini_catalog::zex_virtual_bottom_model(model, body) {
-            return bottom;
+/// Resolve once per candidate. Every protocol converts the same original body,
+/// never a previous protocol's output. Native Gemini resolves its own variants.
+pub(super) struct Candidate {
+    pub model: String,
+    pub targets: Vec<Protocol>,
+    body: Value,
+    ingress: Protocol,
+    add_bp: bool,
+}
+
+impl Candidate {
+    pub fn plan(state: &AppState, attempts: &mut Attempts, ingress: Protocol,
+        account: &adapters::Account, model: &str, body: &Value, tools: &HashSet<String>,
+    ) -> Self {
+        let mut body = body.clone();
+        body["model"] = model.into();
+        let mut model = model.to_owned();
+        if !adapters::is_gemini_pro(account) {
+            if let Some(bottom) = llmux_core::gemini_catalog::zex_virtual_bottom_model(&model, &body) {
+                body["model"] = Value::String(bottom.clone());
+                model = bottom;
+            }
         }
+        let targets = attempts.targets(ingress, account, &model, tools, &body);
+        Self { model, targets, body, ingress, add_bp: state.cache_breakpoint_ok(&account.provider_id) }
     }
-    model.to_owned()
+
+    pub fn convert(&self, target: Protocol, attempts: &mut Attempts) -> Result<(Value, Back), String> {
+        attempts.capacity = false;
+        forward_and_back(self.ingress, target, &self.body, &self.model, self.add_bp)
+            .map_err(|e| format!("Request conversion failed: {e}"))
+    }
 }
 
 fn is_header_timeout_error(err: &anyhow::Error) -> bool {
@@ -95,7 +118,7 @@ impl Upstream<'_> {
             let data = serde_json::from_str::<Value>(&body).unwrap_or_default();
             let native = adapters::is_codex_native(account);
             if status == StatusCode::UNAUTHORIZED && (native || adapters::is_gemini_pro(account))
-                && attempts.allow_auth_retry(Some(&body)) {
+                && attempts.allow_auth_retry(&data) {
                 let fresh = if native { refresh_codex(self.state, account).await }
                     else { refresh_gemini(self.state, account).await };
                 *account = fresh.map_err(|_| GatedExecError::Refresh)?;

@@ -176,9 +176,5 @@ pub(super) fn translated_stream(
         spawn_log_usage_ip(pool, account, model, provider, prompt, completion, result.cache.0,
             result.cache.1, latency_ms, complete, error, ttft_ms, true, client_ip, api_key_id, attribution);
     });
-    Response::builder().status(StatusCode::OK)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("connection", "keep-alive")
-        .body(Body::from_stream(ReceiverStream::new(rx))).unwrap()
+    sse_response(rx)
 }
