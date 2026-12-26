@@ -231,7 +231,6 @@ async fn run_probe_round(
         let active = aggregate_router.lock().unwrap().get_active(&alias);
         let active = active.min(len.saturating_sub(1));
 
-        let mode = llmux_core::protocol::DownstreamMode::Default;
 
         // 只在这个别名**真有候选到期**时才动状态机 —— 见 `RoundOutcome::probed`。
         let trust_ms = llmux_core::probe::probe_trust_secs(interval_secs) * 1000;
@@ -239,7 +238,7 @@ async fn run_probe_round(
             Some(targets) => targets,
             None => retired.insert(crate::routes::models::RetiredTargets::load(pool).await?),
         };
-        let outcome = probe_round(&alias, &candidates, active, mode, pool, master_key, trust_ms, targets).await;
+        let outcome = probe_round(&alias, &candidates, active, pool, master_key, trust_ms, targets).await;
 
         if outcome.probed == 0 && outcome.alive.is_empty() {
             // 这一轮一个请求都没发（全部在冷却里），也没有可信的存活结论：
@@ -300,7 +299,6 @@ async fn probe_round(
     alias: &str,
     candidates: &[AggregateCandidate],
     active: usize,
-    mode: llmux_core::protocol::DownstreamMode,
     pool: &sqlx::SqlitePool,
     master_key: &str,
     trust_ms: i64,
@@ -315,7 +313,10 @@ async fn probe_round(
     let mut failed = 0usize;
     let mut deferred = 0usize;
 
-    let mut futs = Vec::new();
+    // One account snapshot per identical probe job, scoped to this round only.
+    // Never share a historical shortcut with a slot that requires a real probe.
+    let mut groups = std::collections::HashMap::new();
+    let mut jobs: Vec<Vec<usize>> = Vec::new();
     for idx in evaluation_range(candidates.len()) {
         if candidates[idx].stale_source || !retired.routable(candidates[idx].account_id, &candidates[idx].model) {
             deferred += 1;
@@ -325,30 +326,37 @@ async fn probe_round(
         // 比 active 更靠前的候选不接流量，只能靠探活判断 —— 它们必须每轮真探，
         // 否则回升会干等信任窗口（20 分钟）过期，比原来 3 轮还慢。
         let must_probe = idx < active;
-        futs.push(async move {
-            let verdict = probe_candidate(cand, mode, pool, master_key, trust_ms, must_probe).await;
-            (idx, verdict)
+        let job = groups.entry((cand.account_id, cand.model.as_str(), must_probe)).or_insert_with(|| {
+            jobs.push(Vec::new());
+            jobs.len() - 1
         });
+        jobs[*job].push(idx);
     }
-    let results = probe_batch(futs).await;
-    for (idx, verdict) in results {
+    let futs = jobs.into_iter().map(|indices| async move {
+        let idx = indices[0];
+        let verdict = probe_candidate(&candidates[idx], pool, master_key, trust_ms, idx < active).await;
+        (indices, verdict)
+    });
+    let mut successful_probes = 0;
+    for (indices, verdict) in probe_batch(futs).await {
         match verdict {
             Verdict::Alive => {
-                alive.push(idx);
-                fresh.push(idx);
+                successful_probes += 1;
+                alive.extend_from_slice(&indices);
+                fresh.extend(indices);
             }
-            Verdict::AliveStale => alive.push(idx),
+            Verdict::AliveStale => alive.extend(indices),
             Verdict::Dead => failed += 1,
-            Verdict::Deferred => deferred += 1,
+            Verdict::Deferred => deferred += indices.len(),
         }
     }
     alive.sort_unstable();
     fresh.sort_unstable();
-    let probed = fresh.len() + failed;
+    let probed = successful_probes + failed;
 
     if !alive.is_empty() {
         tracing::info!(
-            "🔍 [agg:{}] probe best V={} (active={}，发请求 {} 次，采信 {} 次（其中本轮真探 {} 个），停用或冷却跳过 {} 次)",
+            "🔍 [agg:{}] probe best V={} (active={}，探活 {} 组，采信 {} 个候选（其中本轮真探覆盖 {} 个），停用或冷却跳过 {} 次)",
             alias,
             alive[0],
             active,
@@ -373,7 +381,6 @@ async fn probe_round(
 
 async fn probe_candidate(
     cand: &AggregateCandidate,
-    mode: llmux_core::protocol::DownstreamMode,
     pool: &sqlx::SqlitePool,
     master_key: &str,
     trust_ms: i64,
@@ -590,6 +597,50 @@ mod tests {
     use llmux_core::probe::TrafficSignal;
 
     #[tokio::test]
+    async fn different_aliases_probe_sequentially_with_real_upstream_requests() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let pool = llmux_core::db::connect_sqlite("sqlite::memory:").await.unwrap();
+        llmux_core::db::init_db(&pool).await.unwrap();
+        let first_in_flight = Arc::new(AtomicUsize::new(0));
+        let second_overlapped = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback({
+            let (first, overlap, calls) = (first_in_flight.clone(), second_overlapped.clone(), calls.clone());
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let (first, overlap, calls) = (first.clone(), overlap.clone(), calls.clone());
+                async move {
+                    let index = usize::from(body["model"] == "second");
+                    calls[index].fetch_add(1, SeqCst);
+                    if index == 0 { first.fetch_add(1, SeqCst); }
+                    else if first.load(SeqCst) != 0 { overlap.store(true, SeqCst); }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    if index == 0 { first.fetch_sub(1, SeqCst); }
+                    axum::Json(serde_json::json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}], "status":"completed", "output":[], "type":"message", "role":"assistant", "content":[]}))
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        sqlx::query("INSERT INTO accounts(id,alias,provider_id,api_key,base_url) VALUES (99,'mock','custom',?,?)")
+            .bind(llmux_core::crypto::encrypt_api_key("mock", "key").unwrap()).bind(url)
+            .execute(&pool).await.unwrap();
+        for (alias, model) in [("a", "first"), ("b", "second")] {
+            let candidate = serde_json::json!({"account_id":99,"model":model});
+            let candidates = if alias == "a" { vec![&candidate, &candidate] } else { vec![&candidate] };
+            let candidates = serde_json::to_string(&candidates).unwrap();
+            sqlx::query("INSERT INTO aggregate_aliases (alias,candidates,locked,active_idx) VALUES (?,?,0,0)")
+                .bind(alias).bind(candidates).execute(&pool).await.unwrap();
+        }
+        let router = Arc::new(Mutex::new(AggregateRouter::default()));
+        run_probe_round(&pool, "key", &router).await.unwrap();
+        assert!(calls[0].load(SeqCst) > 0 && calls[1].load(SeqCst) > 0, "both aliases must really probe");
+        assert_eq!(calls[0].load(SeqCst), calls[1].load(SeqCst), "duplicate candidate probed twice");
+        assert!(!second_overlapped.load(SeqCst), "alias probes must not overlap");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn probe_batch_bounds_concurrency_without_dropping_candidates() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let running = AtomicUsize::new(0);
@@ -607,10 +658,6 @@ mod tests {
         results.sort_unstable();
         assert_eq!(results, (0..32).collect::<Vec<_>>());
         assert_eq!(peak.load(SeqCst), 4);
-    }
-
-    fn chat_mode() -> llmux_core::protocol::DownstreamMode {
-        llmux_core::protocol::DownstreamMode::from_str("chat")
     }
 
     fn signal(success: bool) -> TrafficSignal {
@@ -650,7 +697,7 @@ mod tests {
         sqlx::query("UPDATE accounts SET is_active=0 WHERE alias='disabled'").execute(&pool).await.unwrap();
         sqlx::query("UPDATE accounts SET id=id+100 WHERE alias='missing'").execute(&pool).await.unwrap();
         let retired = crate::routes::models::RetiredTargets::load(&pool).await.unwrap();
-        let outcome = probe_round("legacy", &candidates, 0, chat_mode(), &pool, "key", trust_ms(), &retired).await;
+        let outcome = probe_round("legacy", &candidates, 0, &pool, "key", trust_ms(), &retired).await;
         assert_eq!(outcome.alive, [2]);
         assert_eq!(outcome.probed, 0);
     }
@@ -680,7 +727,7 @@ mod tests {
         // 账户 99 在库里不存在：若走到主动探测分支，get_account_by_id 会返回
         // None → 函数返回 Dead。返回 AliveStale 证明确实在发请求之前就短路了，
         // 而且这种「没发请求」的结论被单独标出来 —— 它不能拿来把候选往上抬。
-        assert_eq!(probe_candidate(&cand, chat_mode(), &pool, "key", trust_ms(), false).await, Verdict::AliveStale);
+        assert_eq!(probe_candidate(&cand, &pool, "key", trust_ms(), false).await, Verdict::AliveStale);
     }
 
     /// 反向对照：只有**失败**的近期流量不足以判活，仍要发一次主动探测。
@@ -701,7 +748,7 @@ mod tests {
         // 探针测试只关心 (账户, 模型)：其余字段取默认（无来源别名、无协议/超时覆盖）。
         let cand = AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() };
         // 落到主动探测 → 账户 99 不存在 → Dead。
-        assert_eq!(probe_candidate(&cand, chat_mode(), &pool, "key", trust_ms(), false).await, Verdict::Dead);
+        assert_eq!(probe_candidate(&cand, &pool, "key", trust_ms(), false).await, Verdict::Dead);
     }
 
     /// 冷却优先于被动采信：冷却中的候选连流量都不查，本轮直接跳过。
@@ -741,7 +788,7 @@ mod tests {
 
         // 探针测试只关心 (账户, 模型)：其余字段取默认（无来源别名、无协议/超时覆盖）。
         let cand = AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() };
-        assert_eq!(probe_candidate(&cand, chat_mode(), &pool, "key", trust_ms(), false).await, Verdict::Deferred);
+        assert_eq!(probe_candidate(&cand, &pool, "key", trust_ms(), false).await, Verdict::Deferred);
     }
 
     /// 默认别名周期下的信任窗口，测试里统一取它，免得各写一个数。
@@ -769,7 +816,7 @@ mod tests {
         .unwrap();
 
         let cand = AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() };
-        assert_eq!(probe_candidate(&cand, chat_mode(), &pool, "key", trust_ms(), false).await, Verdict::AliveStale);
+        assert_eq!(probe_candidate(&cand, &pool, "key", trust_ms(), false).await, Verdict::AliveStale);
     }
 
     /// 信任窗口过期后必须回到「探」，否则一次成功就把候选永久免探 ——
@@ -791,7 +838,7 @@ mod tests {
 
         let cand = AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() };
         // 过期 → 去探 → 账户 99 不存在 → Dead。
-        assert_eq!(probe_candidate(&cand, chat_mode(), &pool, "key", trust_ms(), false).await, Verdict::Dead);
+        assert_eq!(probe_candidate(&cand, &pool, "key", trust_ms(), false).await, Verdict::Dead);
     }
 
     /// 比 active 更靠前的候选（回升候选）必须**每轮真探**，即使它刚好有一条新鲜的
@@ -824,7 +871,7 @@ mod tests {
         let cand = AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() };
         // must_probe = true 跳过全部免探短路 → 真去探测 → 账户 99 不存在 → Dead。
         assert_eq!(
-            probe_candidate(&cand, chat_mode(), &pool, "key", trust_ms(), true).await,
+            probe_candidate(&cand, &pool, "key", trust_ms(), true).await,
             Verdict::Dead,
             "回升候选必须真探，不能被旧证据短路"
         );
@@ -855,7 +902,7 @@ mod tests {
         .unwrap();
 
         let cand = AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() };
-        assert_eq!(probe_candidate(&cand, chat_mode(), &pool, "key", trust_ms(), false).await, Verdict::Dead);
+        assert_eq!(probe_candidate(&cand, &pool, "key", trust_ms(), false).await, Verdict::Dead);
     }
 
     /// 整轮都在冷却里 → 一个请求都没发 → **不许**改动状态机。
