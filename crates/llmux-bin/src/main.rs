@@ -175,6 +175,7 @@ async fn start(port_override: Option<u16>, use_tui: bool) -> anyhow::Result<()> 
         gemini_logins: Arc::new(Mutex::new(std::collections::HashMap::new())),
         cache_breakpoint_unsupported: Arc::new(Mutex::new(std::collections::HashSet::new())),
         usage_estimate_accounts: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        balance_probe_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         tui_tx,
     };
     // `usage_estimate_accounts` 是运行期才生效的开关（见 llmux_core::usage_estimate）。

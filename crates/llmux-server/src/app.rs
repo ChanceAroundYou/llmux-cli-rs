@@ -115,6 +115,8 @@ pub struct AppState {
     /// 命中时下发客户端的 usage 改用本地估算，见
     /// [`llmux_core::usage_estimate`] 与 [`AppState::usage_estimate_enabled`]。
     pub usage_estimate_accounts: Arc<Mutex<HashSet<i64>>>,
+    /// Shared cap for all actual account balance upstream requests.
+    pub balance_probe_slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub type AppRouter = Router;
@@ -331,7 +333,7 @@ fn core_router() -> AppRouter {
         )
         .route(
             "/api/accounts",
-            get(accounts::list_accounts).post(accounts::create_account),
+            get(accounts::list_accounts_with_balance).post(accounts::create_account),
         )
         .route(
             "/api/accounts/:id",
@@ -579,6 +581,7 @@ pub async fn test_state() -> AppState {
         gemini_logins: Arc::new(Mutex::new(HashMap::new())),
         cache_breakpoint_unsupported: Arc::new(Mutex::new(HashSet::new())),
         usage_estimate_accounts: Arc::new(Mutex::new(HashSet::new())),
+        balance_probe_slots: Arc::new(tokio::sync::Semaphore::new(2)),
     }
 }
 

@@ -37,6 +37,17 @@ async fn fresh_cache_skips_probe_and_failed_refresh_preserves_success() {
 }
 
 #[tokio::test]
+async fn account_balance_probe_slots_are_shared_and_background_never_waits() {
+    let state = test_state().await;
+    let first = state.balance_probe_slots.clone().try_acquire_owned().unwrap();
+    let second = state.balance_probe_slots.clone().try_acquire_owned().unwrap();
+    assert!(state.balance_probe_slots.clone().try_acquire_owned().is_err());
+    drop(first);
+    assert!(state.balance_probe_slots.clone().try_acquire_owned().is_ok());
+    drop(second);
+}
+
+#[tokio::test]
 async fn failed_first_probe_backs_off_but_never_crosses_providers() {
     let state = test_state().await;
     let saved = json!({"ok":false,"provider":"newapi","error":"previous failure"});
@@ -54,6 +65,42 @@ async fn failed_first_probe_backs_off_but_never_crosses_providers() {
         assert_eq!(body["balance"]["error"] == "previous failure", hit, "{body}");
         assert_eq!(body["balance"]["ok"], false);
         assert_eq!(body["balance"]["stale"], false);
+    }
+}
+
+#[tokio::test]
+async fn account_list_exposes_only_reusable_balance_snapshot_with_expiry_boundary() {
+    use llmux_server::routes::accounts::{list_accounts, list_accounts_with_balance};
+    let state = test_state().await;
+    let valid = json!({"ok":true,"provider":"newapi","windows":[{"resets_at": 9999999999999u64}],"summary":"cached"});
+    for (name, provider, age, cache) in [
+        ("fresh", "newapi", 0, valid.clone()),
+        ("failed_backoff", "newapi", 0, json!({"ok":false,"provider":"newapi","error":"limited"})),
+        ("expired", "newapi", -301, valid.clone()),
+        ("wrong_provider", "newapi", 0, json!({"ok":true,"provider":"other"})),
+        ("disabled", "none", 0, valid.clone()),
+    ] {
+        sqlx::query("INSERT INTO accounts(alias,provider_id,api_key,balance_provider,limits_cache,limits_cache_updated_at) VALUES(?,'custom','',?,?,datetime('now', ?))")
+            .bind(name).bind(provider).bind(cache.to_string()).bind(format!("{age} seconds"))
+            .execute(&state.pool).await.unwrap();
+    }
+    let default_response = list_accounts(Extension(state.clone())).await;
+    let default_body: Value = serde_json::from_slice(&to_bytes(default_response.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(default_body.as_array().unwrap().iter().all(|row| row.get("balance_snapshot").is_none()));
+    let response = list_accounts_with_balance(Extension(state.clone()), axum::extract::Query(std::collections::HashMap::from([("include_balance".to_string(), "true".to_string())]))).await;
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    for name in ["fresh", "failed_backoff"] {
+        let row = body.as_array().unwrap().iter().find(|r| r["alias"] == name).unwrap();
+        let snapshot = &row["balance_snapshot"];
+        assert!(snapshot.is_object(), "{name}: {row}");
+        assert!(snapshot["balance"]["cached_at"].as_u64().unwrap() > 1_000_000_000_000);
+        assert!(snapshot["valid_until_ms"].as_u64().unwrap() > snapshot["balance"]["cached_at"].as_u64().unwrap());
+        assert!(snapshot["balance"]["ok"].is_boolean());
+        assert_eq!(snapshot["updated_at"].as_u64().is_some(), true);
+    }
+    for name in ["expired", "wrong_provider", "disabled"] {
+        let row = body.as_array().unwrap().iter().find(|r| r["alias"] == name).unwrap();
+        assert!(row.get("balance_snapshot").is_none_or(Value::is_null), "{name}: {row}");
     }
 }
 

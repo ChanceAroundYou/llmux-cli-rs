@@ -60,6 +60,41 @@ const BALANCE_TTL: u64 = 300;
 const FAILURE_TTL: u64 = 30;
 
 #[tokio::test]
+async fn balance_handlers_share_capacity_without_blocking_cache_hits_or_background() {
+    use axum::extract::Query;
+    use tokio::time::{timeout, Duration};
+    let state = crate::app::test_state().await;
+    let id = sqlx::query("INSERT INTO accounts(alias,provider_id,api_key,balance_provider,limits_cache,limits_cache_updated_at) VALUES('budget','custom','','newapi',?,CURRENT_TIMESTAMP)")
+        .bind(json!({"ok":true,"provider":"newapi","summary":"42"}).to_string())
+        .execute(&state.pool).await.unwrap().last_insert_rowid();
+    let slots = &state.balance_probe_slots;
+    assert_eq!(slots.available_permits(), 2);
+    let held = slots.acquire_many(2).await.unwrap();
+    let request = |force| get_account_balance(Extension(state.clone()), Path(id), Query(BalanceQuery { force }));
+    let background = || get_account_balance_inner(Extension(state.clone()), Path(id), Query(BalanceQuery { force: true }), true);
+    let limit = Duration::from_secs(2);
+    assert_eq!(timeout(limit, request(false)).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(timeout(limit, background()).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(held);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    sqlx::query("UPDATE accounts SET base_url = ? WHERE id = ?")
+        .bind(format!("http://{}/v1", listener.local_addr().unwrap())).bind(id)
+        .execute(&state.pool).await.unwrap();
+    {
+        let mut foreground = Box::pin(request(true));
+        // Wait for a real connection, not a timer: the request owns both locks now.
+        let _connection = tokio::select! {
+            conn = timeout(limit, listener.accept()) => conn.unwrap().unwrap(),
+            _ = &mut foreground => panic!("probe finished before connecting"),
+        };
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(timeout(limit, background()).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(timeout(limit, request(false)).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(slots.available_permits(), 2);
+}
+
+#[tokio::test]
 async fn refresh_gate_deduplicates_and_sheds_without_waiters() {
     let gate = RefreshGate::default();
     let first = gate.try_run(1, std::future::pending()).unwrap();
@@ -116,10 +151,10 @@ impl RefreshGate {
     }
 }
 
-fn schedule_balance_refresh(state: AppState, id: i64) {
+pub(crate) fn schedule_balance_refresh(state: AppState, id: i64) {
     static GATE: std::sync::LazyLock<RefreshGate> = std::sync::LazyLock::new(Default::default);
     GATE.try_run(id, async move {
-        get_account_balance(Extension(state), Path(id), axum::extract::Query(BalanceQuery::default()))
+        get_account_balance_inner(Extension(state), Path(id), axum::extract::Query(BalanceQuery::default()), true)
             .await.status().is_success()
     });
 }
@@ -137,18 +172,44 @@ fn cached_balance(row: &sqlx::sqlite::SqliteRow, provider: &str) -> Option<(u64,
     (at > 0 && value["provider"] == provider && value["ok"].is_boolean()).then_some((at, value))
 }
 
+/// Returns the shared cache deadline in Unix milliseconds, clipped by a future reset.
+fn balance_cache_deadline_ms(value: &Value, at: u64) -> u64 {
+    let failed = value["ok"] != true || value["refresh_failed"] == true;
+    let since = if failed { value["failed_at"].as_u64().unwrap_or(at) } else { at };
+    let mut deadline = since.saturating_add(if failed { FAILURE_TTL } else { BALANCE_TTL }).saturating_mul(1000);
+    if !failed {
+        if let Some(reset) = value["windows"].as_array().into_iter().flatten()
+            .filter_map(|window| window["resets_at"].as_u64())
+            .filter(|ms| *ms > at.saturating_mul(1000)).min() {
+            deadline = deadline.min(reset);
+        }
+    }
+    deadline
+}
+
 /// A reset only invalidates a sample taken before that reset.
 pub fn balance_refresh_eligible(value: Option<&Value>, at: u64, now: u64) -> bool {
     let Some(value) = value else { return true; };
-    let (since, ttl) = if value["ok"] != true || value["refresh_failed"] == true {
-        (value["failed_at"].as_u64().unwrap_or(at), FAILURE_TTL)
-    } else {
-        if value["windows"].as_array().is_some_and(|windows| windows.iter().any(|window| {
-            window["resets_at"].as_u64().is_some_and(|ms| ms > at.saturating_mul(1000) && ms <= now.saturating_mul(1000))
-        })) { return true; }
-        (at, BALANCE_TTL)
-    };
-    now < since || now.saturating_sub(since) >= ttl
+    now.saturating_mul(1000) >= balance_cache_deadline_ms(value, at)
+}
+
+fn balance_snapshot(row: &sqlx::sqlite::SqliteRow) -> Option<Value> {
+    use sqlx::Row;
+    let explicit = row.try_get::<&str, _>("balance_provider").unwrap_or_default();
+    if explicit.trim().eq_ignore_ascii_case("none") { return None; }
+    let endpoints = balance_endpoints(row);
+    let kind = llmux_core::balance::detect_kind(row.try_get("provider_id").unwrap_or_default(),
+        &endpoints.iter().map(String::as_str).collect::<Vec<_>>(), explicit)?;
+    let (at, mut value) = cached_balance(row, kind.as_str())?;
+    let now = chrono_now_secs();
+    let deadline = balance_cache_deadline_ms(&value, at);
+    if now.saturating_mul(1000) >= deadline { return None; }
+    let failed = value["ok"] == false || value["refresh_failed"].as_bool().unwrap_or(false);
+    value["cached_at"] = json!(at.saturating_mul(1000));
+    value["stale"] = json!(failed && value["ok"] == true);
+    value["refresh_failed"] = json!(value["refresh_failed"] == true);
+    Some(json!({"success": value["ok"], "balance": value, "updated_at": at,
+        "valid_until_ms": deadline}))
 }
 
 pub(crate) fn balance_status(row: &sqlx::sqlite::SqliteRow) -> &'static str {
@@ -196,11 +257,29 @@ pub async fn get_account_balance(
     Path(id): Path<i64>,
     axum::extract::Query(query): axum::extract::Query<BalanceQuery>,
 ) -> Response {
+    get_account_balance_inner(Extension(state), Path(id), axum::extract::Query(query), false).await
+}
+
+async fn get_account_balance_inner(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<i64>,
+    axum::extract::Query(query): axum::extract::Query<BalanceQuery>,
+    background: bool,
+) -> Response {
     use sqlx::Row as _;
-    // Striped locks bound memory; queued readers recheck SQLite after the probe.
+    // One lock order for foreground and background probes: account lock, cache lookup,
+    // then semaphore. No task holds a global probe slot while waiting for account mutex.
     static LOCKS: std::sync::LazyLock<Vec<tokio::sync::Mutex<()>>> = std::sync::LazyLock::new(||
         (0..256).map(|_| tokio::sync::Mutex::new(())).collect());
-    let _guard = LOCKS[id as usize % LOCKS.len()].lock().await;
+    let lock = &LOCKS[id as usize % LOCKS.len()];
+    let _guard = if background {
+        match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return crate::error::simple_error("余额查询并发繁忙", StatusCode::TOO_MANY_REQUESTS),
+        }
+    } else {
+        lock.lock().await
+    };
     let row = match sqlx::query(
         "SELECT limits_cache, unixepoch(limits_cache_updated_at) AS cache_ts, alias, category, provider_id, api_key, base_url, anthropic_base_url, chat_endpoint, responses_endpoint, messages_endpoint, balance_provider, balance_auth, codex_auth_json FROM accounts WHERE id = ? AND COALESCE(category,'') NOT IN ('dots','zen_free','zen-free')",
     )
@@ -249,7 +328,17 @@ pub async fn get_account_balance(
             return balance_response(old.clone(), at, failed);
         }
     }
-
+    let _permit = if background {
+        match state.balance_probe_slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return crate::error::simple_error("余额查询并发繁忙", StatusCode::TOO_MANY_REQUESTS),
+        }
+    } else {
+        match state.balance_probe_slots.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => return crate::error::simple_error("余额查询已停止", StatusCode::SERVICE_UNAVAILABLE),
+        }
+    };
     let previous = previous.filter(|v| v["ok"] == true);
     // Dedicated balance_auth (cookie/token) wins; the upstream API key is the fallback —
     // except for opencode-go accounts that also carry an API key (see the helper).
@@ -358,6 +447,7 @@ pub async fn get_account_balance(
     )
     .await
     .unwrap_or_else(|_| json!({"provider": kind.as_str(), "ok": false, "error": "timeout"}));
+    drop(_permit);
 
     let now = chrono_now_secs();
     let failed = result["ok"] != true;
@@ -400,6 +490,17 @@ fn chrono_now_secs() -> u64 {
 }
 
 pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
+    list_accounts_inner(state, false).await
+}
+
+pub async fn list_accounts_with_balance(
+    Extension(state): Extension<AppState>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    list_accounts_inner(state, query.get("include_balance").is_some_and(|v| v == "true" || v == "1")).await
+}
+
+async fn list_accounts_inner(state: AppState, include_balance: bool) -> Response {
     // Activity-aware ordering: 5h (0.5) > 24h (0.35) > 7d avg (0.15), log-compressed,
     // normalized, quantized to 0.05 buckets to debounce micro-jitters. Computed
     // atomically in this single request so the first frame is already final.
@@ -465,6 +566,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
         default_protocol: Option<String>,
         balance_provider: Option<String>,
         balance_status: &'static str,
+        balance_snapshot: Option<Value>,
         codex_auth_json: Option<String>,
         gemini_auth_json: Option<String>,
         category: Option<String>,
@@ -499,6 +601,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
                 default_protocol: r.try_get::<Option<String>, _>("default_protocol").unwrap_or_default(),
                 balance_provider: r.try_get::<Option<String>, _>("balance_provider").unwrap_or_default(),
                 balance_status: balance_status(r),
+                balance_snapshot: include_balance.then(|| balance_snapshot(r)).flatten(),
                 codex_auth_json: r.try_get::<Option<String>, _>("codex_auth_json").unwrap_or_default(),
                 gemini_auth_json: r.try_get::<Option<String>, _>("gemini_auth_json").unwrap_or_default(),
                 category: r.try_get::<Option<String>, _>("category").unwrap_or_default(),
@@ -536,7 +639,7 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
     let out: Vec<Value> = scored
         .into_iter()
         .map(|(tier, healthy, score, bucket, r)| {
-            json!({
+            let mut item = json!({
                 "id": r.id,
                 "alias": r.alias,
                 "provider_id": r.provider_id,
@@ -566,7 +669,11 @@ pub async fn list_accounts(Extension(state): Extension<AppState>) -> Response {
                 "balance_status": r.balance_status,
                 "balance_ok": healthy,
                 "balance_tier": tier,
-            })
+            });
+            if include_balance {
+                if let Some(snapshot) = r.balance_snapshot { item["balance_snapshot"] = snapshot; }
+            }
+            item
         })
         .collect();
     Json(Value::Array(out)).into_response()
