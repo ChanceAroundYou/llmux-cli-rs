@@ -1079,330 +1079,49 @@ pub(crate) async fn dispatch_with_conversion(
             return (status, error_body).into_response();
         }
 
-        // Success — back-convert the response according to (ingress, target).
-        // 发出去的那档被接受了 → 记下来。缺这一步未知 provider 永远学不会
-        // 「自己其实能用哪几档」，fail-closed 就变成永久失能而不是一轮降级。
-        provider_request.effort.record_success();
-        // Google AI Pro：上游是 Gemini `generateContent`，回程先转成 Chat，
-        // 再交给与 Chat target 相同的 (ingress, target) 输出转换。
-        if gemini_upstream {
-            if streaming {
-                // 上游是 Gemini SSE；回程统一先转成 Chat，再按 ingress 输出。
-                // Passthrough 走 Chat chunk 直出，/v1/messages 走 Anthropic 转换器。
-                if !matches!(back, Back::Passthrough | Back::MessagesFromChat) {
-                    let message = format!(
-                        "Gemini Pro 账户不支持这种流式出口：{back:?}"
-                    );
-                    tracing::warn!("🔀 {message} (ingress={ingress:?}, model={model_name})");
-                    return crate::error::simple_error(message, StatusCode::BAD_GATEWAY);
-                }
-                {
-                    let mut r = state.dispatch_router.lock().unwrap();
-                    r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
-                }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return stream_reply(response.into(), StreamReply {
-                    back, messages: is_anthropic, model: &model_name, account,
-                    pool: state.pool.clone(), start, body: &provider_request.body, usage_override,
-                    gemini_model: Some(provider_request.logged_model(&effective_model)),
-                    custom_tools: &custom_tools, tracker: None,
-                }).await;
-            }
-            let body_bytes = match response.bytes().await {
-                Ok(b) => b,
-                Err(e) => {
-                    last_error = Some(format!("Failed to read response: {e}"));
-                    failed_candidates += 1;
-                    continue;
-                }
-            };
-            let raw: Value = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    last_error = Some(format!("Failed to parse Gemini response: {e}"));
-                    failed_candidates += 1;
-                    continue;
-                }
-            };
-            if let Some(reason) = llmux_core::code_assist::failure_reason(&raw) {
-                tracing::warn!(
-                    "🔀 {} (id={}) 回了 HTTP 200 但 Antigravity 响应体是失败：[{}] — 试下一个账户",
-                    account.alias,
-                    account.id,
-                    reason
-                );
-                last_error = Some(format!("Antigravity upstream failed: {reason}"));
-                failed_candidates += 1;
-                continue;
-            }
-            let gemini = llmux_core::code_assist::unwrap_response(&raw);
-            if gemini.get("candidates").is_none() {
-                last_error = Some("Antigravity returned no candidates".to_string());
-                failed_candidates += 1;
-                continue;
-            }
-            let chat = llmux_core::proxy::gemini_openai::gemini_to_chat(&gemini, &model_name);
-            let (payload, usage_tuple) = match back {
-                Back::Passthrough => (chat.clone(), passthrough_usage(&chat)),
-                Back::MessagesFromChat => {
-                    let anth = openai_to_anthropic_response(&chat, &model_name);
-                    let u = anthropic_usage(&anth);
-                    (anth, u)
-                }
-                Back::ResponsesFromChat => (
-                    chat_resp_to_responses_resp(&chat, &model_name, &custom_tools),
-                    passthrough_usage(&chat),
-                ),
-                _ => {
-                    last_error = Some("Gemini Pro 不支持这种回程转换".to_string());
-                    failed_candidates += 1;
-                    continue;
-                }
-            };
-            if matches!(back, Back::ResponsesFromChat) {
-                if let Some(reason) = llmux_core::proxy::responses::responses_failure(&payload) {
-                    last_error = Some(reason);
-                    failed_candidates += 1;
-                    continue;
-                }
-            }
-            let (prompt_tokens, completion_tokens, cache_read, cache_create) = usage_tuple;
-            let latency_ms = start.elapsed().as_millis() as i64;
-            let mut payload = payload;
-            if let (Some(tokens), true) = (usage_override, is_anthropic) {
-                super::anthropic::apply_estimated_usage(&mut payload, tokens);
-            }
-            spawn_log_usage(
-                state.pool.clone(),
-                account.clone(),
-                provider_request.logged_model(&effective_model).to_string(),
-                account.provider_id.clone(),
-                prompt_tokens,
-                completion_tokens,
-                cache_read,
-                cache_create,
-                latency_ms,
-                true,
-                None,
-                Some(latency_ms),
-                false,
-                UsageAttribution::current(),
-            );
-            {
-                let mut r = state.dispatch_router.lock().unwrap();
-                r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
-            }
-            send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-            return Json(payload).into_response();
-        }
         if streaming {
-            if !matches!(back, Back::Passthrough) {
+            if gemini_upstream && !matches!(back, Back::Passthrough | Back::MessagesFromChat) {
+                return crate::error::simple_error(format!("Gemini Pro 账户不支持这种流式出口：{back:?}"), StatusCode::BAD_GATEWAY);
+            }
+            provider_request.effort.record_success();
+            if gemini_upstream || !matches!(back, Back::Passthrough) {
                 state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
             }
             return stream_reply(response.into(), StreamReply {
                 back, messages: is_anthropic, model: &model_name, account,
-                pool: state.pool.clone(), start, body: &forward_body, usage_override,
-                gemini_model: None, custom_tools: &custom_tools, tracker: None,
+                pool: state.pool.clone(), start, usage_override,
+                body: if gemini_upstream { &provider_request.body } else { &forward_body },
+                gemini_model: gemini_upstream.then(|| provider_request.logged_model(&effective_model)),
+                custom_tools: &custom_tools, tracker: None,
             }).await;
         }
-        match back {
-            Back::Passthrough => {
-                let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
-                let data: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
-                            Ok(assembled) => assembled,
-                            Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
-                        }
-                    }
-                };
-                // 上游是 Responses 时，HTTP 200 也可能是失败回合
-                // （codex: `{"status":"failed","error":{"code":"server_is_overloaded"}}`）。
-                // 直接透传会让下游拿到一个「正常」的空响应，账本还会记成功。
-                if let Some(failure) = upstream_responses_failure(back, target, &data) {
-                    tracing::warn!("🔀 {} (id={}) 回了 HTTP 200 但响应体是失败：[{}] — 试下一个账户", account.alias, account.id, failure);
-                    last_error = Some(format!("Upstream reported a failed response: {failure}"));
-                    last_status = Some(200);
-                    if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
-                    failed_candidates += 1;
-                    continue;
+        let (mut payload, pt, ct, cr, cc) = match nonstream_reply(response, account, &provider_request.body,
+            back, target, gemini_upstream, &model_name, &custom_tools).await {
+            Ok(reply) => reply,
+            Err(reason) => {
+                last_error = Some(reason);
+                last_status = Some(status.as_u16());
+                if account.id == preferred_id {
+                    state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, None, false);
                 }
-                let latency_ms = start.elapsed().as_millis() as i64;
-                let (prompt_tokens, completion_tokens, cache_read, cache_create) = passthrough_usage(&data);
-                // 日志/账本记上游原值，客户端拿到的是估算值 —— 两件事。
-                spawn_log_usage(state.pool.clone(), (*account).clone(), effective_model.clone(), res.provider_id.clone(), prompt_tokens, completion_tokens, cache_read, cache_create, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                if let (Some(tokens), true) = (usage_override, is_anthropic) {
-                    let mut data = data;
-                    super::anthropic::apply_estimated_usage(&mut data, tokens);
-                    return Json(data).into_response();
-                }
-                return Json(data).into_response();
+                failed_candidates += 1;
+                continue;
             }
-            Back::ChatFromResponses => {
-                let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
-                let data: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
-                            Ok(assembled) => assembled,
-                            Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
-                        }
-                    }
-                };
-                if let Some(failure) = upstream_responses_failure(back, target, &data) {
-                    tracing::warn!("🔀 {} (id={}) 回了 HTTP 200 但响应体是失败：[{}] — 试下一个账户", account.alias, account.id, failure);
-                    last_error = Some(format!("Upstream reported a failed response: {failure}"));
-                    last_status = Some(200);
-                    if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
-                    failed_candidates += 1;
-                    continue;
-                }
-                let chat_resp = responses_to_chat(&data, &model_name);
-                let (raw_prompt, completion_tokens) = adapters::usage_from_openai_response_body(&chat_resp);
-                let (cache_read, _) = cache_usage_from_openai(&data["usage"]);
-                let prompt_tokens = (raw_prompt - cache_read).max(0);
-                let cache_create = 0;
-                let latency_ms = start.elapsed().as_millis() as i64;
-                spawn_log_usage(state.pool.clone(), (*account).clone(), effective_model.clone(), res.provider_id.clone(), prompt_tokens, completion_tokens, cache_read, cache_create, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return Json(chat_resp).into_response();
-            }
-            Back::ResponsesFromChat => {
-                let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
-                let data: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
-                            Ok(assembled) => assembled,
-                            Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
-                        }
-                    }
-                };
-                let resp_body = chat_resp_to_responses_resp(&data, &model_name, &custom_tools);
-                if matches!(back, Back::ResponsesFromChat) {
-                    if let Some(reason) = llmux_core::proxy::responses::responses_failure(&resp_body) {
-                        last_error = Some(reason);
-                        failed_candidates += 1;
-                        continue;
-                    }
-                }
-                let (raw_prompt, completion_tokens) = adapters::usage_from_openai_response_body(&data);
-                let (cache_read, _) = cache_usage_from_openai(&data["usage"]);
-                let prompt_tokens = (raw_prompt - cache_read).max(0);
-                let cache_create = 0;
-                let latency_ms = start.elapsed().as_millis() as i64;
-                spawn_log_usage(state.pool.clone(), (*account).clone(), effective_model.clone(), res.provider_id.clone(), prompt_tokens, completion_tokens, cache_read, cache_create, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return Json(resp_body).into_response();
-            }
-            Back::ResponsesFromMessages => {
-                let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
-                let data: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
-                            Ok(assembled) => assembled,
-                            Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
-                        }
-                    }
-                };
-                let resp_body = anthropic_resp_to_responses_resp(&data, &model_name);
-                let (prompt_tokens, completion_tokens) = (data["usage"]["input_tokens"].as_i64().unwrap_or(0), data["usage"]["output_tokens"].as_i64().unwrap_or(0));
-                let cache_read = data["usage"]["cache_read_input_tokens"].as_i64().unwrap_or(0);
-                let cache_create = data["usage"]["cache_creation_input_tokens"].as_i64().unwrap_or(0);
-                let latency_ms = start.elapsed().as_millis() as i64;
-                spawn_log_usage(state.pool.clone(), (*account).clone(), effective_model.clone(), res.provider_id.clone(), prompt_tokens, completion_tokens, cache_read, cache_create, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return Json(resp_body).into_response();
-            }
-            Back::ChatFromMessages => {
-                let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
-                let data: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // codex 原生非流式：后端回的是 SSE 不是 JSON，走流组装。
-                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
-                            Ok(assembled) => assembled,
-                            Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
-                        }
-                    }
-                };
-                let chat_resp = anthropic_to_openai_response(&data, &model_name);
-                let (raw_prompt, completion_tokens) = adapters::usage_from_openai_response_body(&chat_resp);
-                let (cache_read, _) = cache_usage_from_openai(&chat_resp["usage"]);
-                let prompt_tokens = (raw_prompt - cache_read).max(0);
-                let cache_create = 0;
-                let latency_ms = start.elapsed().as_millis() as i64;
-                spawn_log_usage(state.pool.clone(), (*account).clone(), effective_model.clone(), res.provider_id.clone(), prompt_tokens, completion_tokens, cache_read, cache_create, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                return Json(chat_resp).into_response();
-            }
-            Back::MessagesFromResponses => {
-                let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
-                let data: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
-                            Ok(assembled) => assembled,
-                            Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
-                        }
-                    }
-                };
-                if let Some(failure) = upstream_responses_failure(back, target, &data) {
-                    tracing::warn!("🔀 {} (id={}) 回了 HTTP 200 但响应体是失败：[{}] — 试下一个账户", account.alias, account.id, failure);
-                    last_error = Some(format!("Upstream reported a failed response: {failure}"));
-                    last_status = Some(200);
-                    if account.id == preferred_id { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
-                    failed_candidates += 1;
-                    continue;
-                }
-                let mut anth_resp = responses_to_anthropic(&data, &model_name);
-                let (input_tokens, output_tokens, cache_read, cache_create) = anthropic_usage(&data);
-                let latency_ms = start.elapsed().as_millis() as i64;
-                spawn_log_usage(state.pool.clone(), (*account).clone(), effective_model.clone(), res.provider_id.clone(), input_tokens, output_tokens, cache_read, cache_create, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                // 日志已按上游原值落库，客户端拿到的是估算值。
-                if let Some(tokens) = usage_override {
-                    super::anthropic::apply_estimated_usage(&mut anth_resp, tokens);
-                }
-                return Json(anth_resp).into_response();
-            }
-            Back::MessagesFromChat => {
-                let body_bytes = match response.bytes().await { Ok(b) => b, Err(e) => { last_error = Some(format!("Failed to read response: {e}")); failed_candidates += 1; continue; } };
-                let data: Value = match serde_json::from_slice(&body_bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        match coerce_nonstreaming_sse(account, &body_bytes, &provider_request.body, &e).await {
-                            Ok(assembled) => assembled,
-                            Err(msg) => { last_error = Some(msg); failed_candidates += 1; continue; }
-                        }
-                    }
-                };
-                let mut anth_resp = openai_to_anthropic_response(&data, &model_name);
-                let (raw_prompt, completion_tokens) = adapters::usage_from_openai_response_body(&data);
-                let (cache_read, _) = cache_usage_from_openai(&data["usage"]);
-                let prompt_tokens = (raw_prompt - cache_read).max(0);
-                let cache_create = 0;
-                let latency_ms = start.elapsed().as_millis() as i64;
-                spawn_log_usage(state.pool.clone(), (*account).clone(), effective_model.clone(), res.provider_id.clone(), prompt_tokens, completion_tokens, cache_read, cache_create, latency_ms, true, None, Some(latency_ms), false, UsageAttribution::current());
-                { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, Some(account.id), true); }
-                send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
-                // 日志已按上游原值落库，客户端拿到的是估算值。
-                if let Some(tokens) = usage_override {
-                    super::anthropic::apply_estimated_usage(&mut anth_resp, tokens);
-                }
-                return Json(anth_resp).into_response();
-            }
+        };
+        provider_request.effort.record_success();
+        let latency = start.elapsed().as_millis() as i64;
+        let (logged_model, provider) = if gemini_upstream {
+            (provider_request.logged_model(&effective_model).to_string(), account.provider_id.clone())
+        } else { (effective_model.clone(), res.provider_id.clone()) };
+        spawn_log_usage(state.pool.clone(), (*account).clone(), logged_model, provider,
+            pt, ct, cr, cc, latency, true, None, Some(latency), false, UsageAttribution::current());
+        state.dispatch_router.lock().unwrap().record_result(&dispatch_key, &dispatch_meta, Some(account.id), true);
+        send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &model_name);
+        if let (Some(tokens), true) = (usage_override, is_anthropic) {
+            super::anthropic::apply_estimated_usage(&mut payload, tokens);
         }
+        return Json(payload).into_response();
     }
     { let mut r = state.dispatch_router.lock().unwrap(); r.record_result(&dispatch_key, &dispatch_meta, None, false); }
     let error_msg = last_error.clone().unwrap_or_else(|| "All accounts exhausted".to_string());
@@ -1425,62 +1144,50 @@ pub(crate) async fn dispatch_with_conversion(
     middleware::send_error(&error_msg, "upstream_error", StatusCode::BAD_GATEWAY, is_anthropic)
 }
 
-/// Convert one non-streaming upstream body back to the client protocol and
-/// return `(converted, prompt, completion, cache_read, cache_create)`.
-/// Mirrors the `Back` variants used by the streaming path.
-fn back_convert_non_streaming(back: Back, data: &Value, model: &str, custom_tools: &HashSet<String>) -> (Value, i64, i64, i64, i64) {
-    match back {
-        Back::Passthrough => {
-            let (p, c, r, k) = passthrough_usage(data);
-            (data.clone(), p, c, r, k)
+/// Only a validated body can finish a candidate. The caller owns routing and cooldowns.
+async fn nonstream_reply(
+    response: reqwest::Response, account: &adapters::Account, request: &Value,
+    back: Back, target: Protocol, gemini: bool, model: &str, custom_tools: &HashSet<String>,
+) -> Result<(Value, i64, i64, i64, i64), String> {
+    let bytes = response.bytes().await.map_err(|e| format!("Failed to read response: {e}"))?;
+    let mut data = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(e) => coerce_nonstreaming_sse(account, &bytes, request, &e).await?,
+    };
+    if gemini {
+        if let Some(reason) = llmux_core::code_assist::failure_reason(&data) {
+            return Err(format!("Antigravity upstream failed: {reason}"));
         }
-        Back::ChatFromResponses => {
-            let chat = responses_to_chat(data, model);
-            let (raw_p, c) = adapters::usage_from_openai_response_body(&chat);
-            let (r, _) = cache_usage_from_openai(&data["usage"]);
-            (chat, (raw_p - r).max(0), c, r, 0)
-        }
-        Back::ChatFromMessages => {
-            let chat = anthropic_to_openai_response(data, model);
-            let (raw_p, c) = adapters::usage_from_openai_response_body(&chat);
-            let (r, _) = cache_usage_from_openai(&chat["usage"]);
-            (chat, (raw_p - r).max(0), c, r, 0)
-        }
-        Back::MessagesFromResponses => {
-            let anth = responses_to_anthropic(data, model);
-            let (p, c, r, k) = anthropic_usage(data);
-            (anth, p, c, r, k)
-        }
-        Back::MessagesFromChat => {
-            let anth = openai_to_anthropic_response(data, model);
-            let (raw_p, c) = adapters::usage_from_openai_response_body(data);
-            let (r, _) = cache_usage_from_openai(&data["usage"]);
-            (anth, (raw_p - r).max(0), c, r, 0)
-        }
-        Back::ResponsesFromChat => {
-            let resp = chat_resp_to_responses_resp(data, model, custom_tools);
-            let (raw_p, c) = adapters::usage_from_openai_response_body(data);
-            let (r, _) = cache_usage_from_openai(&data["usage"]);
-            (resp, (raw_p - r).max(0), c, r, 0)
-        }
-        Back::ResponsesFromMessages => {
-            let resp = anthropic_resp_to_responses_resp(data, model);
-            let (p, c, r, k) = anthropic_usage(data);
-            (resp, p, c, r, k)
+        let raw = llmux_core::code_assist::unwrap_response(&data);
+        if raw.get("candidates").is_none() { return Err("Antigravity returned no candidates".into()); }
+        data = llmux_core::proxy::gemini_openai::gemini_to_chat(&raw, model);
+    }
+    if let Some(reason) = upstream_responses_failure(back, target, &data) {
+        tracing::warn!("🔀 {} 回了 HTTP 200 但响应体是失败：[{}]", account.alias, reason);
+        return Err(format!("Upstream reported a failed response: {reason}"));
+    }
+    let reply = back_convert_non_streaming(back, data, model, custom_tools);
+    if matches!(back, Back::ResponsesFromChat) {
+        if let Some(reason) = llmux_core::proxy::responses::responses_failure(&reply.0) {
+            return Err(reason);
         }
     }
+    Ok(reply)
 }
 
-/// Extract (input, output, cache_read, cache_create) tokens from an Anthropic
-/// (Messages) usage object.
-fn anthropic_usage(data: &Value) -> (i64, i64, i64, i64) {
-    let usage = &data["usage"];
-    (
-        usage["input_tokens"].as_i64().unwrap_or(0),
-        usage["output_tokens"].as_i64().unwrap_or(0),
-        usage["cache_read_input_tokens"].as_i64().unwrap_or(0),
-        usage["cache_creation_input_tokens"].as_i64().unwrap_or(0),
-    )
+/// Read usage before conversion: client shapes may omit upstream cache fields.
+fn back_convert_non_streaming(back: Back, data: Value, model: &str, custom_tools: &HashSet<String>) -> (Value, i64, i64, i64, i64) {
+    let (p, c, r, k) = passthrough_usage(&data);
+    let payload = match back {
+        Back::Passthrough => data,
+        Back::ChatFromResponses => responses_to_chat(&data, model),
+        Back::ChatFromMessages => anthropic_to_openai_response(&data, model),
+        Back::MessagesFromResponses => responses_to_anthropic(&data, model),
+        Back::MessagesFromChat => openai_to_anthropic_response(&data, model),
+        Back::ResponsesFromChat => chat_resp_to_responses_resp(&data, model, custom_tools),
+        Back::ResponsesFromMessages => anthropic_resp_to_responses_resp(&data, model),
+    };
+    (payload, p, c, r, k)
 }
 
 /// Usage for same-protocol passthrough (no back-conversion): upstream `data`
@@ -2445,67 +2152,17 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             provider_request.effort.record_success();
             hit_index = Some(i); hit_account = Some(account.clone()); hit_trial = candidate_trial.take(); hit_stream_resp = stream_resp; hit_back = Some(back); hit_gemini = gemini_upstream_agg; hit_upstream_model = provider_request.upstream_model.clone(); hit_usage_override = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)); break;
         }
-        let body_bytes = match response.bytes().await {
-            Ok(b) => b,
-            Err(e) => { last_error = Some(format!("Failed to read response: {e}")); state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len); failed_candidates += 1; continue; }
-        };
-        // codex 原生非流式：后端回的不是标准 JSON 而是 SSE（`collect` 语义）。
-        let mut data: Value = match serde_json::from_slice(&body_bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                match coerce_nonstreaming_sse(&account, &body_bytes, &provider_request.body, &e).await {
-                    Ok(assembled) => assembled,
-                    Err(msg) => {
-                        last_error = Some(msg);
-                        state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                        failed_candidates += 1;
-                        continue;
-                    }
-                }
-            }
-        };
-        // Gemini Pro：先拆 Antigravity 的 `{response}` 外壳并转成 Chat，
-        // 后面的 (ingress, target) 回译矩阵照旧。
-        if gemini_upstream_agg {
-            if let Some(reason) = llmux_core::code_assist::failure_reason(&data) {
+        let (converted, pt, ct, cr, cc) = match nonstream_reply(response, &account, &provider_request.body,
+            back, target, gemini_upstream_agg, &cand.model, &custom_tools).await {
+            Ok(reply) => reply,
+            Err(reason) => {
                 state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                last_error = Some(format!("Antigravity upstream failed: {reason}"));
+                last_error = Some(reason);
                 last_status = Some(status.as_u16());
                 failed_candidates += 1;
                 continue;
             }
-            data = llmux_core::code_assist::unwrap_response(&data);
-            if data.get("candidates").is_none() {
-                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                last_error = Some("Antigravity returned no candidates".to_string());
-                failed_candidates += 1;
-                continue;
-            }
-            data = llmux_core::proxy::gemini_openai::gemini_to_chat(&data, &cand.model);
-        }
-        // 上游把失败报成 HTTP 200（codex 的 `server_is_overloaded` 就是这样）。
-        // 不拦住的话：转换器会吐出**空回复**、usage 记成 0/0 成功，聚合路由还会
-        // 给刚失败的候选记一次成功（2026-11-27 `gpt-6.2-astra` 实测 ~40%）。
-        if let Some(failure) = upstream_responses_failure(back, target, &data) {
-            tracing::warn!(
-                "🔀 [agg:{}] {} (id={}) 回了 HTTP {} 但响应体是失败：[{}] — 试下一个候选",
-                alias, account.alias, account.id, status.as_u16(), failure
-            );
-            state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-            last_error = Some(format!("Upstream reported a failed response: {failure}"));
-            last_status = Some(status.as_u16());
-            failed_candidates += 1;
-            continue;
-        }
-        let (converted, pt, ct, cr, cc) = back_convert_non_streaming(back, &data, &cand.model, &custom_tools);
-        if matches!(back, Back::ResponsesFromChat) {
-            if let Some(reason) = llmux_core::proxy::responses::responses_failure(&converted) {
-                last_error = Some(reason);
-                failed_candidates += 1;
-                state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
-                continue;
-            }
-        }
+        };
         let latency_ms = start.elapsed().as_millis() as i64;
         if adaptive_enabled {
             let now = Instant::now();
@@ -4461,6 +4118,17 @@ async fn gemini_pro_chat_streaming(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nonstream_usage_tracks_upstream_not_client_protocol() {
+        use super::{Back, back_convert_non_streaming};
+        let responses = serde_json::json!({"output":[], "usage":{"input_tokens":100,"output_tokens":3,"input_tokens_details":{"cached_tokens":70}}});
+        let messages = serde_json::json!({"content":[],"usage":{"input_tokens":30,"output_tokens":3,"cache_read_input_tokens":70,"cache_creation_input_tokens":9}});
+        for (back, data, created) in [(Back::MessagesFromResponses, responses, 0), (Back::ChatFromMessages, messages, 9)] {
+            let (_, p,c,r,k) = back_convert_non_streaming(back, data, "test", &Default::default());
+            assert_eq!((p,c,r,k), (30,3,70,created), "{back:?}");
+        }
+    }
+
     use super::{observe_and_should_forward, responses_body_shape, should_forward_event, stream_usage_tokens, StreamAccounting};
     use serde_json::{json, Value};
 
