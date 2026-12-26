@@ -13,3 +13,19 @@ test('endpoint payload retains configured URLs but never submits a manual protoc
       responses_endpoint: null, messages_endpoint: null });
   }
 });
+
+test('create and edit share endpoint rules but omit blank edit credentials', async () => {
+  const { accountPayload } = await import('../src/lib/account-endpoints.ts');
+  const form = { alias: 'demo', category: 'custom', chat_endpoint: ' url ', responses_endpoint: '',
+    messages_endpoint: '', balance_provider: 'newapi', balance_auth: '', api_key: '' };
+  const edit = accountPayload(form, enabled, 'edit');
+  assert.equal(edit.chat_endpoint, 'url');
+  assert.ok(!('api_key' in edit) && !('balance_auth' in edit));
+  assert.equal(accountPayload(form, enabled, 'create').balance_auth, '');
+  const changed = { ...form, category: 'codex', api_key: 'unused', balance_auth: 'entered' };
+  const fixed = accountPayload(changed, enabled, 'edit');
+  assert.equal(fixed.chat_endpoint, null);
+  assert.ok(!('api_key' in fixed));
+  assert.equal(fixed.balance_auth, 'entered');
+  assert.ok(!('balance_auth' in accountPayload({ ...changed, balance_provider: 'none' }, enabled, 'edit')));
+});

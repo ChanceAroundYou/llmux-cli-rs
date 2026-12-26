@@ -555,8 +555,7 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
       mode = 'direct';
       path.push(name || '?', emissionProvider ? `[${emissionProvider}] ${draft.target}` : draft.target);
       summary = path.join(' → ');
-      const effectiveMode = 'automatic';
-      rows.push({ key: 'effective-mode', label: t('effectiveMode', { mode: effectiveMode }), status: 'info' });
+      rows.push({ key: 'effective-mode', label: t('effectiveMode'), status: 'info' });
 
       // The provider's model catalogue is only authoritative when models are loaded.
       if (models.length > 0) {
@@ -667,7 +666,7 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
     });
     rows.push({
       key: 'agg-mode',
-      label: t('effectiveMode', { mode: 'automatic' }),
+      label: t('effectiveMode'),
       status: 'info',
     });
   }

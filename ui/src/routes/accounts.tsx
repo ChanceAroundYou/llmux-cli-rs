@@ -37,7 +37,7 @@ import { cn } from '../lib/utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { StatusDot } from '@/components/shared/StatusDot';
-import { PROTOCOLS, type Protocol, endpointPayload } from '../lib/account-endpoints';
+import { PROTOCOLS, type Protocol, accountPayload, fixedEndpointCategory, type FixedCategory, COOKIE_KINDS } from '../lib/account-endpoints';
 type AccountCategory = 'custom' | 'codex' | 'zen' | 'gemini-pro';
 const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini-pro'];
 
@@ -48,16 +48,6 @@ const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini
 // zen 是普通账户同形，地址账户自配（spec §7），不进这套。
 const CODEX_FIXED_ENDPOINT = 'https://chatgpt.com/backend-api/codex';
 const GEMINI_PRO_FIXED_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1internal';
-type FixedCategory = 'codex' | 'gemini-pro';
-
-/// 该类别是否属于「上游地址由代码钉死」。是则返回它的类别键（用于展示哪几个
-/// 协议 / 哪个地址），否则 null。
-const fixedEndpointCategory = (category: string): FixedCategory | null =>
-  category === 'codex' || category === 'gemini-pro' ? (category as FixedCategory) : null;
-
-// 需要网页登录凭据（Cookie/Token）而非 API Key 的余额查询类型。
-const COOKIE_KINDS = ['copilot', 'commandcode', 'opencode', 'opencode-go', 'opencode-zen', 'deepseek', 'chatgpt', 'openai', 'bailian', 'newapi'];
-
 // 各类型的凭据获取教程（小叹号展开）——精确到 Cookie 名。
 const BALANCE_AUTH_HELP: Record<string, string[]> = {
   copilot: [
@@ -598,13 +588,8 @@ export default function Accounts() {
     setValidationError(null);
     try {
       const created = await addAccount({
-        alias: formData.alias,
+        ...accountPayload(formData, formEnabled, 'create'),
         provider_id: 'custom',
-        category: formData.category,
-        ...(form.fixed ? {} : { api_key: formData.api_key }),
-        ...endpointPayload(formData, formEnabled),
-        balance_provider: formData.balance_provider,
-        balance_auth: COOKIE_KINDS.includes(formData.balance_provider) ? formData.balance_auth : '',
         openai_compatible: 0,
       });
       setIsModalOpen(false);
@@ -660,18 +645,11 @@ export default function Accounts() {
     setIsValidating(true);
     setValidationError(null);
     try {
-      const payload: any = {
-        alias: editData.alias,
+      await updateAccount(editingAccount.id, {
+        ...accountPayload(editData, editEnabled, 'edit'),
         provider_id: editingAccount.provider_id,
-        category: editData.category,
         notes: editData.notes,
-        ...endpointPayload(editData, editEnabled),
-        balance_provider: editData.balance_provider,
-      };
-      // 凭据只在填入且类型匹配时提交；留空 = 不修改已有值。
-      if (editData.balance_auth && COOKIE_KINDS.includes(editData.balance_provider)) payload.balance_auth = editData.balance_auth;
-      if (editData.api_key && !edit.fixed) payload.api_key = editData.api_key;
-      await updateAccount(editingAccount.id, payload);
+      });
       // 余额配置可能变了：清掉旧的"不支持"标记与旧结果，让刷新按钮重新出现
       const updatedId = editingAccount.id;
       setUnsupportedBalances(prev => { const n = new Set(prev); n.delete(updatedId); return n; });
