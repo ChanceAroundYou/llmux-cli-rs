@@ -458,7 +458,7 @@ fn oc_subscription_json_direct_shape() {
     // CodexBar's primary shape: rollingUsage + weeklyUsage with percent + resetInSec.
     let text = r#"{"usage":{"rollingUsage":{"usagePercent":42.5,"resetInSec":3600},"weeklyUsage":{"usagePercent":10,"resetInSec":86400}}}"#;
     let v = oc_parse_subscription(text).expect("parses");
-    assert_eq!(v["summary"], "滚动 42% · 每周 10%"); // {:.0} rounds half-to-even
+    assert_eq!(v["summary"], "滚动已用 42% · 本周已用 10%"); // {:.0} rounds half-to-even
     let windows = v["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 2);
     assert_eq!(windows[0]["percent"], 42.5);
@@ -482,7 +482,7 @@ fn oc_subscription_loose_text_scan_fallback() {
         r#"$R[1]={rollingUsage:{usagePercent:55.5,resetInSec:120},weeklyUsage:{usagePercent:20,resetInSec:7200}};"#;
     let v = oc_parse_subscription(text).expect("loose scan parses");
     assert!(
-        v["summary"].as_str().unwrap().contains("滚动 56%"),
+        v["summary"].as_str().unwrap().contains("滚动已用 56%"),
         "summary: {:?}",
         v["summary"]
     );
@@ -495,6 +495,33 @@ fn oc_subscription_returns_none_when_no_windows() {
 }
 
 // ─── OpenCode Go (goat) 三窗口解析 ────────────────────────────────────────────
+
+#[test]
+fn subscription_labels_distinguish_usage_from_remaining() {
+    let v = llmux_core::balance::api123_result(&serde_json::json!({
+        "subscription":{"weekly_limit_usd":100,"weekly_usage_usd":20}
+    }));
+    assert_eq!(v["summary"], "本周 80%");
+    assert_eq!(v["windows"][0]["label"], "本周");
+    let v = oc_parse_subscription(r#"{"rolling":{"usagePercent":20},"weekly":{"usagePercent":30}}"#).unwrap();
+    assert_eq!(v["windows"][0]["label"], "滚动已用");
+    assert_eq!(v["windows"][1]["label"], "本周已用");
+}
+
+#[test]
+fn oc_goat_partial_periods_keep_explicit_names() {
+    for (text, summary) in [
+        (r#"{"usage":{"monthly":{"usagePercent":1}}}"#, "本月 99%"),
+        (r#"{"weekly":{"usagePercent":20},"monthly":{"usagePercent":30}}"#, "本周 80% · 本月 70%"),
+        (r#"{"usage":{"rolling":{"usagePercent":20},"monthly":{"usagePercent":30}}}"#, "5小时 80% · 本月 70%"),
+        ("rollingUsage:{usagePercent:20}", "5小时 80%"),
+        ("monthlyUsage:{usagePercent:20}", "本月 80%"),
+    ] {
+        let v = oc_parse_subscription_goat(text).expect(text);
+        assert_eq!(v["summary"], summary, "{text}");
+        assert_eq!(v["provider"], "opencode-go");
+    }
+}
 
 #[test]
 fn oc_goat_three_windows_with_reset_time() {
@@ -610,7 +637,7 @@ fn oc_subscription_non_goat_unchanged() {
     let text = r#"{"usage":{"rollingUsage":{"usagePercent":42,"resetInSec":3600},
         "weeklyUsage":{"usagePercent":10,"resetInSec":86400},"renewAt":"2026-09-21T08:04:27Z"}}"#;
     let v = oc_parse_subscription(text).expect("parses");
-    assert_eq!(v["summary"], "滚动 42% · 每周 10%");
+    assert_eq!(v["summary"], "滚动已用 42% · 本周已用 10%");
     assert_eq!(v["windows"].as_array().unwrap()[0]["percent"], 42.0);
     assert_eq!(v["detail"], "续期于 09月21日 16:04");
 }

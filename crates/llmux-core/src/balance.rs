@@ -356,16 +356,22 @@ mod tests {
         assert_eq!(out["summary"], "Gemini Models · 5小时 0%");
         let windows = out["windows"].as_array().unwrap();
         assert_eq!(windows.len(), 4);
-        assert_eq!(windows[0]["label"], "Gemini Models · 每周");
+        assert_eq!(windows[0]["label"], "Gemini Models · 本周");
         assert_eq!(windows[0]["percent"], 73.3);
         assert!(windows[0]["resets_at"].as_u64().unwrap() > 0);
         assert_eq!(windows[1]["exceeded"], true);
-        assert_eq!(windows[2]["label"], "Claude and GPT models · 每周");
+        assert_eq!(windows[2]["label"], "Claude and GPT models · 本周");
         assert_eq!(windows[2]["percent"], 100.0);
         assert!(windows[2].get("resets_at").is_none());
         let rows = out["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["value"], "每周 73.3% · 5小时 0%");
+        assert_eq!(rows[0]["value"], "本周 73.3% · 5小时 0%");
+    }
+
+    #[test]
+    fn antigravity_unknown_period_is_not_five_hours() {
+        let bucket = serde_json::json!({"window":"15h", "displayName":"15小时"});
+        assert_eq!(super::antigravity_window_label(&bucket), "15小时");
     }
 
     #[test]
@@ -506,8 +512,8 @@ fn antigravity_window_label(bucket: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("");
     if window.contains("week") || display.to_lowercase().contains("week") {
-        "每周".to_string()
-    } else if window.contains("5") || display.to_lowercase().contains("five") {
+        "本周".to_string()
+    } else if matches!(window.as_str(), "5h" | "5_hour" | "five_hour") || display.to_lowercase().starts_with("five hour") {
         "5小时".to_string()
     } else if !display.is_empty() {
         display.to_string()
@@ -572,7 +578,7 @@ fn parse_antigravity_quota(v: &Value) -> Result<Value> {
     Ok(ok_result(
         BalanceKind::Antigravity.as_str(),
         summary,
-        "模型组共享每周 / 5 小时额度".to_string(),
+        "模型组共享额度".to_string(),
         Value::Array(windows),
         Value::Array(rows),
     ))
@@ -1028,7 +1034,7 @@ pub fn api123_result(v: &Value) -> Value {
             let reset_ms = weekly_start_ms
                 .map(|ms| ms + 7 * 24 * 3600 * 1000);
             wins.push(Win {
-                label: "每周",
+                label: "本周",
                 remaining,
                 reset_ms,
                 exceeded,
@@ -1037,7 +1043,7 @@ pub fn api123_result(v: &Value) -> Value {
     }
     wins.sort_by_key(|w| match w.label {
         "每日" => 0,
-        "每周" => 1,
+        "本周" => 1,
         _ => 2,
     });
 
@@ -1755,7 +1761,7 @@ pub fn commandcode_result(
     } else if let Some(s) = expiry_raw {
         (format!("过期于 {s}"), None)
     } else {
-        ("Goat".to_string(), None)
+        ("CommandCode 订阅用量".to_string(), None)
     };
 
     // B: 折叠态隐藏时间 — summary 仅保留百分比，不拼「| 时间」（时间仅展开态按窗口独立展示）
@@ -2151,27 +2157,11 @@ fn oc_parse_subscription_inner(text: &str, goat: bool) -> Option<Value> {
         let mut monthly = None;
         oc_find_windows(&v, &mut rolling, &mut weekly, &mut monthly, 0, !goat);
         let renewal_ms = oc_find_renewal_ms(&v);
-        if goat && rolling.is_none() {
-            let single = v.get("usage").and_then(|usage| usage.as_object().and_then(|map| {
-                map.iter().find_map(|(key, value)| {
-                    let key = key.to_lowercase();
-                    let label = if key.contains("rolling") || key.contains("hour") || key.contains("5h") {
-                        "5小时"
-                    } else if key.contains("weekly") || key.contains("week") {
-                        "本周"
-                    } else {
-                        return None;
-                    };
-                    oc_parse_window(value, false).map(|window| (window, label))
-                })
-            }).or_else(|| oc_parse_window(usage, false).map(|window| (window, "本周"))))
-                .or_else(|| weekly.clone().map(|window| (window, "本周")));
-            if let Some((window, label)) = single {
-                return Some(oc_build_goat_single_window_value(window, label, renewal_ms));
-            }
+        if goat && rolling.is_none() && weekly.is_none() && monthly.is_none() {
+            weekly = v.get("usage").and_then(|u| oc_parse_window(u, false));
         }
-        if let (Some(r), Some(w)) = (rolling, weekly) {
-            return Some(oc_build_windows_value(goat, r, w, monthly, renewal_ms));
+        if goat || (rolling.is_some() && weekly.is_some()) {
+            return oc_build_windows_value(goat, rolling, weekly, monthly, renewal_ms);
         }
     }
 
@@ -2179,60 +2169,17 @@ fn oc_parse_subscription_inner(text: &str, goat: bool) -> Option<Value> {
     let rolling = oc_scan_window_full(text, "rollingUsage").or_else(|| oc_scan_window_full(text, "rolling"));
     let weekly = oc_scan_window_full(text, "weeklyUsage").or_else(|| oc_scan_window_full(text, "weekly"));
     let monthly = oc_scan_window_full(text, "monthlyUsage").or_else(|| oc_scan_window_full(text, "monthly"));
-    if goat && rolling.is_none() {
-        let loose_single = if text.contains("weekly") || text.contains("week") {
-            weekly.clone().or_else(|| oc_scan_window_full(text, "usage"))
-                .map(|window| (window, "本周"))
-        } else if text.contains("rolling") || text.contains("5h") || text.contains("hour") {
-            rolling.clone().or_else(|| oc_scan_window_full(text, "usage"))
-                .map(|window| (window, "5小时"))
-        } else {
-            oc_scan_window_full(text, "usage").map(|window| (window, "本周"))
-        };
-        if let Some((window, label)) = loose_single {
-            return Some(oc_build_goat_single_window_value(window, label, oc_scan_renewal_ms(text)));
-        }
-    }
-    if let (Some(r), Some(w)) = (rolling, weekly) {
-        return Some(oc_build_windows_value(goat, r, w, monthly, oc_scan_renewal_ms(text)));
-    }
-    None
+    oc_build_windows_value(goat, rolling, weekly, monthly, oc_scan_renewal_ms(text))
 }
 
-/// Build a single Go usage window without inventing a 5-hour limit.
-fn oc_build_goat_single_window_value(window: Value, label: &str, renewal_ms: Option<u64>) -> Value {
-    let raw = window["percent"].as_f64().unwrap_or(0.0);
-    let pct = (100.0 - raw).clamp(0.0, 100.0);
-    let now_ms = now_ms_u64() as u64;
-    let resets_at = window
-        .get("resets_at")
-        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
-        .filter(|v| *v > 0)
-        .or_else(|| window.get("resets_in_sec").and_then(Value::as_u64).filter(|s| *s > 0).map(|s| now_ms + s * 1000));
-    let mut item = json!({"label": label, "percent": pct});
-    if let Some(ms) = resets_at { item["resets_at"] = json!(ms); }
-    if pct <= 0.5 { item["exceeded"] = json!(true); }
-    let detail = if item["exceeded"].as_bool() == Some(true) {
-        item["resets_at"].as_u64().map(|ms| format!("重置于 {}", format_abs_ms(ms))).unwrap_or_else(|| "有窗口已耗尽".to_string())
-    } else {
-        renewal_ms.map(|ms| format!("过期于 {}", format_abs_ms(ms))).unwrap_or_else(|| "Go 订阅用量".to_string())
-    };
-    let summary = format!("{} {:.0}%", label, pct);
-    ok_result("opencode-go", summary, detail, json!([item]), json!([]))
-}
-
-/// Build the normalized result from parsed windows.
-///
-/// Go 模式（go）：3 窗口显示剩余%（100 - used），标签 5小时/本月/本周；有窗口耗尽时
-/// 摘要带「重置于 <max reset>」，无耗尽带「过期于 <renewAt>」（订阅续期），与 CommandCode 同口径。
-/// 非 goat（opencode）：保持 CodexBar 原样（滚动/每周 used%），仅把订阅续期时间并入 detail。
+/// Go 按实际存在的周期显示剩余；普通 OpenCode 保持双窗口已用比例。
 fn oc_build_windows_value(
     goat: bool,
-    rolling: Value,
-    weekly: Value,
+    rolling: Option<Value>,
+    weekly: Option<Value>,
     monthly: Option<Value>,
     renewal_ms: Option<u64>,
-) -> Value {
+) -> Option<Value> {
     let now_ms = now_ms_u64() as u64;
     if goat {
         let mk = |obj: &Value, label: &str| -> Value {
@@ -2255,10 +2202,11 @@ fn oc_build_windows_value(
             if pct <= 0.5 { j["exceeded"] = json!(true); }
             j
         };
-        let mut wins = vec![mk(&rolling, "5小时"), mk(&weekly, "本周")];
-        if let Some(m) = monthly { wins.push(mk(&m, "本月")); }
-        // D: strict order 5小时 → 本周 → 本月
-        wins.sort_by_key(|w| match w["label"].as_str().unwrap_or("") { "5小时" => 0, "本周" => 1, "本月" => 2, _ => 3 });
+        let mut wins = Vec::new();
+        for (window, label) in [(rolling, "5小时"), (weekly, "本周"), (monthly, "本月")] {
+            if let Some(w) = window { wins.push(mk(&w, label)); }
+        }
+        if wins.is_empty() { return None; }
         let win_json = json!(wins);
 
         // 过期/重置二选一：有耗尽 → 取耗尽窗口中最晚的 reset；无耗尽 → 订阅续期时间
@@ -2292,8 +2240,9 @@ fn oc_build_windows_value(
             .join(" · ");
         let summary = parts;
         let _ = time; // detail still carries the resets/expiry sentence for fallback; time not appended to summary
-        ok_result("opencode", summary, detail, win_json, json!([]))
+        Some(ok_result("opencode-go", summary, detail, win_json, json!([])))
     } else {
+        let (rolling, weekly) = (rolling?, weekly?);
         // 非 goat 订阅同样只在有真实时间时才带 resets_at，避免全部等于查询时刻
         let mk = |obj: &Value, label: &str| -> Value {
             let resets_at_opt = obj
@@ -2316,13 +2265,13 @@ fn oc_build_windows_value(
             Some(ms) => format!("续期于 {}", format_abs_ms(ms)),
             None => "订阅用量".to_string(),
         };
-        ok_result(
+        Some(ok_result(
             "opencode",
-            format!("滚动 {:.0}% · 每周 {:.0}%", r_pct, w_pct),
+            format!("滚动已用 {:.0}% · 本周已用 {:.0}%", r_pct, w_pct),
             detail,
-            json!([mk(&rolling, "滚动窗口"), mk(&weekly, "每周窗口")]),
+            json!([mk(&rolling, "滚动已用"), mk(&weekly, "本周已用")]),
             json!([]),
-        )
+        ))
     }
 }
 
@@ -2337,7 +2286,7 @@ fn oc_find_windows(
     depth: usize,
     scale_fractions: bool,
 ) {
-    if depth > 6 {
+    if depth > 6 || rolling.is_some() || weekly.is_some() || monthly.is_some() {
         return;
     }
     match v {
@@ -2356,22 +2305,22 @@ fn oc_find_windows(
                     m_here = Some(val);
                 }
             }
-            if let (Some(r), Some(w)) = (r_here, w_here) {
-                if let (Some(rp), Some(wp)) = (oc_parse_window(r, scale_fractions), oc_parse_window(w, scale_fractions)) {
-                    if rolling.is_none() {
-                        *rolling = Some(rp);
-                        *weekly = Some(wp);
-                        if monthly.is_none() {
-                            if let Some(m) = m_here {
-                                if let Some(mp) = oc_parse_window(m, scale_fractions) {
-                                    *monthly = Some(mp);
-                                }
-                            }
-                        }
-                    }
+            if !scale_fractions {
+                // 只取同一对象中的周期，不把不同订阅的配额拼在一起。
+                let r = r_here.and_then(|w| oc_parse_window(w, false));
+                let w = w_here.and_then(|w| oc_parse_window(w, false));
+                let m = m_here.and_then(|w| oc_parse_window(w, false));
+                if r.is_some() || w.is_some() || m.is_some() {
+                    (*rolling, *weekly, *monthly) = (r, w, m);
+                    return;
+                }
+            } else if let (Some(r), Some(w)) = (r_here, w_here) {
+                if let (Some(rp), Some(wp)) = (oc_parse_window(r, true), oc_parse_window(w, true)) {
+                    *rolling = Some(rp);
+                    *weekly = Some(wp);
+                    return;
                 }
             }
-            // 即使本层已找到 rolling/weekly，仍需深入子树找缺失的 monthly（可能不在同一对象）
             for val in map.values() {
                 oc_find_windows(val, rolling, weekly, monthly, depth + 1, scale_fractions);
                 if rolling.is_some() && weekly.is_some() && monthly.is_some() {
