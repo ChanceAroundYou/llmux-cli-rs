@@ -121,8 +121,8 @@ async fn load_cooling(
 
 fn availability_for(
     candidate: &AggregateCandidate,
-    ingress: Protocol,
-    mode: DownstreamMode,
+    _ingress: Protocol,
+    _mode: DownstreamMode,
     accounts: &HashMap<i64, AccountProtocolRow>,
     cooling: &HashMap<i64, HashSet<String>>,
 ) -> CandidateAvailability {
@@ -153,8 +153,8 @@ fn availability_for(
             {
                 return false;
             }
-            let target = protocol::target_protocol_profile(ingress, mode, &profile);
-            protocol::supports_profile(&profile, target)
+            [Protocol::Chat, Protocol::Responses, Protocol::Messages]
+                .into_iter().any(|target| protocol::supports_profile(&profile, target))
         })
         .unwrap_or(false);
     let cooling_down = cooling
@@ -454,4 +454,27 @@ pub async fn evaluate_aggregate(
         circuit,
     };
     smart_registry.plan(input)
+}
+
+#[cfg(test)]
+mod automatic_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn availability_ignores_legacy_forced_protocol_but_respects_inactive_and_cooling() {
+        let candidate = AggregateCandidate { account_id: 7, model: "m".into(), upstream_api: Some("chat".into()), ..Default::default() };
+        let row = AccountProtocolRow {
+            id: 7, alias: "a".into(), category: "custom".into(), base_url: None,
+            anthropic_base_url: None, chat_endpoint: None,
+            responses_endpoint: Some("http://localhost/v1/responses".into()),
+            messages_endpoint: None, default_protocol: Some("chat".into()), is_active: 1,
+        };
+        let mut accounts = HashMap::from([(7, row)]);
+        let mut cooling = HashMap::new();
+        assert!(availability_for(&candidate, Protocol::Chat, DownstreamMode::Chat, &accounts, &cooling).protocol_ok);
+        cooling.insert(7, HashSet::from(["m".to_string()]));
+        assert!(availability_for(&candidate, Protocol::Chat, DownstreamMode::Chat, &accounts, &cooling).cooling_down);
+        accounts.get_mut(&7).unwrap().is_active = 0;
+        assert!(!availability_for(&candidate, Protocol::Chat, DownstreamMode::Chat, &accounts, &cooling).protocol_ok);
+    }
 }

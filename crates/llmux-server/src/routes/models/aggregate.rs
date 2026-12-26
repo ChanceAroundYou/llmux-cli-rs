@@ -110,7 +110,7 @@ pub async fn aggregate_alias_payloads(state: &AppState) -> anyhow::Result<Value>
             "missing_alias_sources": missing_alias_sources,
             "missing_aggregate_sources": missing_aggregate_sources,
             "interval_secs": row.interval_secs.unwrap_or(300),
-            "upstream_api": row.upstream_api.clone().unwrap_or_else(|| "chat".to_string()),
+            "upstream_api": "default",
             "first_byte_timeout_secs": row.first_byte_timeout_secs,
             "adaptive_split": row.adaptive_split.unwrap_or(0) != 0,
             "adaptive_max_spill_pct": row.adaptive_max_spill_pct.unwrap_or(100).clamp(0, 100),
@@ -358,7 +358,7 @@ pub async fn set_aggregate_alias(
             model,
             via_alias,
             via_aggregate,
-            upstream_api: item.get("upstream_api").and_then(Value::as_str).map(|s| s.to_string()),
+            upstream_api: Some("default".to_string()),
             first_byte_timeout_secs: item.get("first_byte_timeout_secs").and_then(Value::as_u64),
             stale_source: false,
             stale_via: None,
@@ -466,69 +466,7 @@ pub async fn set_aggregate_alias(
         },
     };
     let create = body.get("create").and_then(Value::as_bool).unwrap_or(false);
-    let upstream_api = llmux_core::protocol::DownstreamMode::from_str(body.get("upstream_api").and_then(Value::as_str).unwrap_or("default")).as_str().to_string();
-
-    // 候选自带的 `upstream_api` 与本聚合强制的 `upstream_api` 不一致 → **保存时 400**。
-    //
-    // 2026-11-07 改：此前只写 notes 警告 + 运行时跳过（与 2026-08「强制协议不在保存侧拒
-    // 绑定」那条决定一致）。改判的原因只有一条：候选来自**别名**时用户看不见底下的协议，
-    // 「保存成功、但这条候选永远走不通」不是配置而是坑，而 400 给的两条出路都在用户手里
-    // （换候选 / 改这个聚合强制的协议）。
-    //
-    // 运行时跳过**保留**（`dispatch_aggregate_*` 的 protocol::supports / endpoint 判定）：
-    // 改普通别名的协议会经 `resync_alias_candidates` 直接重展开进已存的聚合别名，
-    // 那条路不经过本路由，只能靠运行时兜住。
-    {
-        let mode = llmux_core::protocol::DownstreamMode::from_str(&upstream_api);
-        if mode != llmux_core::protocol::DownstreamMode::Default {
-            let conflicts: Vec<String> = parsed
-                .iter()
-                .filter_map(|c| {
-                    let cand_api = c.upstream_api.as_deref()?;
-                    let cand_mode = llmux_core::protocol::DownstreamMode::from_str(cand_api);
-                    if cand_mode == llmux_core::protocol::DownstreamMode::Default
-                        || cand_mode == mode
-                    {
-                        return None;
-                    }
-                    // 说清「哪一条、两边各强制什么」—— 前端要靠这个把警告落到具体行上。
-                    Some(match c.via_alias.as_deref() {
-                        Some(via) => format!(
-                            "candidate from alias '{via}' forces {}",
-                            cand_mode.as_str()
-                        ),
-                        None => format!(
-                            "candidate account {} model {} forces {}",
-                            c.account_id,
-                            c.model,
-                            cand_mode.as_str()
-                        ),
-                    })
-                })
-                .collect();
-            if !conflicts.is_empty() {
-                tracing::warn!(
-                    "🔀 拒绝保存聚合别名 {alias}：它强制 {}，但 {}",
-                    mode.as_str(),
-                    conflicts.join("; ")
-                );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": format!(
-                            "Invalid alias candidate: protocol conflict — this aggregate forces {}, but {}",
-                            mode.as_str(),
-                            conflicts.join("; ")
-                        ),
-                        "code": "candidate_protocol_conflict",
-                        "aggregate_upstream_api": mode.as_str(),
-                        "conflicts": conflicts,
-                    })),
-                )
-                    .into_response();
-            }
-        }
-    }
+    let upstream_api = "default".to_string();
 
     // Validate candidates JSON is parseable via shared parser
     let candidates_json = serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".to_string());

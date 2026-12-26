@@ -642,10 +642,7 @@ pub async fn create_account(
         return crate::error::simple_error("At least one endpoint is required", StatusCode::BAD_REQUEST);
     }
     if !enabled.contains(&default_protocol.as_str()) {
-        return crate::error::simple_error(
-            "default_protocol must be one of the enabled protocols",
-            StatusCode::BAD_REQUEST,
-        );
+        default_protocol = enabled[0].to_owned();
     }
     // Validate URLs are parseable
     for ep in [&chat_endpoint, &responses_endpoint, &messages_endpoint].iter().filter_map(|o| o.as_deref()) {
@@ -917,10 +914,8 @@ pub async fn update_account(
     // 0012: chat_endpoint is the single write channel; base_url mirrors it —
     // unless the client explicitly manages base_url (legacy compat keeps the
     // explicit value, e.g. clearing it while chat_endpoint stays).
-    if let Some(ep) = &chat_endpoint {
-        if !body.as_object().map(|m| m.contains_key("base_url")).unwrap_or(false) {
-            base_url = Some(ep.clone());
-        }
+    if has_chat_key && body.get("base_url").is_none() {
+        base_url = chat_endpoint.clone();
     }
     let mut responses_endpoint = if has_resp_key {
         body.get("responses_endpoint").and_then(parse_ep)
@@ -931,6 +926,11 @@ pub async fn update_account(
         body.get("messages_endpoint").and_then(parse_ep)
     } else {
         existing.messages_endpoint.clone()
+    };
+    let anthropic_base_url = if has_msg_key && messages_endpoint.is_none() && body.get("anthropic_base_url").is_none() {
+        None
+    } else {
+        anthropic_base_url
     };
     let mut default_protocol = if has_default_key {
         body.get("default_protocol").and_then(|v| v.as_str()).map(|s| s.trim().to_lowercase()).unwrap_or_else(|| "chat".to_string())
@@ -972,12 +972,7 @@ pub async fn update_account(
         }
     }
 
-    // Detect removed protocols for bulk alias fallback
-    let was_enabled = |opt: &Option<String>| opt.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
-    let mut removed: Vec<String> = Vec::new();
-    if was_enabled(&existing.chat_endpoint) && chat_endpoint.is_none() { removed.push("chat".to_string()); }
-    if was_enabled(&existing.responses_endpoint) && responses_endpoint.is_none() { removed.push("responses".to_string()); }
-    if was_enabled(&existing.messages_endpoint) && messages_endpoint.is_none() { removed.push("messages".to_string()); }
+
 
     // Handle API key: if a new one is provided, encrypt it; otherwise keep the old ciphertext.
     // Bun only re-validates when api_key !== "********" or base_url is present.
@@ -1079,33 +1074,11 @@ pub async fn update_account(
                     .execute(&state.pool)
                     .await;
             }
-            // Bulk fallback aliases that forced the removed protocol
-            let mut affected_ordinary: Vec<String> = Vec::new();
-            let mut affected_aggregate: Vec<String> = Vec::new();
-            for proto in &removed {
-                let rows = sqlx::query_scalar::<_, String>("SELECT alias FROM model_aliases WHERE upstream_api = ? AND (account_ids LIKE ? OR (account_ids IS NULL AND provider_id = (SELECT provider_id FROM accounts WHERE id = ?)))")
-                    .bind(proto).bind(format!("%{}%", id)).bind(id).fetch_all(&state.pool).await.unwrap_or_default();
-                affected_ordinary.extend(rows);
-                sqlx::query("UPDATE model_aliases SET upstream_api='default' WHERE upstream_api = ? AND (account_ids LIKE ? OR (account_ids IS NULL AND provider_id = (SELECT provider_id FROM accounts WHERE id = ?)))")
-                    .bind(proto).bind(format!("%{}%", id)).bind(id).execute(&state.pool).await.ok();
-                let agg_rows = sqlx::query_scalar::<_, String>("SELECT alias FROM aggregate_aliases WHERE upstream_api = ? AND EXISTS (SELECT 1 FROM json_each(candidates) WHERE json_extract(value,'$.account_id') = ?)")
-                    .bind(proto).bind(id).fetch_all(&state.pool).await.unwrap_or_default();
-                affected_aggregate.extend(agg_rows);
-                sqlx::query("UPDATE aggregate_aliases SET upstream_api='default' WHERE upstream_api = ? AND EXISTS (SELECT 1 FROM json_each(candidates) WHERE json_extract(value,'$.account_id') = ?)")
-                    .bind(proto).bind(id).execute(&state.pool).await.ok();
-            }
-            // Mode changed in DB — bust the hot resolution cache so the new
-            // default/chat/responses/messages semantics apply immediately.
-            for a in &affected_ordinary { state.invalidate_model_cache(a); }
-            for a in &affected_aggregate { state.invalidate_aggregate_cache(a); }
             // Account edits can change protocol availability and routing input
             // for every bound route; drop all cached smart decisions.
+            llmux_core::protocol::invalidate_account(id);
             llmux_core::smart_route::invalidate_all();
-            if !affected_ordinary.is_empty() || !affected_aggregate.is_empty() {
-                Json(json!({ "success": true, "message": "Account updated successfully", "affectedAliases": { "ordinary": affected_ordinary, "aggregate": affected_aggregate }, "newDefaultProtocol": default_protocol })).into_response()
-            } else {
-                Json(json!({ "success": true, "message": "Account updated successfully" })).into_response()
-            }
+            Json(json!({ "success": true, "message": "Account updated successfully" })).into_response()
         }
         Err(e) => crate::error::simple_error(
             format!("Failed to update account: {e}"),
@@ -1163,6 +1136,7 @@ pub async fn delete_account(
                     StatusCode::INTERNAL_SERVER_ERROR,
                 );
             }
+            llmux_core::protocol::invalidate_account(id);
             llmux_core::smart_route::invalidate_all();
             Json(json!({
                 "success": true,

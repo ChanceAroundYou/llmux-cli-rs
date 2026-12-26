@@ -68,7 +68,10 @@ pub struct AggregateAliasRow {
 }
 
 pub fn parse_candidates(raw: &str) -> anyhow::Result<Vec<AggregateCandidate>> {
-    let v: Vec<AggregateCandidate> = serde_json::from_str(raw)?;
+    let mut v: Vec<AggregateCandidate> = serde_json::from_str(raw)?;
+    for candidate in &mut v {
+        candidate.upstream_api = Some("default".to_string());
+    }
     if v.is_empty() {
         anyhow::bail!("candidates must not be empty");
     }
@@ -280,7 +283,7 @@ pub async fn expand_alias_candidate(
             model: resolution.target_model.clone(),
             via_alias: Some(name.to_string()),
             via_aggregate: None,
-            upstream_api: Some(resolution.upstream_api.as_str().to_string()),
+            upstream_api: Some("default".to_string()),
             first_byte_timeout_secs: resolution.first_byte_timeout_secs,
             stale_source: false,
             stale_via: None,
@@ -326,16 +329,11 @@ pub async fn expand_aggregate_candidate(
     let mut candidates = parse_candidates(&row.candidates)?;
     let active = row.active_idx.unwrap_or(0).max(0) as usize % candidates.len();
     candidates.rotate_left(active);
-    let agg_mode =
-        crate::protocol::DownstreamMode::from_str(row.upstream_api.as_deref().unwrap_or("chat"));
     let agg_timeout = row
         .first_byte_timeout_secs
         .and_then(|v| u64::try_from(v).ok());
     for c in &mut candidates {
         c.via_aggregate = Some(name.to_string());
-        if agg_mode != crate::protocol::DownstreamMode::Default {
-            c.upstream_api = Some(agg_mode.as_str().to_string());
-        }
         if c.first_byte_timeout_secs.is_none() {
             c.first_byte_timeout_secs = agg_timeout;
         }
@@ -477,7 +475,7 @@ async fn resync_references(
         )
         .fetch_all(pool)
         .await?;
-        for (agg_alias, candidates_json, active_idx, locked, agg_api) in rows {
+        for (agg_alias, candidates_json, active_idx, locked, _agg_api) in rows {
             // 引用方不能是自己：保存 A 时只展开「别的聚合」对 A 的引用，A 自己的候选
             // 刚刚由保存路由写好，这里再刷一次会把用户这次提交覆盖成旧快照。
             // 已经在本轮刷过的也不再重写 —— 环 A↔B 的第二圈会拿刚刷出来的快照
@@ -523,24 +521,6 @@ async fn resync_references(
         }
         let (keep_active, keep_locked) =
             preserve_active_state(&candidates_json, active_idx, locked, &refreshed);
-        // 改这条别名的**协议**会把「候选强制 X、聚合强制 Y」直接写进已存的聚合别名 ——
-        // 保存路由的 400 拦不到这条路（这里不经过它），只能靠运行时跳过兜住。
-        // 不记一行日志，现场就只剩「为什么没走到这个候选」这种查不动的问题。
-        // 兜底值取 "chat"：库里 `upstream_api` 为 NULL 的历史行按 chat 强制（与
-        // `resolve_aggregate` 的 `unwrap_or("chat")` 同一口径），别在这儿给出不一致的判定。
-        let agg_mode = crate::protocol::DownstreamMode::from_str(agg_api.as_deref().unwrap_or("chat"));
-        if agg_mode != crate::protocol::DownstreamMode::Default {
-            for c in &refreshed {
-                let Some(api) = c.upstream_api.as_deref() else { continue };
-                let cand_mode = crate::protocol::DownstreamMode::from_str(api);
-                if cand_mode != crate::protocol::DownstreamMode::Default && cand_mode != agg_mode {
-                    tracing::warn!(
-                        "[agg:{agg_alias}] 候选 {}（{}）强制 {}，本聚合强制 {} —— 保存侧的 400 管不到这条路，运行时会跳过它；请到别名页重新保存这个聚合别名",
-                        c.account_id, c.model, cand_mode.as_str(), agg_mode.as_str()
-                    );
-                }
-            }
-        }
         let json = serde_json::to_string(&refreshed)?;
         sqlx::query(
             "UPDATE aggregate_aliases SET candidates = ?, active_idx = ?, locked = ?, updated_at = CURRENT_TIMESTAMP WHERE alias = ?",
@@ -1220,7 +1200,7 @@ pub async fn resolve_aggregate(
     } else {
         0
     };
-    let upstream_api = crate::upstream_api::UpstreamApi::from_str(row.upstream_api.as_deref().unwrap_or("chat"));
+    let upstream_api = crate::upstream_api::UpstreamApi::default();
     Ok(Some(AggregateResolution {
         alias: row.alias,
         candidates,

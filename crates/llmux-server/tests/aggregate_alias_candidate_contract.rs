@@ -801,40 +801,12 @@ async fn a_protocol_conflict_between_referenced_alias_and_aggregate_is_rejected_
         }),
     )
     .await;
-    assert_eq!(
-        st,
-        StatusCode::BAD_REQUEST,
-        "候选强制 chat、聚合强制 responses —— 保存就该拒，不该留下永远走不通的候选：{body:?}"
-    );
-    assert_eq!(
-        body["code"].as_str().unwrap_or_default(),
-        "candidate_protocol_conflict",
-        "前端要靠这个 code 定位到具体候选行：{body:?}"
-    );
-    let msg = body["error"].as_str().unwrap_or_default();
-    assert!(
-        msg.contains("d4proto") && msg.contains("chat") && msg.contains("responses"),
-        "要说清是哪条候选、两边各强制什么：{body:?}"
-    );
-
-    // 拒掉就是拒掉：库里不能有这条聚合别名。
-    let (st, body) = api(
-        &app,
-        &cookie,
-        Method::GET,
-        "/api/aggregate-aliases",
-        None,
-    )
-    .await;
     assert_eq!(st, StatusCode::OK, "{body:?}");
-    assert!(
-        body.as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .all(|a| a["alias"].as_str() != Some("agg-proto")),
-        "400 之后不该留下半成品聚合别名：{body:?}"
-    );
+    let (st, body) = api(&app, &cookie, Method::GET, "/api/aggregate-aliases", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let row = body.as_array().unwrap().iter().find(|v| v["alias"] == "agg-proto").unwrap();
+    assert_eq!(row["upstream_api"], "default");
+    assert_eq!(row["candidates"][0]["upstream_api"], "default");
 }
 
 /// 冲突判据不挂在「有没有 via_alias」上：手工挑的一对候选显式带了 `upstream_api`
@@ -858,30 +830,12 @@ async fn a_hand_picked_candidate_with_conflicting_upstream_api_is_rejected_too()
         }),
     )
     .await;
-    assert_eq!(
-        st,
-        StatusCode::BAD_REQUEST,
-        "没有 via_alias 也照样是冲突：{body:?}"
-    );
-    assert_eq!(
-        body["code"].as_str().unwrap_or_default(),
-        "candidate_protocol_conflict",
-        "{body:?}"
-    );
-
-    // 同一对候选，不带 upstream_api（= 不强制）→ 正常保存（不强制就不是冲突）
-    let (st, body) = api_post(
-        &app,
-        &cookie,
-        "/api/aggregate-aliases",
-        json!({
-            "alias": "agg-hand-proto",
-            "candidates": [{"account_id": acct, "model": "m-hand"}],
-            "upstream_api": "responses",
-        }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "候选不强制协议时不该拦：{body:?}");
+    assert_eq!(st, StatusCode::OK, "{body:?}");
+    let (st, body) = api(&app, &cookie, Method::GET, "/api/aggregate-aliases", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let row = body.as_array().unwrap().iter().find(|v| v["alias"] == "agg-hand-proto").unwrap();
+    assert_eq!(row["upstream_api"], "default");
+    assert_eq!(row["candidates"][0]["upstream_api"], "default");
 }
 
 #[tokio::test]

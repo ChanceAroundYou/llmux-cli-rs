@@ -49,7 +49,7 @@ pub async fn get_models_summary(Extension(state): Extension<AppState>) -> Respon
 
 async fn fetch_aliases(state: &AppState) -> anyhow::Result<Value> {
     let rows = sqlx::query_as::<_, llmux_core::models::ModelAlias>(
-        "SELECT id, alias, target_model, provider_id, account_ids, preferred_account_id, upstream_api, first_byte_timeout_secs FROM model_aliases ORDER BY id",
+        "SELECT id, alias, target_model, provider_id, account_ids, preferred_account_id, 'default' AS upstream_api, first_byte_timeout_secs FROM model_aliases ORDER BY id",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -134,9 +134,7 @@ async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
                     traffic_at,
                 )
             };
-            let supported: Vec<String> = test
-                .map(|t| t.protocols().iter().map(|p| p.as_str().to_string()).collect())
-                .unwrap_or_default();
+            let (supported, unsupported, historical) = super::health::protocol_labels(account_id, &model, test);
             json!({
                 "account_id": r.try_get::<i64, _>("account_id").unwrap_or_default(),
                 "provider_id": r.try_get::<String, _>("provider_id").unwrap_or_default(),
@@ -150,6 +148,8 @@ async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
                 "account_name": r.try_get::<String, _>("account_name").unwrap_or_default(),
                 // 探测到的可用协议（角标用）；只回显事实，不参与路由。
                 "supported": supported,
+                "unsupported": unsupported,
+                "historical": historical,
                 // 连续失败暂停状态（方案 A），与 health 同形。
                 "suspension": suspensions.get(&(account_id, model.clone())).map(|s| json!({
                     "suspended": s.is_suspended(now_ms),

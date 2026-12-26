@@ -80,14 +80,14 @@ fn a_candidate_json_written_before_the_new_fields_still_parses() {
     assert_eq!(list[0].account_id, 5);
     assert_eq!(list[0].model, "deepseek-v4.1");
     assert_eq!(list[0].via_alias, None);
-    assert_eq!(list[0].upstream_api, None);
+    assert_eq!(list[0].upstream_api.as_deref(), Some("default"));
     assert_eq!(list[0].first_byte_timeout_secs, None);
     // stale_source 是运行时字段，绝不能因为解析而莫名变成 true
     assert!(!list[0].stale_source);
 
-    // 重新序列化时不把 null 写回去：与旧行逐字节同形
+    // 重写旧候选时显式记录自动协议，不写入其他空字段。
     let round = serde_json::to_string(&list).expect("serialize");
-    assert_eq!(round, r#"[{"account_id":5,"model":"deepseek-v4.1"}]"#);
+    assert_eq!(round, r#"[{"account_id":5,"model":"deepseek-v4.1","upstream_api":"default"}]"#);
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn candidate_parsing_rejects_every_shape_the_save_route_relies_on() {
     )
     .expect("valid candidate json must parse");
     assert_eq!(list[0].via_alias.as_deref(), Some("d4"));
-    assert_eq!(list[0].upstream_api.as_deref(), Some("responses"));
+    assert_eq!(list[0].upstream_api.as_deref(), Some("default"));
     assert_eq!(list[0].first_byte_timeout_secs, Some(90));
 }
 
@@ -278,7 +278,7 @@ async fn expansion_carries_the_source_alias_protocol_and_timeout_onto_every_cand
     let (cands, _) = expand_alias_candidate(&pool, "d4proto").await.expect("expand");
     // 「完整转发」的含义：协议与超时都要带过来，保存侧才拦得住协议冲突、
     // 运行时才有候选级超时可用（候选值优先于聚合值）。
-    assert!(cands.iter().all(|c| c.upstream_api.as_deref() == Some("responses")));
+    assert!(cands.iter().all(|c| c.upstream_api.as_deref() == Some("default")));
     assert!(cands.iter().all(|c| c.first_byte_timeout_secs == Some(90)));
 }
 
@@ -294,7 +294,7 @@ async fn expansion_resolves_an_alias_chain_down_to_a_concrete_model() {
     assert_eq!(cands.len(), 1);
     assert_eq!(cands[0].model, "real-model");
     // 链上每一跳的协议/超时按 dispatcher 的解析结果（末跳赢），来源名记的是**被引用的那条**
-    assert_eq!(cands[0].upstream_api.as_deref(), Some("responses"));
+    assert_eq!(cands[0].upstream_api.as_deref(), Some("default"));
     assert_eq!(cands[0].first_byte_timeout_secs, Some(75));
     assert_eq!(cands[0].via_alias.as_deref(), Some("d4chain"));
 }
@@ -461,7 +461,7 @@ async fn expanding_an_aggregate_propagates_its_forced_protocol_and_only_fills_mi
         .expect("expand");
     // 协议被强制成 responses 时必须落到候选上：否则引用方按自己的协议发，
     // 保存侧的「候选强制 X、本聚合强制 Y」检查也就拦不住。
-    assert!(expanded.iter().all(|c| c.upstream_api.as_deref() == Some("responses")));
+    assert!(expanded.iter().all(|c| c.upstream_api.as_deref() == Some("default")));
     assert_eq!(expanded[0].first_byte_timeout_secs, Some(120));
     assert_eq!(expanded[1].first_byte_timeout_secs, Some(45));
 }
