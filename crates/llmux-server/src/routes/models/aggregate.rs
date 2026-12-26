@@ -1000,10 +1000,25 @@ pub async fn delete_aggregate_alias(
 }
 
 pub async fn set_aggregate_active(
-    Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
+    Extension(state): Extension<AppState>, Path(id): Path<String>, Json(body): Json<Value>,
 ) -> Response {
+    update_position(state, id, Some(&body["active"]), None).await
+}
+
+/// Optional active selects and pins a candidate in one operation. Legacy lock-only requests remain valid.
+pub async fn set_aggregate_lock(
+    Extension(state): Extension<AppState>, Path(id): Path<String>, Json(body): Json<Value>,
+) -> Response {
+    let Some(locked) = body.get("locked").and_then(Value::as_bool) else {
+        return crate::error::simple_error("Missing required field: locked", StatusCode::BAD_REQUEST);
+    };
+    update_position(state, id, body.get("active"), Some(locked)).await
+}
+
+async fn update_position(state: AppState, id: String, active: Option<&Value>, locked: Option<bool>) -> Response {
+    // Serialize manual mutations through publication to the in-memory router.
+    static MANUAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = MANUAL.lock().await;
     let row = match sqlx::query_as::<_, AggregateAliasRow>(
         "SELECT id, alias, candidates, interval_secs, upstream_api, first_byte_timeout_secs, active_idx, locked, adaptive_split, adaptive_max_spill_pct, created_at, updated_at FROM aggregate_aliases WHERE id = ?",
     )
@@ -1023,61 +1038,32 @@ pub async fn set_aggregate_active(
     if len == 0 {
         return crate::error::simple_error("Aggregate alias has no candidates", StatusCode::BAD_REQUEST);
     }
-    let Some(active) = body.get("active").and_then(Value::as_i64) else {
-        return crate::error::simple_error("Missing required field: active", StatusCode::BAD_REQUEST);
+    let target = match active {
+        None => None,
+        Some(v) => match v.as_u64().filter(|&n| n < len as u64) {
+            Some(n) => Some(n as usize),
+            None => return crate::error::simple_error(format!("active must be 0..{}", len - 1), StatusCode::BAD_REQUEST),
+        },
     };
-    if active < 0 || (active as usize) >= len {
-        return crate::error::simple_error(format!("active must be 0..{}", len - 1), StatusCode::BAD_REQUEST);
-    }
-    let target = active as usize;
-    let alias = row.alias.clone();
-    let changed = state.aggregate_router.lock().unwrap().set_active(&alias, target, len);
-    state.invalidate_aggregate_cache(&alias);
-    // C-A2：落库，否则重启回到 0。失败只打日志 —— 内存已切成功，
-    // 库写失败不能把一次成功的手动操作变成 500。（同一个 helper 也被请求侧
-    // 和探活侧的迁移用 —— 以前只有手动设置落库，自动迁移不落库，重启就丢。）
-    llmux_core::aggregate::persist_active(&state.pool, &alias, target).await;
-    if let Ok(mut cache) = state.models_cache.lock() {
-        *cache = None;
-    }
-    tracing::info!("🔀 [agg:{}] active switched -> {} (manual)", alias, target);
-    let _ = changed;
-    Json(json!({ "success": true, "active": target })).into_response()
-}
-
-/// C-B2/B3：锁定/解锁。锁定后该别名的后台探活跳过、请求侧三个 record_* no-op，
-/// 只剩手动 set_active 可用；解锁后探活保留择优（从当前 active 往上找）。
-pub async fn set_aggregate_lock(
-    Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let row = match sqlx::query_as::<_, AggregateAliasRow>(
-        "SELECT id, alias, candidates, interval_secs, upstream_api, first_byte_timeout_secs, active_idx, locked, adaptive_split, adaptive_max_spill_pct, created_at, updated_at FROM aggregate_aliases WHERE id = ?",
-    )
-    .bind(&id)
-    .fetch_optional(&state.pool)
-    .await
+    let saved = sqlx::query("UPDATE aggregate_aliases SET active_idx = COALESCE(?, active_idx),
+        locked = COALESCE(?, locked) WHERE id = ? AND alias = ? AND candidates = ? RETURNING active_idx, locked")
+        .bind(target.map(|v| v as i64)).bind(locked).bind(&id).bind(&row.alias).bind(&row.candidates)
+        .fetch_optional(&state.pool).await;
+    let (index, pinned) = match saved {
+        Ok(Some(saved)) => {
+            use sqlx::Row;
+            (saved.get::<i64,_>("active_idx") as usize, saved.get::<bool,_>("locked"))
+        }
+        Ok(None) => return crate::error::simple_error("Aggregate candidates changed", StatusCode::CONFLICT),
+        Err(e) => return crate::error::simple_error(format!("Failed to persist position: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    };
     {
-        Ok(Some(r)) => r,
-        Ok(None) => return crate::error::simple_error("Aggregate alias not found", StatusCode::NOT_FOUND),
-        Err(e) => return crate::error::simple_error(format!("Failed to lookup aggregate alias: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    let Some(locked) = body.get("locked").and_then(Value::as_bool) else {
-        return crate::error::simple_error("Missing required field: locked", StatusCode::BAD_REQUEST);
-    };
-    let len = serde_json::from_str::<Vec<Value>>(&row.candidates).map(|v| v.len()).unwrap_or(0).max(1);
-    if let Err(e) = sqlx::query("UPDATE aggregate_aliases SET locked = ? WHERE id = ?")
-        .bind(if locked { 1 } else { 0 })
-        .bind(&id)
-        .execute(&state.pool)
-        .await
-    {
-        return crate::error::simple_error(format!("Failed to persist lock: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
+        let mut router = state.aggregate_router.lock().unwrap();
+        router.set_active(&row.alias, index, len);
+        router.set_locked(&row.alias, pinned, len);
     }
-    // 先落库、后改内存：重启恢复以库为准，顺序反了会丢一次锁定。
-    state.aggregate_router.lock().unwrap().set_locked(&row.alias, locked, len);
     state.invalidate_aggregate_cache(&row.alias);
-    tracing::info!("🔒 [agg:{}] {} by user", row.alias, if locked { "locked" } else { "unlocked" });
-    Json(json!({ "success": true, "locked": locked })).into_response()
+    if let Ok(mut cache) = state.models_cache.lock() { *cache = None; }
+    tracing::info!("🔀 [agg:{}] manual active={} locked={}", row.alias, index, pinned);
+    Json(json!({ "success": true, "active": index, "locked": pinned })).into_response()
 }

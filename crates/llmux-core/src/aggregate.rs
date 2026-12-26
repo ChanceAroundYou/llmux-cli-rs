@@ -1072,7 +1072,7 @@ impl AggregateRouter {
 /// 丢掉、回到手动起点）。只在确认次数成立时调用，频率很低（回升 1 次 / 降级 3 次）。
 /// 写失败只打日志：内存已经切过去了，落库失败不能把一次成功的迁移变成错误。
 pub async fn persist_active(pool: &SqlitePool, alias: &str, idx: usize) {
-    if let Err(e) = sqlx::query("UPDATE aggregate_aliases SET active_idx = ? WHERE alias = ?")
+    if let Err(e) = sqlx::query("UPDATE aggregate_aliases SET active_idx = ? WHERE alias = ? AND locked = 0")
         .bind(idx as i64)
         .bind(alias)
         .execute(pool)

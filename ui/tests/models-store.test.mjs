@@ -118,3 +118,13 @@ test('a late SSE account update cannot undo a successful card toggle', async () 
   await store.getState().streamModels(false);
   assert.equal(store.getState().availableModels.find(m=>m.id==='m').disabled,false);
 });
+
+test('pinning a candidate sends a single mutation with its index', async () => {
+  const writes = [];
+  globalThis.fetch = async (path, init) => {
+    if (init?.method === 'POST') writes.push([path, JSON.parse(init.body)]);
+    return Response.json([]);
+  };
+  await store.getState().setAggregateLock(7, true, 0);
+  assert.deepEqual(writes, [['/api/aggregate-aliases/7/lock', { locked: true, active: 0 }]]);
+});

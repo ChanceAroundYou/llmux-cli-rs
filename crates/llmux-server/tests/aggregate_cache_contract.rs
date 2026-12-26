@@ -94,3 +94,26 @@ async fn a_lock_set_through_the_router_is_visible_on_the_cache_hit_path() {
         .expect("aggregate exists");
     assert!(second.locked, "缓存命中后 locked 也要跟内存路由走");
 }
+
+#[tokio::test]
+async fn lock_selects_target_and_blocks_late_probe_writes() {
+    use axum::{Extension, Json, extract::Path};
+    use llmux_server::routes::models::set_aggregate_lock;
+    use serde_json::json;
+    let state = llmux_server::test_state().await;
+    seed_aggregate(&state, "pin", 0).await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM aggregate_aliases WHERE alias='pin'")
+        .fetch_one(&state.pool).await.unwrap();
+    state.resolve_aggregate_cached("pin").await.unwrap();
+    let lock = |body| set_aggregate_lock(Extension(state.clone()), Path(id.to_string()), Json(body));
+    let saved = || sqlx::query_as::<_, (i64, bool)>("SELECT active_idx, locked FROM aggregate_aliases WHERE alias='pin'").fetch_one(&state.pool);
+    assert_eq!(lock(json!({"locked":true,"active":2})).await.status(), 400);
+    assert_eq!(saved().await.unwrap(), (0,false));
+    assert_eq!(lock(json!({"locked":true,"active":1})).await.status(), 200);
+    let live = state.resolve_aggregate_cached("pin").await.unwrap().unwrap();
+    assert_eq!((live.active,live.locked), (1,true));
+    llmux_core::aggregate::persist_active(&state.pool,"pin",0).await;
+    assert_eq!(saved().await.unwrap(), (1,true));
+    assert_eq!(lock(json!({"locked":false})).await.status(), 200);
+    assert_eq!(saved().await.unwrap(), (1,false));
+}

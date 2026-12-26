@@ -779,7 +779,7 @@ export default function Models() {
                               {/* per-model 互斥锁：锁定时仅被锁模型显示「解锁」，其余禁用 */}
                               <button
                                 disabled={isLocked && !lockedHere}
-                                onClick={(e) => { e.stopPropagation(); if (lockedHere) { setAggregateLock(agg.id, false).catch(()=>{}); } else { setAggregateActive(agg.id, idx).then(()=>setAggregateLock(agg.id, true)).catch(()=>{}); } }}
+                                onClick={(e) => { e.stopPropagation(); if (lockedHere) { setAggregateLock(agg.id, false).catch(()=>{}); } else { setAggregateLock(agg.id, true, idx).catch(()=>{}); } }}
                                 title={lockedHere ? "解锁" : "锁定到此模型"}
                                 className={cn("ml-1 shrink-0 text-[10px] px-1.5 py-0.5 rounded border transition-colors", lockedHere ? "bg-primary/10 text-primary border-primary/20" : isLocked ? "bg-muted/30 text-muted-foreground/40 cursor-not-allowed border-border" : "bg-muted/50 border-border hover:bg-primary/10 hover:text-primary")}
                               >{lockedHere ? "解锁" : "锁定"}</button>
