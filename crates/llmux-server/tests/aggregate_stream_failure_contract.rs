@@ -380,3 +380,91 @@ async fn downstream_cancellation_does_not_promote_or_penalize_candidate() {
         );
     }
 }
+
+/// Local resource/cancellation entry point: run with
+/// cargo test --frozen -p llmux-server --test aggregate_stream_failure_contract mixed_slow
+/// For peak RSS use /usr/bin/time -v on that command in an otherwise idle session.
+#[tokio::test]
+async fn mixed_slow_and_short_streams_release_cancelled_upstreams_without_replay() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::time::Duration;
+
+    for concurrency in [2usize, 8] {
+        let started = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route("/responses", axum::routing::post({
+            let started = started.clone();
+            let released = released.clone();
+            move |Json(body): Json<Value>| {
+                let started = started.clone();
+                let released = released.clone();
+                    async move {
+                    let slow = body.to_string().contains("slow-request");
+                    if slow || body.to_string().contains("short-request") {
+                        started.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
+                    tx.send(Ok(axum::body::Bytes::from_static(concat!(
+                        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+                    ).as_bytes()))).await.unwrap();
+                    tokio::spawn(async move {
+                        if slow {
+                            tx.closed().await;
+                            released.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            let _ = tx.send(Ok(axum::body::Bytes::from_static(concat!(
+                                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+                            ).as_bytes()))).await;
+                        }
+                    });
+                    axum::response::Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(ReceiverStream::new(rx))).unwrap().into_response()
+                }
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (app, _, _) = setup_aggregate(format!("http://{addr}")).await;
+        started.store(0, Ordering::SeqCst); // Exclude setup validation probes.
+        let mut slow_streams = Vec::new();
+        for _ in 0..concurrency {
+            let req = Request::builder().method(Method::POST).uri("/v1/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer sk-stream-test")
+                .body(Body::from(json!({"model": AGGREGATE_ALIAS, "max_tokens": 16, "stream": true,
+                    "messages": [{"role": "user", "content": "slow-request"}]}).to_string())).unwrap();
+            let response = llmux_server::test_request(app.clone(), req).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut stream = response.into_body().into_data_stream();
+            tokio::time::timeout(Duration::from_secs(5), stream.next()).await.unwrap().unwrap().unwrap();
+            slow_streams.push(stream);
+        }
+        let mut short = tokio::task::JoinSet::new();
+        for _ in 0..concurrency {
+            let app = app.clone();
+            short.spawn(async move {
+                let req = Request::builder().method(Method::POST).uri("/v1/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer sk-stream-test")
+                    .body(Body::from(json!({"model": AGGREGATE_ALIAS, "max_tokens": 16, "stream": true,
+                        "messages": [{"role": "user", "content": "short-request"}]}).to_string())).unwrap();
+                let response = llmux_server::test_request(app, req).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let raw = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let text = String::from_utf8(raw.to_vec()).unwrap();
+                assert!(text.contains("hello") && text.contains("message_stop"), "{text}");
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(result) = short.join_next().await { result.unwrap(); }
+        }).await.expect("short streams blocked by slow streams");
+        drop(slow_streams);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while released.load(Ordering::SeqCst) != concurrency { tokio::task::yield_now().await; }
+        }).await.expect("cancelled upstream streams not released");
+        assert_eq!(started.load(Ordering::SeqCst), 2 * concurrency, "candidate replay");
+        server.abort();
+    }
+}
