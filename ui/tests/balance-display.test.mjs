@@ -54,3 +54,14 @@ test('cache age and stale refresh failures are visible in expanded details', () 
   assert.match(html, /刷新失败，当前显示缓存/);
   assert.match(html, /12月26日/);
 });
+
+test('English cache and window labels preserve the provider detail', () => {
+  const balance = { ok: true, detail: '原始诊断', refresh_failed: true, cached_at: 1798290000000,
+    windows: ['reset', 'expiry'].map(time_kind => ({ label: time_kind, remaining_percent: 50,
+      resets_at: 1798290000000, time_kind })) };
+  const html = renderToStaticMarkup(React.createElement(BalanceDetails, { balance, language: 'en-US' }));
+  assert.match(html, /Refresh failed, showing cached data/);
+  assert.match(html, /Resets at \d{2}\/\d{2}/);
+  assert.match(html, /Expires at \d{2}\/\d{2}/);
+  assert.match(html, /原始诊断/);
+});

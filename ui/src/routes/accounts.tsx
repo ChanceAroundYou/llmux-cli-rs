@@ -248,7 +248,7 @@ function BalanceLine({ balance, loading, unsupported, onRefresh }: {
   onRefresh: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const hasData = !!balance;
   const showBtn = !unsupported;
   const windowGroups = useMemo(() => groupWindows(balance?.windows ?? []), [balance?.windows]);
@@ -324,7 +324,7 @@ function BalanceLine({ balance, loading, unsupported, onRefresh }: {
       </div>
       {open && hasData && balance!.ok && (
         <div className="border-t border-border/50 bg-background/60 px-2.5 py-2.5 space-y-2 animate-in fade-in slide-in-from-top-1 duration-200">
-          <BalanceDetails balance={balance!} />
+          <BalanceDetails balance={balance!} language={i18n.language} />
         </div>
       )}
     </div>

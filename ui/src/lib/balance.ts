@@ -89,7 +89,8 @@ export function parseBalanceResponse(payload: any): BalanceResult {
   } as BalanceResult;
 }
 
-export function windowTime(time: string, kind?: BalanceWindow['time_kind']) {
+export function windowTime(time: string, kind?: BalanceWindow['time_kind'], language = 'zh') {
+  if (time && language.startsWith('en')) return `${kind === 'expiry' ? 'Expires at' : 'Resets at'} ${time}`;
   return time ? `${kind === 'expiry' ? '过期于' : '重置于'} ${time}` : '—';
 }
 

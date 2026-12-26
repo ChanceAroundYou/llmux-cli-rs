@@ -1,16 +1,18 @@
 import { groupWindows, remainingPercent, windowTime, type BalanceResult } from '@/lib/balance';
 import { cn } from '@/lib/utils';
 
-function formatAbsMs(ms: number): string {
+function formatAbsMs(ms: number, english: boolean): string {
   const t = ms > 1e12 ? ms : ms * 1000;
   if (Number.isNaN(new Date(t).getTime())) return '';
   const cstMs = t + 8 * 3600 * 1000;
   const d = new Date(cstMs);
   const pad = (n: number) => String(n).padStart(2, '0');
+  if (english) return `${pad(d.getUTCMonth() + 1)}/${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC+8`;
   return `${pad(d.getUTCMonth() + 1)}月${pad(d.getUTCDate())}日 ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
-export function BalanceDetails({ balance }: { balance: BalanceResult }) {
+export function BalanceDetails({ balance, language = 'zh' }: { balance: BalanceResult; language?: string }) {
+  const english = language.startsWith('en');
   const groups = groupWindows(balance.windows ?? []);
   const rows = balance.rows ?? [];
 
@@ -24,12 +26,12 @@ export function BalanceDetails({ balance }: { balance: BalanceResult }) {
           <div className="space-y-2.5">
             {g.windows.map((w, wi) => {
               const pct = Math.round(remainingPercent(w));
-              const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
+              const timeStr = w.resets_at ? formatAbsMs(w.resets_at, english) : '';
               return (
                 <div key={`${w.label}-${wi}`} className="flex items-baseline justify-between gap-3 min-w-0">
                   <span className="text-xs font-semibold text-foreground whitespace-nowrap">{w.phase}</span>
                   <span className={cn('font-mono text-xs font-semibold tabular-nums shrink-0', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
-                  <span className="text-xs text-muted-foreground font-mono shrink-0">{windowTime(timeStr, w.time_kind)}</span>
+                  <span className="text-xs text-muted-foreground font-mono shrink-0">{windowTime(timeStr, w.time_kind, language)}</span>
                 </div>
               );
             })}
@@ -52,8 +54,10 @@ export function BalanceDetails({ balance }: { balance: BalanceResult }) {
 
       {(balance.stale || balance.refresh_failed || balance.cached_at != null) && (
         <div className="pt-2 border-t border-border/40 text-[10px] text-muted-foreground">
-          {balance.refresh_failed ? '刷新失败，当前显示缓存' : balance.stale ? '缓存数据' : '已缓存'}
-          {balance.cached_at != null && ` · ${formatAbsMs(balance.cached_at)}`}
+          {english
+            ? balance.refresh_failed ? 'Refresh failed, showing cached data' : balance.stale ? 'Stale data' : 'Cached'
+            : balance.refresh_failed ? '刷新失败，当前显示缓存' : balance.stale ? '缓存数据' : '已缓存'}
+          {balance.cached_at != null && ` · ${formatAbsMs(balance.cached_at, english)}`}
         </div>
       )}
     </div>
