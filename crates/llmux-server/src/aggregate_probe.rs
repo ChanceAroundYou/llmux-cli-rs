@@ -289,6 +289,13 @@ async fn run_probe_round(
     Ok(())
 }
 
+// Bound the number of simultaneous database lookups and upstream probes.
+// Completion order is immaterial: the round sorts alive/fresh indices below.
+async fn probe_batch<F: std::future::Future>(jobs: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(jobs).buffer_unordered(4).collect().await
+}
+
 async fn probe_round(
     alias: &str,
     candidates: &[AggregateCandidate],
@@ -299,7 +306,7 @@ async fn probe_round(
     trust_ms: i64,
     retired: &crate::routes::models::RetiredTargets,
 ) -> RoundOutcome {
-    // 全表并发评估（见 evaluation_range）：取活着的最小 index（优先级最高）。
+    // 全表限并发评估（见 evaluation_range）：取活着的最小 index（优先级最高）。
     let mut alive: Vec<usize> = Vec::new();
     // `fresh` = 本轮**真发了探活请求**并成功的候选。回升只认这份证据（见 Verdict）。
     let mut fresh: Vec<usize> = Vec::new();
@@ -314,18 +321,16 @@ async fn probe_round(
             deferred += 1;
             continue;
         }
-        let cand = candidates[idx].clone();
-        let pool = pool.clone();
-        let master_key = master_key.to_string();
+        let cand = &candidates[idx];
         // 比 active 更靠前的候选不接流量，只能靠探活判断 —— 它们必须每轮真探，
         // 否则回升会干等信任窗口（20 分钟）过期，比原来 3 轮还慢。
         let must_probe = idx < active;
         futs.push(async move {
-            let verdict = probe_candidate(&cand, mode, &pool, &master_key, trust_ms, must_probe).await;
+            let verdict = probe_candidate(cand, mode, pool, master_key, trust_ms, must_probe).await;
             (idx, verdict)
         });
     }
-    let results = futures_util::future::join_all(futs).await;
+    let results = probe_batch(futs).await;
     for (idx, verdict) in results {
         match verdict {
             Verdict::Alive => {
@@ -583,6 +588,26 @@ mod tests {
     use super::*;
     use llmux_core::aggregate::AggregateRouter;
     use llmux_core::probe::TrafficSignal;
+
+    #[tokio::test]
+    async fn probe_batch_bounds_concurrency_without_dropping_candidates() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let jobs = (0..32).map(|index| {
+            let (running, peak) = (&running, &peak);
+            async move {
+                peak.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                tokio::task::yield_now().await;
+                running.fetch_sub(1, SeqCst);
+                index
+            }
+        });
+        let mut results = probe_batch(jobs).await;
+        results.sort_unstable();
+        assert_eq!(results, (0..32).collect::<Vec<_>>());
+        assert_eq!(peak.load(SeqCst), 4);
+    }
 
     fn chat_mode() -> llmux_core::protocol::DownstreamMode {
         llmux_core::protocol::DownstreamMode::from_str("chat")

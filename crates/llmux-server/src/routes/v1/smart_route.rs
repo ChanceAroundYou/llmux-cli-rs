@@ -108,19 +108,23 @@ async fn load_accounts(
 async fn load_cooling(
     pool: &SqlitePool,
     now_ms: i64,
+    candidates: &[AggregateCandidate],
 ) -> Result<HashMap<i64, HashSet<String>>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT account_id, model FROM model_probe_suspensions \
-         WHERE traffic_suspended_until > ?",
-    )
-    .bind(now_ms)
-    .fetch_all(pool)
-    .await?;
     let mut out: HashMap<i64, HashSet<String>> = HashMap::new();
-    for row in rows {
-        let account_id: i64 = row.try_get("account_id")?;
-        let model: String = row.try_get("model")?;
-        out.entry(account_id).or_default().insert(model);
+    // Use the (account_id, model) primary key. Two binds per candidate plus the clock.
+    for chunk in candidates.chunks(400) {
+        let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT account_id, model FROM model_probe_suspensions WHERE traffic_suspended_until > "
+        );
+        qb.push_bind(now_ms).push(" AND (account_id, model) IN (VALUES ");
+        for (i, c) in chunk.iter().enumerate() {
+            if i != 0 { qb.push(","); }
+            qb.push("(").push_bind(c.account_id).push(",").push_bind(&c.model).push(")");
+        }
+        qb.push(")");
+        for row in qb.build().fetch_all(pool).await? {
+            out.entry(row.try_get("account_id")?).or_default().insert(row.try_get("model")?);
+        }
     }
     Ok(out)
 }
@@ -355,7 +359,7 @@ pub async fn evaluate_aggregate(
         let accounts = load_accounts(&state.pool, &unique_ids, Some(state)).await;
         let accounts_ok = accounts.is_ok();
         let accounts = accounts.unwrap_or_default();
-        let cooling = load_cooling(&state.pool, observed_at).await;
+        let cooling = load_cooling(&state.pool, observed_at, candidates).await;
         let cooling_ok = cooling.is_ok();
         let cooling = cooling.unwrap_or_default();
         if !accounts_ok || !cooling_ok {
@@ -475,6 +479,27 @@ pub async fn evaluate_aggregate(
 #[cfg(test)]
 mod automatic_protocol_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cooling_only_loads_requested_accounts_and_live_models() {
+        let state = crate::test_state().await;
+        for id in 1..=500 {
+            sqlx::query("INSERT INTO model_probe_suspensions(account_id,model,traffic_suspended_until) VALUES (?, 'hot', 101), (?, 'expired', 100)")
+                .bind(id).bind(id).execute(&state.pool).await.unwrap();
+        }
+        let ids = [1, 500];
+        let candidates = ids.map(|account_id| AggregateCandidate {
+            account_id, model: "hot".into(), ..Default::default()
+        });
+        let cooling = load_cooling(&state.pool, 100, &candidates).await.unwrap();
+        assert_eq!(cooling.len(), ids.len());
+        for id in ids { assert_eq!(cooling[&id], HashSet::from(["hot".to_string()])); }
+        let mut batch = vec![AggregateCandidate { account_id: 1, model: "expired".into(), ..Default::default() }; 400];
+        batch.push(candidates[1].clone());
+        let cooling = load_cooling(&state.pool, 100, &batch).await.unwrap();
+        assert_eq!(cooling.len(), 1);
+        assert!(cooling.contains_key(&500));
+    }
 
     #[tokio::test]
     async fn quota_loading_ignores_expired_failed_and_wrong_provider_caches() {
