@@ -1,4 +1,5 @@
-import { groupWindows, windowTime, type BalanceWindow } from '@/lib/balance';
+import { balanceUrl, groupWindows, parseBalanceResponse, remainingPercent, type BalanceResult } from '@/lib/balance';
+import { BalanceDetails } from '@/components/shared/BalanceDisplay';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useAccountsStore } from '../stores/accounts';
 import { useModelsStore } from '../stores/models';
@@ -182,30 +183,46 @@ function BalanceAuthInput({ kind, value, onChange, disabled }: { kind: string; v
   );
 }
 
-function formatResetAt(resetsAt?: number): string {
-  if (!resetsAt) return '';
-  return formatAbsMs(resetsAt);
-}
-
-function formatAbsMs(ms: number): string {
-  const t = ms > 1e12 ? ms : ms * 1000;
-  if (Number.isNaN(new Date(t).getTime())) return '';
-  // 统一按东八区（UTC+8）展示，与后端 format_abs_ms 一致
-  const cstMs = t + 8 * 3600 * 1000;
-  const d = new Date(cstMs);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getUTCMonth() + 1)}月${pad(d.getUTCDate())}日 ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
-}
-
-// Normalized balance payload from GET /api/accounts/:id/balance (llmux-core::balance).
-interface BalanceResult {
-  provider: string;
-  ok: boolean;
-  summary?: string;
-  detail?: string;
-  windows?: BalanceWindow[];
-  rows?: { label: string; value: string }[];
-  error?: string;
+function BalanceProviderField({ value, auth, onProviderChange, onAuthChange, disabled }: {
+  value: string;
+  auth: string;
+  onProviderChange: (value: string) => void;
+  onAuthChange: (value: string) => void;
+  disabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="space-y-1.5">
+      <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.balanceProvider', '余额查询接口')}</label>
+      <select
+        value={value}
+        disabled={disabled}
+        onChange={e => onProviderChange(e.target.value)}
+        className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
+      >
+        <option value="">{t('accounts.balanceAuto', '自动检测')}</option>
+        <option value="deepseek">DeepSeek</option>
+        <option value="copilot">Copilot</option>
+        <option value="openrouter">OpenRouter</option>
+        <option value="commandcode">CommandCode</option>
+        <option value="opencode">OpenCode</option>
+        <option value="opencode-go">OpenCode Go</option>
+        <option value="opencode-zen">OpenCode Zen</option>
+        <option value="api123">API123</option>
+        <option value="teamorouter">TeamoRouter</option>
+        <option value="newapi">New API（驭风）</option>
+        <option value="bailian">阿里百炼</option>
+        <option value="chatgpt">ChatGPT 订阅</option>
+        <option value="openai">OpenAI API</option>
+        <option value="antigravity">Google AI Pro（Antigravity）</option>
+        <option value="none">{t('accounts.balanceDisabled', '禁用查询')}</option>
+      </select>
+      <p className="text-xs text-muted-foreground">{t('accounts.balanceProviderHint', '决定余额查询走哪个上游接口；自动检测按名称/地址推断')}</p>
+      {COOKIE_KINDS.includes(value) && (
+        <BalanceAuthInput kind={value} value={auth} onChange={onAuthChange} disabled={disabled} />
+      )}
+    </div>
+  );
 }
 
 // Mirror of llmux-core join_upstream_url: merge path segments, dropping an
@@ -241,8 +258,7 @@ function resolvedEndpointUrl(base: string, proto: Protocol): string {
 }
 
 // 余额/用量行：折叠态常显百分比（无时间，已耗尽灰/可用绿），展开态每行独立时间（过期绿/重置灰，东八区）
-function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }: {
-  account: { id: number; is_active: number };
+function BalanceLine({ balance, loading, unsupported, onRefresh }: {
   balance?: BalanceResult;
   loading: boolean;
   unsupported: boolean;
@@ -267,7 +283,7 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
               return (
                 <span key={w.label} className="inline-flex items-center gap-1">
                   <span className="text-muted-foreground">{phase}</span>
-                  <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(w.percent)}%</span>
+                  <span className={cn('font-mono font-semibold', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{Math.round(remainingPercent(w))}%</span>
                 </span>
               );
             })}
@@ -277,6 +293,9 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
       // 钱包/计费类：windows 空但 summary 有余额（如 Zen $0.00）
       if (balance!.summary) {
         return <span className="font-mono text-success font-semibold text-xs truncate">{balance!.summary}</span>;
+      }
+      if (balance!.rows?.length) {
+        return <span className="font-mono text-success font-semibold text-xs truncate">{balance!.rows[0].value}</span>;
       }
       return <span className="text-muted-foreground/40 text-xs">{balance!.detail || ''}</span>;
     }
@@ -293,7 +312,7 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
   })();
 
   const hasRows = (balance?.rows?.length ?? 0) > 0;
-  const canExpand = hasData && balance!.ok && (windowGroups.length > 0 || hasRows);
+  const canExpand = hasData && balance!.ok && (windowGroups.length > 0 || hasRows || !!balance!.detail || balance!.cached_at != null);
 
   return (
     <div className="mt-2 rounded-lg border border-border/50 bg-muted/20 overflow-hidden">
@@ -321,30 +340,7 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
       </div>
       {open && hasData && balance!.ok && (
         <div className="border-t border-border/50 bg-background/60 px-2.5 py-2.5 space-y-2 animate-in fade-in slide-in-from-top-1 duration-200">
-          {windowGroups.map((g, gi) => (
-            <div key={g.group || `__g${gi}`} className={cn(gi > 0 && 'pt-2.5 border-t border-border/40')}>
-              {g.group && (
-                <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{g.group}</div>
-              )}
-              <div className="space-y-2.5">
-                {g.windows.map((w, wi) => {
-                  const { phase } = w;
-                  const pct = Math.round(w.percent);
-                  const exhausted = !!w.exceeded;
-                  const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
-                  return (
-                    <div key={w.label} className="flex items-baseline justify-between gap-3 min-w-0">
-                      <span className="text-xs font-semibold text-foreground whitespace-nowrap">{phase}</span>
-                      <span className={cn('font-mono text-xs font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
-                      <span className="text-xs text-muted-foreground font-mono shrink-0">
-                        {windowTime(timeStr, w.time_kind)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
+          <BalanceDetails balance={balance!} />
         </div>
       )}
     </div>
@@ -489,13 +485,13 @@ export default function Accounts() {
   const [balanceLoading, setBalanceLoading] = useState<Record<number, boolean>>({});
   const [unsupportedBalances, setUnsupportedBalances] = useState<Set<number>>(new Set());
 
-  const refreshBalance = async (id: number) => {
+  const refreshBalance = async (id: number, force = false) => {
     setBalanceLoading(s => ({ ...s, [id]: true }));
     try {
-      const res = await apiFetch(`/api/accounts/${id}/balance`);
+      const res = await apiFetch(balanceUrl(id, force));
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        setBalances(s => ({ ...s, [id]: data.balance }));
+        setBalances(s => ({ ...s, [id]: parseBalanceResponse(data) }));
       } else {
         if (res.status === 422) {
           // 禁用查询：静默标记为不支持，不展示 422 错误文案
@@ -816,7 +812,7 @@ export default function Accounts() {
                 <Key size={10} className="mt-0.5 shrink-0" /> {t('accounts.apiKey')}: {visibleKeyId === acc.id ? (revealing === acc.id ? <span className="font-mono normal-case lowercase text-muted-foreground/50">…</span> : ((revealedKeys[acc.id] ?? keys[acc.id]) ? <span className="font-mono normal-case lowercase break-all min-w-0">{revealedKeys[acc.id] ?? keys[acc.id]}</span> : <span className="text-muted-foreground/50">—</span>)) : '****'}
                 <button type="button" aria-label={visibleKeyId === acc.id ? 'Hide API key' : 'Show API key'} onClick={() => toggleReveal(acc.id)} disabled={revealing === acc.id} className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0 disabled:opacity-50">{visibleKeyId === acc.id ? <EyeOff size={12} /> : <Eye size={12} />}</button>
               </div>
-              <BalanceLine account={acc} balance={balances[acc.id]} loading={balanceLoading[acc.id] ?? false} unsupported={unsupportedBalances.has(acc.id)} onRefresh={() => refreshBalance(acc.id)} />
+              <BalanceLine balance={balances[acc.id]} loading={balanceLoading[acc.id] ?? false} unsupported={unsupportedBalances.has(acc.id)} onRefresh={() => refreshBalance(acc.id, true)} />
             </div>
           ))}
         </div>
@@ -949,41 +945,13 @@ export default function Accounts() {
               </div>
             )}
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.balanceProvider', '余额查询接口')}</label>
-              <select
-                value={formData.balance_provider}
-                disabled={isValidating}
-                onChange={e => setFormData({ ...formData, balance_provider: e.target.value })}
-                className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
-              >
-                <option value="">{t('accounts.balanceAuto', '自动检测')}</option>
-                <option value="deepseek">DeepSeek</option>
-                <option value="copilot">Copilot</option>
-                <option value="openrouter">OpenRouter</option>
-                <option value="commandcode">CommandCode</option>
-                <option value="opencode">OpenCode</option>
-                <option value="opencode-go">OpenCode Go</option>
-                <option value="opencode-zen">OpenCode Zen</option>
-                <option value="api123">API123</option>
-                <option value="teamorouter">TeamoRouter</option>
-                <option value="newapi">New API（驭风）</option>
-                <option value="bailian">阿里百炼</option>
-                <option value="chatgpt">ChatGPT 订阅</option>
-                <option value="openai">OpenAI API</option>
-                <option value="antigravity">Google AI Pro（Antigravity）</option>
-                <option value="none">{t('accounts.balanceDisabled', '禁用查询')}</option>
-              </select>
-              <p className="text-xs text-muted-foreground">{t('accounts.balanceProviderHint', '决定余额查询走哪个上游接口；自动检测按名称/地址推断')}</p>
-              {COOKIE_KINDS.includes(formData.balance_provider) && (
-                <BalanceAuthInput
-                  kind={formData.balance_provider}
-                  value={formData.balance_auth}
-                  onChange={v => setFormData({ ...formData, balance_auth: v })}
-                  disabled={isValidating}
-                />
-              )}
-            </div>
+            <BalanceProviderField
+              value={formData.balance_provider}
+              auth={formData.balance_auth}
+              onProviderChange={balance_provider => setFormData({ ...formData, balance_provider })}
+              onAuthChange={balance_auth => setFormData({ ...formData, balance_auth })}
+              disabled={isValidating}
+            />
 
             <div className="pt-4 flex gap-3">
                <Button
@@ -1167,41 +1135,13 @@ export default function Accounts() {
               </div>
             )}
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.balanceProvider', '余额查询接口')}</label>
-              <select
-                value={editData.balance_provider}
-                disabled={isValidating}
-                onChange={e => setEditData({ ...editData, balance_provider: e.target.value })}
-                className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
-              >
-                <option value="">{t('accounts.balanceAuto', '自动检测')}</option>
-                <option value="deepseek">DeepSeek</option>
-                <option value="copilot">Copilot</option>
-                <option value="openrouter">OpenRouter</option>
-                <option value="commandcode">CommandCode</option>
-                <option value="opencode">OpenCode</option>
-                <option value="opencode-go">OpenCode Go</option>
-                <option value="opencode-zen">OpenCode Zen</option>
-                <option value="api123">API123</option>
-                <option value="teamorouter">TeamoRouter</option>
-                <option value="newapi">New API（驭风）</option>
-                <option value="bailian">阿里百炼</option>
-                <option value="chatgpt">ChatGPT 订阅</option>
-                <option value="openai">OpenAI API</option>
-                <option value="antigravity">Google AI Pro（Antigravity）</option>
-                <option value="none">{t('accounts.balanceDisabled', '禁用查询')}</option>
-              </select>
-              <p className="text-xs text-muted-foreground">{t('accounts.balanceProviderHint', '决定余额查询走哪个上游接口；自动检测按名称/地址推断')}</p>
-              {COOKIE_KINDS.includes(editData.balance_provider) && (
-                <BalanceAuthInput
-                  kind={editData.balance_provider}
-                  value={editData.balance_auth}
-                  onChange={v => setEditData({ ...editData, balance_auth: v })}
-                  disabled={isValidating}
-                />
-              )}
-            </div>
+            <BalanceProviderField
+              value={editData.balance_provider}
+              auth={editData.balance_auth}
+              onProviderChange={balance_provider => setEditData({ ...editData, balance_provider })}
+              onAuthChange={balance_auth => setEditData({ ...editData, balance_auth })}
+              disabled={isValidating}
+            />
 
             <div className="pt-4 flex gap-3">
                <Button
