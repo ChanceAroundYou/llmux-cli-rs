@@ -28,7 +28,7 @@ import { Pagination, paginate, paginationMeta } from '@/components/Models/Pagina
 import { ModelGridCard } from '@/components/Models/ModelGridCard';
 import { RouteDecisions } from '@/components/Models/RouteDecisions';
 import { ModelsHealthTab } from '@/components/Models/ModelsHealthTab';
-import { healthKey, healthPollChanged, mergeHealthRows } from '@/components/Models/healthRows';
+import { healthKey, healthPollChanged, subscribeVisibleInterval, mergeHealthRows } from '@/components/Models/healthRows';
 import type { ModelHealthResult } from '@/components/Models/types';
 
 const ALIAS_PAGE_SIZE = 12;
@@ -326,23 +326,21 @@ export default function Models() {
     let previous: QueueStatus | undefined;
     let disposed = false;
     let polling = false;
-    const timer = setInterval(async () => {
+    const poll = async () => {
       if (polling) return;
       polling = true;
       const status = await fetchTestQueueStatus().finally(() => { polling = false; });
       if (disposed || !healthPollChanged(previous, status)) return;
       previous = status;
-      // runningScope 未知时（队列是别处起的）只更新本地那份，不强行归属某个入口。
       if (runningScope) setQueueForScope(runningScope, status);
       if (!status.isRunning) {
         setRunningScope(null);
-        // 队列结束：各入口一律回到空闲，避免残留进度
         TEST_SCOPES.forEach(s => setQueueForScope(s, IDLE_QUEUE));
       }
       fetchHealth();
-    }, 2000);
-
-    return () => { disposed = true; clearInterval(timer); };
+    };
+    const unsubscribe = subscribeVisibleInterval(() => { void poll(); }, 2000);
+    return () => { disposed = true; unsubscribe(); };
   }, [queueBusy, runningScope]);
 
   const providers = useMemo(() => {

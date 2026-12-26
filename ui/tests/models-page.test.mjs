@@ -137,6 +137,29 @@ test('models route lazily streams models and never deletes before rename', async
   assert.ok(source.includes("activeTab === 'catalog' || isModalOpen || isAggregateModalOpen"), 'SSE starts only for catalog or model-using editors');
 });
 
+test('visible polling stops while hidden and performs one refresh on restore', async () => {
+  const { subscribeVisibleInterval } = await server.ssrLoadModule('/src/components/Models/healthRows.ts');
+  const listeners = new Map();
+  const visibility = {
+    hidden: true,
+    addEventListener: (name, callback) => listeners.set(name, callback),
+    removeEventListener: name => listeners.delete(name),
+  };
+  let calls = 0;
+  const stop = subscribeVisibleInterval(() => calls++, 1000, visibility);
+  assert.equal(calls, 0);
+  visibility.hidden = false;
+  listeners.get('visibilitychange')();
+  assert.equal(calls, 1);
+  visibility.hidden = true;
+  listeners.get('visibilitychange')();
+  visibility.hidden = false;
+  listeners.get('visibilitychange')();
+  assert.equal(calls, 2);
+  stop();
+  assert.equal(listeners.size, 0);
+});
+
 test('queue polling skips unchanged progress but refreshes on completion', async () => {
   const { healthPollChanged } = await server.ssrLoadModule('/src/components/Models/healthRows.ts');
   const status = current => ({ isRunning: true, current, total: 10 });

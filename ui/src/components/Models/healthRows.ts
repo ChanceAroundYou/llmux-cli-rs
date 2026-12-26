@@ -36,3 +36,20 @@ export function healthPollChanged(previous: QueueProgress | undefined, next: Que
   return !previous || !next.isRunning || previous.scope !== next.scope ||
     previous.current !== next.current || previous.total !== next.total;
 }
+
+export function subscribeVisibleInterval(refresh: () => void, ms: number, page = document) {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  function sync(resume: boolean) {
+    clearInterval(timer);
+    if (page.hidden) return;
+    timer = setInterval(refresh, ms);
+    if (resume) refresh();
+  }
+  const changed = () => sync(true);
+  page.addEventListener('visibilitychange', changed);
+  sync(false);
+  return () => {
+    clearInterval(timer);
+    page.removeEventListener('visibilitychange', changed);
+  };
+}

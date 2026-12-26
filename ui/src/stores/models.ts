@@ -101,7 +101,7 @@ interface ModelsState {
   healthCache: any[] | null;
   queueCache: { isRunning: boolean; current: number; total: number; progress: number; scope?: string } | null;
   error: string | null;
-  fetchModels: (force?: boolean, signal?: AbortSignal) => Promise<void>;
+  fetchModels: (force?: boolean) => Promise<void>;
   streamModels: (force?: boolean) => Promise<void>;
   fetchAliases: () => Promise<void>;
   fetchAggregateAliases: () => Promise<void>;
@@ -121,64 +121,35 @@ interface ModelsState {
 
 let summarySequence = 0;
 let streamAbort: AbortController | null = null;
+let modelRequest: Promise<void> | null = null;
 
-// Ignore stale flags from snapshots already in flight when a toggle succeeded.
-const pendingFlags = new Map<string, boolean>();
-function reconcileFlags(rows: AvailableModel[]): AvailableModel[] {
-  if (!pendingFlags.size) return rows;
-  return rows.map(row => {
-    const disabled = pendingFlags.get(JSON.stringify([row.owned_by, row.id]));
-    return disabled === undefined ? row : { ...row, disabled };
-  });
-}
-
-function mergeAccountModels(prev: AvailableModel[], alias: string, incoming: AvailableModel[]): AvailableModel[] {
-  const filtered = prev.filter(m => m.owned_by !== alias);
-  return [...filtered, ...incoming];
-}
-
-export const useModelsStore = create<ModelsState>((set, get) => ({
-  availableModels: [],
-  cachedAt: null,
-  aliases: [],
-  aggregateAliases: [],
-  accounts: [],
-  isLoading: false,
-  streaming: false,
-  perAccountMeta: {},
-  routeDecisions: [],
-  healthCache: null,
-  queueCache: null,
-  error: null,
-
-  fetchModels: async (force = false, signal) => {
-    set({ isLoading: true, error: null });
-    try {
-      const url = force ? '/api/models/available?force=true' : '/api/models/available';
-      const res = await apiFetch(url, { signal });
-      if (!res.ok) throw new Error('Failed to fetch available models');
-      const json = await res.json();
-      const models = Array.isArray(json) ? json : (json.data || []);
-      const cachedAt = json.cached_at ?? null;
-      const perAccountMeta: Record<string, PerAccountMeta> = {};
-      if (Array.isArray(json.per_account)) {
-        for (const p of json.per_account) {
-          perAccountMeta[p.alias] = { updatedAt: p.updated_at ?? 0, error: p.error ?? null, count: p.count ?? 0 };
+async function loadCatalog(force: boolean, stream: boolean, set: import('zustand').StoreApi<ModelsState>['setState'], get: () => ModelsState): Promise<void> {
+  // A live stream also satisfies snapshot readers, but not vice versa.
+  if (modelRequest && !force && (!stream || get().streaming)) return modelRequest;
+  streamAbort?.abort();
+  const ac = new AbortController();
+  streamAbort = ac;
+  async function snapshot(force: boolean, signal: AbortSignal) {
+      try {
+        const url = force ? '/api/models/available?force=true' : '/api/models/available';
+        const res = await apiFetch(url, { signal });
+        if (!res.ok) throw new Error('Failed to fetch available models');
+        const json = await res.json();
+        const models = Array.isArray(json) ? json : (json.data || []);
+        const cachedAt = json.cached_at ?? null;
+        const perAccountMeta: Record<string, PerAccountMeta> = {};
+        if (Array.isArray(json.per_account)) {
+          for (const p of json.per_account) {
+            perAccountMeta[p.alias] = { updatedAt: p.updated_at ?? 0, error: p.error ?? null, count: p.count ?? 0 };
+          }
         }
+        if (!signal?.aborted) set({ availableModels: reconcileFlags(models), cachedAt, perAccountMeta, isLoading: false });
+      } catch (err: any) {
+        if (!signal?.aborted) set({ error: err.message, isLoading: false });
       }
-      if (!signal?.aborted) set({ availableModels: reconcileFlags(models), cachedAt, perAccountMeta, isLoading: false });
-    } catch (err: any) {
-      if (!signal?.aborted) set({ error: err.message, isLoading: false });
-    }
-  },
-
-  streamModels: async (force = false) => {
-    // abort previous stream
-    if (streamAbort) { try { streamAbort.abort(); } catch {} }
-    const ac = new AbortController();
-    streamAbort = ac;
+  }
+  async function refresh() {
     let receivedSnapshot = false;
-    set({ streaming: true, isLoading: !get().availableModels.length, error: null });
     try {
       const url = force ? '/api/models/available/stream?force=true' : '/api/models/available/stream';
       const res = await apiFetch(url, { headers: { Accept: 'text/event-stream' }, signal: ac.signal });
@@ -233,17 +204,55 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     } catch (err) {
       if (ac.signal.aborted) return;
       // Never force a second upstream refresh after a partial success.
-      if (!receivedSnapshot) await get().fetchModels(false, ac.signal);
+      if (!receivedSnapshot) await snapshot(false, ac.signal);
       if (!ac.signal.aborted) set({ error: err instanceof Error ? err.message : String(err) });
-    } finally {
-      ac.abort();
-      if (streamAbort === ac) {
-        pendingFlags.clear();
-        streamAbort = null;
-        set({ streaming: false, isLoading: false });
-      }
     }
-  },
+  }
+  set({ streaming: stream, isLoading: !get().availableModels.length, error: null });
+  const request = stream ? refresh() : snapshot(force, ac.signal);
+  modelRequest = request;
+  try { await request; } finally {
+    if (streamAbort === ac) {
+      ac.abort();
+      pendingFlags.clear();
+      streamAbort = null;
+      modelRequest = null;
+      set({ streaming: false, isLoading: false });
+    }
+  }
+}
+
+// Ignore stale flags from snapshots already in flight when a toggle succeeded.
+const pendingFlags = new Map<string, boolean>();
+function reconcileFlags(rows: AvailableModel[]): AvailableModel[] {
+  if (!pendingFlags.size) return rows;
+  return rows.map(row => {
+    const disabled = pendingFlags.get(JSON.stringify([row.owned_by, row.id]));
+    return disabled === undefined ? row : { ...row, disabled };
+  });
+}
+
+function mergeAccountModels(prev: AvailableModel[], alias: string, incoming: AvailableModel[]): AvailableModel[] {
+  const filtered = prev.filter(m => m.owned_by !== alias);
+  return [...filtered, ...incoming];
+}
+
+export const useModelsStore = create<ModelsState>((set, get) => ({
+  availableModels: [],
+  cachedAt: null,
+  aliases: [],
+  aggregateAliases: [],
+  accounts: [],
+  isLoading: false,
+  streaming: false,
+  perAccountMeta: {},
+  routeDecisions: [],
+  healthCache: null,
+  queueCache: null,
+  error: null,
+
+  fetchModels: (force = false) => loadCatalog(force, false, set, get),
+  streamModels: (force = false) => loadCatalog(force, true, set, get),
 
   fetchAliases: async () => {
     const sequence = summarySequence;

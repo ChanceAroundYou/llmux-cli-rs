@@ -21,6 +21,37 @@ test('server errors and premature EOF retain the snapshot without forcing anothe
   }
 });
 
+test('concurrent model snapshot requests share one in-flight GET', async () => {
+  let release;
+  let calls = 0;
+  globalThis.fetch = () => {
+    calls++;
+    return new Promise(resolve => { release = resolve; });
+  };
+  const first = store.getState().fetchModels();
+  const second = store.getState().fetchModels();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  release(Response.json([{id:'shared'}]));
+  await Promise.all([first, second]);
+  assert.equal(store.getState().availableModels[0].id, 'shared');
+});
+
+test('concurrent non-forced model streams share one request', async () => {
+  let release;
+  let calls = 0;
+  globalThis.fetch = () => {
+    calls++;
+    return new Promise(resolve => { release = resolve; });
+  };
+  const first = store.getState().streamModels();
+  const second = store.getState().streamModels();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  release(new Response(snapshot + done));
+  await Promise.all([first, second]);
+});
+
 test('only a pre-snapshot failure needs the GET fallback', async () => {
   const paths = [];
   globalThis.fetch = async path => {
@@ -38,7 +69,7 @@ test('a superseded request cannot overwrite newer results', async () => {
   globalThis.fetch = () => new Promise(resolve => { release = resolve; });
   const old = store.getState().streamModels();
   globalThis.fetch = async () => new Response((snapshot + done).replace('cached','new').replaceAll('\n','\r\n'));
-  await store.getState().streamModels();
+  await store.getState().streamModels(true);
   release(new Response(snapshot + done));
   await old;
   assert.equal(store.getState().availableModels[0].id, 'new');
