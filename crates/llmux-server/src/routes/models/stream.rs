@@ -312,6 +312,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn model_fetches_share_four_slots_across_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let state = crate::app::test_state().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let measured = peak.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..12 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let active = active.clone();
+                let peak = measured.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    socket.read(&mut buf).await.unwrap();
+                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"data\":[]}").await.unwrap();
+                });
+            }
+        });
+        let jobs = (0..12).map(|id| {
+            let account = test_account(id, "test", &url);
+            let pool = &state.pool;
+            async move { fetch_provider_models(pool, &account, "custom", "").await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            futures_util::future::join_all(jobs).await;
+            server.await.unwrap();
+        }).await.unwrap();
+        let peak = peak.load(Ordering::SeqCst);
+        println!("model refresh peak={peak}");
+        assert!((1..=4).contains(&peak));
+    }
+
     #[test]
     fn filters_stale_and_filtered_ids_before_loading_accounts() {
         let now = 1_800_000_000;

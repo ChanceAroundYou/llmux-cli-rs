@@ -608,6 +608,9 @@ pub async fn fetch_provider_models_with_version(
     client_version: &str,
     secret: &str,
 ) -> (Vec<Value>, Option<String>) {
+    // SSE, force refresh and version probes share the same process-wide upstream budget.
+    static MODEL_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _slot = MODEL_FETCHES.acquire().await.expect("model fetch gate never closes");
     // Google AI Pro：模型清单是账户级的。`gemini-4-hydrogen` 在部分账户上是
     // disabled，真正可调用的是 `-xhigh` 等变体，所以必须走 `:fetchAvailableModels`，
     // 不能再用镜像静态表。
