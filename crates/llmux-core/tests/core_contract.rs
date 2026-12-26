@@ -252,6 +252,17 @@ async fn usage_service_logs_usage_updates_limit_cache_and_queries_non_test_data(
     assert_eq!(details[0].model.as_deref(), Some("gpt-4o-mini"));
     assert_eq!(details[0].account_name.as_deref(), Some("Main"));
 
+    // Offset without a limit still skips rows; total ignores pagination.
+    let page = DetailedLogQuery {
+        account_id: Some(account_id), provider: Some("openai".into()),
+        model: Some("gpt-4o".into()), start_time: Some(1000), end_time: Some(2000),
+        offset: Some(1), ..Default::default()
+    };
+    assert_eq!(usage.count_detailed_logs(page.clone()).await.unwrap(), 2);
+    let rows = usage.get_detailed_logs(page).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].timestamp, 1000);
+
     let limit_cache: String = sqlx::query_scalar("SELECT limits_cache FROM accounts WHERE id = ?")
         .bind(account_id)
         .fetch_one(&pool)

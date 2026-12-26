@@ -167,45 +167,27 @@ pub async fn get_stats_logs(
     let success_flag = parse_flag(&params.success);
     let stream_flag = parse_flag(&params.is_stream);
 
-    // Count first (params fields are consumed by the logs query below).
-    let total = match UsageService::new(state.pool.clone())
-        .count_detailed_logs(llmux_core::usage::DetailedLogQuery {
-            start_time: params.start,
-            end_time: params.end,
-            model: params.model.clone(),
-            provider: params.provider.clone(),
-            success: success_flag,
-            is_stream: stream_flag,
-            api_key_id: params.key_id,
-            account_id: params.account_id,
-            alias: params.alias.clone(),
-            alias_kind: params.alias_kind.clone(),
-            limit: None,
-            offset: None,
-        })
-        .await
-    {
+    let service = UsageService::new(state.pool.clone());
+    let options = llmux_core::usage::DetailedLogQuery {
+        start_time: params.start,
+        end_time: params.end,
+        model: params.model,
+        provider: params.provider,
+        success: success_flag,
+        is_stream: stream_flag,
+        api_key_id: params.key_id,
+        account_id: params.account_id,
+        alias: params.alias,
+        alias_kind: params.alias_kind,
+        limit: Some(limit),
+        offset: Some(offset),
+    };
+    let total = match service.count_detailed_logs(options.clone()).await {
         Ok(v) => v,
         Err(e) => return simple_error(format!("Failed to count logs: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     };
 
-    let logs = match UsageService::new(state.pool.clone())
-        .get_detailed_logs(llmux_core::usage::DetailedLogQuery {
-            start_time: params.start,
-            end_time: params.end,
-            model: params.model,
-            provider: params.provider,
-            success: success_flag,
-            is_stream: stream_flag,
-            api_key_id: params.key_id,
-            account_id: params.account_id,
-            alias: params.alias,
-            alias_kind: params.alias_kind,
-            limit: Some(limit),
-            offset: Some(offset),
-        })
-        .await
-    {
+    let logs = match service.get_detailed_logs(options).await {
         Ok(v) => v,
         Err(e) => return simple_error(format!("Failed to get logs: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     };

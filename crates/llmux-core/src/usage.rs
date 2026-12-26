@@ -1053,131 +1053,58 @@ impl UsageService {
         &self,
         options: DetailedLogQuery,
     ) -> Result<Vec<UsageLogRecord>> {
-        let mut sql = base_log_select("WHERE 1=1");
-        if options.start_time.is_some() {
-            sql.push_str(" AND l.timestamp >= ?");
-        }
-        if options.end_time.is_some() {
-            sql.push_str(" AND l.timestamp <= ?");
-        }
-        if options.model.is_some() {
-            sql.push_str(" AND l.model LIKE ?");
-        }
-        if options.provider.is_some() {
-            sql.push_str(" AND l.provider_id = ?");
-        }
-        if options.success.is_some() {
-            sql.push_str(" AND l.success = ?");
-        }
-        if options.is_stream.is_some() {
-            sql.push_str(" AND l.is_stream = ?");
-        }
-        if options.api_key_id.is_some() {
-            sql.push_str(" AND l.api_key_id = ?");
-        }
-        let filter = UsageFilter {
-            account_id: options.account_id,
-            alias: options.alias.clone(),
-            alias_kind: options.alias_kind.clone(),
-        };
-        append_attribution_filter(&mut sql, "l", &filter);
-        sql.push_str(" ORDER BY l.timestamp DESC");
-        if options.limit.is_some() {
-            sql.push_str(" LIMIT ?");
-        }
-        if options.offset.is_some() {
-            sql.push_str(" OFFSET ?");
-        }
-
-        let mut query = sqlx::query(&sql);
-        if let Some(start_time) = options.start_time {
-            query = query.bind(start_time);
-        }
-        if let Some(end_time) = options.end_time {
-            query = query.bind(end_time);
-        }
-        if let Some(model) = options.model {
-            query = query.bind(format!("%{model}%"));
-        }
-        if let Some(provider) = options.provider {
-            query = query.bind(provider);
-        }
-        if let Some(success) = options.success {
-            query = query.bind(bool_to_i64(success));
-        }
-        if let Some(is_stream) = options.is_stream {
-            query = query.bind(bool_to_i64(is_stream));
-        }
-        if let Some(api_key_id) = options.api_key_id {
-            query = query.bind(api_key_id);
-        }
-        query = bind_attribution_filter(query, &filter);
-        if let Some(limit) = options.limit {
-            query = query.bind(limit);
+        let mut query = detailed_log_query(base_log_select("WHERE 1=1"), &options);
+        query.push(" ORDER BY l.timestamp DESC");
+        if options.limit.is_some() || options.offset.is_some() {
+            query.push(" LIMIT ").push_bind(options.limit.unwrap_or(-1));
         }
         if let Some(offset) = options.offset {
-            query = query.bind(offset);
+            query.push(" OFFSET ").push_bind(offset);
         }
-
-        rows_to_logs(query.fetch_all(&self.pool).await?)
+        rows_to_logs(query.build().fetch_all(&self.pool).await?)
     }
 
     /// Same filters as get_detailed_logs (no LIMIT/OFFSET) — feeds the paginator.
     pub async fn count_detailed_logs(&self, options: DetailedLogQuery) -> Result<i64> {
-        let mut sql = String::from("SELECT COUNT(*) FROM usage_logs l WHERE 1=1");
-        if options.start_time.is_some() {
-            sql.push_str(" AND l.timestamp >= ?");
-        }
-        if options.end_time.is_some() {
-            sql.push_str(" AND l.timestamp <= ?");
-        }
-        if options.model.is_some() {
-            sql.push_str(" AND l.model LIKE ?");
-        }
-        if options.provider.is_some() {
-            sql.push_str(" AND l.provider_id = ?");
-        }
-        if options.success.is_some() {
-            sql.push_str(" AND l.success = ?");
-        }
-        if options.is_stream.is_some() {
-            sql.push_str(" AND l.is_stream = ?");
-        }
-        if options.api_key_id.is_some() {
-            sql.push_str(" AND l.api_key_id = ?");
-        }
-        let filter = UsageFilter {
-            account_id: options.account_id,
-            alias: options.alias.clone(),
-            alias_kind: options.alias_kind.clone(),
-        };
-        append_attribution_filter(&mut sql, "l", &filter);
-
-        let mut query = sqlx::query(&sql);
-        if let Some(start_time) = options.start_time {
-            query = query.bind(start_time);
-        }
-        if let Some(end_time) = options.end_time {
-            query = query.bind(end_time);
-        }
-        if let Some(model) = options.model {
-            query = query.bind(format!("%{model}%"));
-        }
-        if let Some(provider) = options.provider {
-            query = query.bind(provider);
-        }
-        if let Some(success) = options.success {
-            query = query.bind(bool_to_i64(success));
-        }
-        if let Some(is_stream) = options.is_stream {
-            query = query.bind(bool_to_i64(is_stream));
-        }
-        if let Some(api_key_id) = options.api_key_id {
-            query = query.bind(api_key_id);
-        }
-        query = bind_attribution_filter(query, &filter);
-        Ok(query.fetch_one(&self.pool).await?.try_get("COUNT(*)")?)
+        let mut query = detailed_log_query("SELECT COUNT(*) FROM usage_logs l WHERE 1=1".into(), &options);
+        Ok(query.build_query_scalar().fetch_one(&self.pool).await?)
     }
+}
+
+fn detailed_log_query(sql: String, options: &DetailedLogQuery) -> sqlx::QueryBuilder<'_, sqlx::Sqlite> {
+    let mut query = sqlx::QueryBuilder::new(sql);
+    if let Some(start) = options.start_time {
+        query.push(" AND l.timestamp >= ").push_bind(start);
+    }
+    if let Some(end) = options.end_time {
+        query.push(" AND l.timestamp <= ").push_bind(end);
+    }
+    if let Some(model) = &options.model {
+        query.push(" AND l.model LIKE ").push_bind(format!("%{model}%"));
+    }
+    if let Some(provider) = &options.provider {
+        query.push(" AND l.provider_id = ").push_bind(provider);
+    }
+    if let Some(success) = options.success {
+        query.push(" AND l.success = ").push_bind(bool_to_i64(success));
+    }
+    if let Some(stream) = options.is_stream {
+        query.push(" AND l.is_stream = ").push_bind(bool_to_i64(stream));
+    }
+    if let Some(key) = options.api_key_id {
+        query.push(" AND l.api_key_id = ").push_bind(key);
+    }
+    if let Some(account) = options.account_id {
+        query.push(" AND l.account_id = ").push_bind(account);
+    }
+    if let Some(alias) = &options.alias {
+        query.push(" AND l.").push(alias_column(options.alias_kind.as_deref())).push(" = ").push_bind(alias);
+    }
+    query
+}
+
+fn alias_column(kind: Option<&str>) -> &'static str {
+    if kind == Some("aggregate") { "aggregate_alias" } else { "requested_model" }
 }
 
 fn now_millis() -> i64 {
@@ -1493,12 +1420,8 @@ fn append_attribution_filter(sql: &mut String, table_alias: &str, filter: &Usage
     if filter.account_id.is_some() {
         sql.push_str(&format!(" AND {} = ?", prefix("account_id")));
     }
-    if let Some(alias) = &filter.alias {
-        let col = if filter.alias_kind.as_deref() == Some("aggregate") {
-            "aggregate_alias"
-        } else {
-            "requested_model"
-        };
+    if filter.alias.is_some() {
+        let col = alias_column(filter.alias_kind.as_deref());
         sql.push_str(&format!(" AND {} = ?", prefix(col)));
     }
 }

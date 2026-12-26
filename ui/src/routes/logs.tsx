@@ -254,7 +254,7 @@ export default function Logs() {
     setPageInput('');
   };
 
-  const fetchLogs = useCallback(async () => {
+  const fetchLogs = useCallback(async (signal: AbortSignal) => {
     setIsLoading(true);
     setError(null);
     try {
@@ -263,6 +263,7 @@ export default function Logs() {
       params.set('offset', String(page * PAGE_SIZE));
       if (range === '24h') params.set('start', String(Date.now() - 24 * 3600 * 1000));
       else if (range === '7d') params.set('start', String(Date.now() - 7 * 24 * 3600 * 1000));
+      if (streamMode !== 'all') params.set('is_stream', streamMode === 'stream' ? '1' : '0');
       if (statusFilter !== 'all') params.set('success', statusFilter === 'success' ? '1' : '0');
       if (modelFilter.trim()) params.set('model', modelFilter.trim());
       if (keyId !== null) params.set('key_id', String(keyId));
@@ -271,21 +272,24 @@ export default function Logs() {
         params.set('alias', aliasName);
         params.set('alias_kind', aliasKind ?? 'ordinary');
       }
-      const res = await apiFetch(`/api/stats/logs?${params.toString()}`);
+      const res = await apiFetch(`/api/stats/logs?${params.toString()}`, { signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (signal.aborted) return;
       const entries: LogEntry[] = data.logs || [];
       setLogs(entries);
       setTotal(typeof data.total === 'number' ? data.total : entries.length);
     } catch (err: any) {
-      setError(err.message || 'Failed to load logs');
+      if (!signal.aborted) setError(err.message || 'Failed to load logs');
     } finally {
-      setIsLoading(false);
+      if (!signal.aborted) setIsLoading(false);
     }
-  }, [range, statusFilter, modelFilter, keyId, page, selectedAccountId, aliasName, aliasKind]);
+  }, [range, streamMode, statusFilter, modelFilter, keyId, page, selectedAccountId, aliasName, aliasKind]);
 
   useEffect(() => {
-    fetchLogs();
+    const controller = new AbortController();
+    void fetchLogs(controller.signal);
+    return () => controller.abort();
   }, [fetchLogs]);
 
   const resetPage = () => setPage(0);
@@ -297,11 +301,7 @@ export default function Logs() {
   const sortInd = (k: SortKey) => sortKey !== k ? ' ↕' : sortDir === 'asc' ? ' ▲' : ' ▼';
 
   const displayLogs = useMemo(() => {
-    const filtered = logs.filter(l => {
-      if (streamMode === 'stream' && !l.isStream) return false;
-      if (streamMode === 'nonStream' && l.isStream) return false;
-      return true;
-    });
+    const filtered = [...logs];
     const dir = sortDir === 'asc' ? 1 : -1;
     const getVal = (l: LogEntry): string | number => {
       switch (sortKey) {
@@ -323,7 +323,7 @@ export default function Logs() {
       return ((av as number) - (bv as number)) * dir;
     });
     return filtered;
-  }, [logs, streamMode, sortKey, sortDir]);
+  }, [logs, sortKey, sortDir]);
 
   const copyError = async () => {
     if (!detailLog?.errorMessage) return;
