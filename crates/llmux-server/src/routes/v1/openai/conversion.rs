@@ -63,13 +63,13 @@ pub(super) async fn stream_reply(resp: UpstreamByteStream, reply: StreamReply<'_
 
 /// Build the forward body and the matching back-conversion for one
 /// (ingress, target) pair. Both dispatchers use this so the matrix cannot drift.
-pub(super) fn forward_and_back(
+pub(super) fn forward_and_back<'a>(
     ingress: Protocol,
     target: Protocol,
-    body: &Value,
+    body: &'a Value,
     model: &str,
     add_bp: bool,
-) -> Result<(Value, Back), String> {
+) -> Result<(std::borrow::Cow<'a, Value>, Back), String> {
     let (converted, back) = match (ingress, target) {
         (Protocol::Chat, Protocol::Responses) => Ok((chat_to_responses(body, model), Back::ChatFromResponses)),
         (Protocol::Chat, Protocol::Messages) => {
@@ -81,11 +81,11 @@ pub(super) fn forward_and_back(
             .map_err(|e| e.to_string()),
         (Protocol::Responses, Protocol::Chat) => Ok((responses_req_to_chat_req(body), Back::ResponsesFromChat)),
         (Protocol::Responses, Protocol::Messages) => Ok((responses_req_to_anthropic_req(body, model), Back::ResponsesFromMessages)),
-        (a, b) if a == b => Ok((body.clone(), Back::Passthrough)),
+        (a, b) if a == b => return Ok((std::borrow::Cow::Borrowed(body), Back::Passthrough)),
         _ => Err(format!("Unsupported protocol pair: {:?} -> {:?}", ingress, target)),
     }?;
-    if ingress != target { crate::routes::v1::media::check_conversion(body, &converted, ingress, target)?; }
-    Ok((converted, back))
+    crate::routes::v1::media::check_conversion(body, &converted, ingress, target)?;
+    Ok((std::borrow::Cow::Owned(converted), back))
 }
 
 /// Only a validated body can finish a candidate. The caller owns routing and cooldowns.

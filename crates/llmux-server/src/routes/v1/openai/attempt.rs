@@ -32,7 +32,7 @@ impl Candidate {
         Self { model, targets, body, ingress, add_bp: state.cache_breakpoint_ok(&account.provider_id) }
     }
 
-    pub fn convert(&self, target: Protocol, attempts: &mut Attempts) -> Result<(Value, Back), String> {
+    pub fn convert(&self, target: Protocol, attempts: &mut Attempts) -> Result<(std::borrow::Cow<'_, Value>, Back), String> {
         attempts.capacity = false;
         forward_and_back(self.ingress, target, &self.body, &self.model, self.add_bp)
             .map_err(|e| format!("Request conversion failed: {e}"))

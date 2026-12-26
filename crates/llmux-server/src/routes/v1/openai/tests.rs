@@ -166,6 +166,16 @@ fn default_responses_only_account_targets_responses_for_every_ingress() {
 /// `/v1/messages`. It used to call the reverse converter, so a Chat body
 /// went out unchanged (OpenAI-shaped) to an Anthropic endpoint.
 #[test]
+fn passthrough_borrows_the_resolved_payload() {
+    for protocol in [Protocol::Chat, Protocol::Responses, Protocol::Messages] {
+        let body = ingress_body(protocol);
+        let (forward, _) = forward_and_back(protocol, protocol, &body, "m", false).unwrap();
+        let value: &Value = &forward;
+        assert!(std::ptr::eq(value, &body), "duplicated {protocol:?} payload");
+    }
+}
+
+#[test]
 fn forward_and_back_converts_chat_into_anthropic_shape() {
     let chat = json!({
         "model": "placeholder",
