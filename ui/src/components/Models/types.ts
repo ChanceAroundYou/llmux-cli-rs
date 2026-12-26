@@ -17,5 +17,6 @@ export type ModelHealthResult = {
   supported?: string[];
   unsupported?: string[];
   historical?: boolean;
+  protocolSources?: Record<string, 'traffic' | 'probe'>;
   suspension?: SuspensionInfo | null;
 };

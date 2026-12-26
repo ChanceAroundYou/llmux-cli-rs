@@ -82,12 +82,23 @@ function formatHealthTime(value: string | undefined, language: string): string {
   });
 }
 
-export function protocolEvidenceLabel(result: Pick<ModelHealthResult, 'supported' | 'unsupported' | 'historical'>): string {
-  const verified = result.supported?.length ? result.supported.join(' / ') : '';
-  const rejected = result.unsupported?.length ? `${result.unsupported.join(' / ')} unsupported` : '';
-  const evidence = [verified, rejected].filter(Boolean).join(' · ');
-  if (!evidence) return 'Unknown';
-  return result.historical ? `Historical: ${evidence}` : evidence;
+export function protocolEvidenceLabel(
+  result: Pick<ModelHealthResult, 'supported' | 'unsupported' | 'historical' | 'protocolSources'>,
+  language = 'en',
+): string {
+  const zh = language.toLowerCase().startsWith('zh');
+  const label = (protocol: string, rejected: boolean) => {
+    const source = result.historical ? undefined : result.protocolSources?.[protocol];
+    const origin = source === 'traffic' ? (zh ? '真实请求' : 'traffic') : source === 'probe' ? (zh ? '拨测' : 'probe') : '';
+    const suffix = rejected ? (zh ? ' 不支持' : ' unsupported') : '';
+    return protocol + suffix + (origin ? (zh ? `（${origin}）` : ` (${origin})`) : '');
+  };
+  const evidence = [
+    ...(result.supported ?? []).map(p => label(p, false)),
+    ...(result.unsupported ?? []).map(p => label(p, true)),
+  ].join(' · ');
+  if (!evidence) return zh ? '未知' : 'Unknown';
+  return result.historical ? (zh ? '历史记录：' : 'Historical: ') + evidence : evidence;
 }
 
 function useHealthRowDisplay(row: HealthRow) {
@@ -113,7 +124,7 @@ function useHealthRowDisplay(row: HealthRow) {
     statusClass = 'text-destructive';
   }
 
-  const protocols = protocolEvidenceLabel(row.result);
+  const protocols = protocolEvidenceLabel(row.result, i18n.language);
 
   return {
     accountLabel: row.accountAlias || (row.accountId != null ? `#${row.accountId}` : '—'),
@@ -158,7 +169,7 @@ export function HealthRowView({ row }: { row: HealthRow }) {
           </span>
         )}
       </td>
-      <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">{display.protocols}</td>
+      <td className="px-3 py-2 text-xs text-muted-foreground break-words">{display.protocols}</td>
       <td className="px-3 py-2 text-xs text-success font-bold whitespace-nowrap">{display.latency}</td>
       <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">{display.lastChecked}</td>
     </tr>

@@ -266,9 +266,9 @@ async fn send_probe(
             let ok = status.is_success() && body_failure.is_none()
                 && parsed.as_ref().is_some_and(|v| crate::protocol::valid_success(protocol, v));
             if ok {
-                crate::protocol::observe_protocol(account, model, protocol, true, start);
+                crate::protocol::observe_probe(account, model, protocol, true, start);
             } else if parsed.as_ref().is_some_and(|v| crate::protocol::definite_protocol_rejection(status.as_u16(), v)) {
-                crate::protocol::observe_protocol(account, model, protocol, false, start);
+                crate::protocol::observe_probe(account, model, protocol, false, start);
             }
             let error = if ok {
                 String::new()

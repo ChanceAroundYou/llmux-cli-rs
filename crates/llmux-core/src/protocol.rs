@@ -199,7 +199,8 @@ pub fn default_protocol_for_profile(profile: &AccountProtocolProfile<'_>) -> Pro
 
 
 mod evidence;
-pub use evidence::{invalidate_account, observe_protocol, observed_protocols, plan_profile, plan_protocols, valid_success};
+pub(crate) use evidence::observe_probe;
+pub use evidence::{protocol_evidence, invalidate_account, observe_protocol, observed_protocols, plan_profile, plan_protocols, valid_success};
 
 /// Only a complete error envelope without execution data can authorize replay.
 pub fn rejection_only(data: &serde_json::Value) -> bool {

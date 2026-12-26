@@ -28,6 +28,7 @@ import { Pagination, paginate, paginationMeta } from '@/components/Models/Pagina
 import { ModelGridCard } from '@/components/Models/ModelGridCard';
 import { RouteDecisions } from '@/components/Models/RouteDecisions';
 import { ModelsHealthTab } from '@/components/Models/ModelsHealthTab';
+import { healthKey, mergeHealthRows } from '@/components/Models/healthRows';
 import type { ModelHealthResult } from '@/components/Models/types';
 
 const ALIAS_PAGE_SIZE = 12;
@@ -156,7 +157,6 @@ export default function Models() {
   const editingAliasId = editor?.kind === 'ordinary' ? (editor.editingId ?? null) : null;
   const editingAggregateId = editor?.kind === 'aggregate' ? (editor.editingId ?? null) : null;
   // 测速/健康按账户隔离：key = accountId:modelId（避免同名模型互串）
-  const healthKey = (accountId: number | null | undefined, modelId: string) => `${accountId ?? 'na'}:${modelId}`;
   const modelAccountId = (owned_by: string, modelId: string): number | null => {
     if (!modelByOwnerAndId.has(`${owned_by}:${modelId}`)) return null;
     const acc = accountByAlias.get(owned_by);
@@ -235,26 +235,7 @@ export default function Models() {
       }
       const data: any[] = await res.json();
       setHealthError(null);
-      setTestResults(prev => {
-        const next = { ...prev };
-        // 按 (account_id, model) 隔离写入，不再按裸 model 合并
-        data.forEach((row: any) => {
-          const key = healthKey(row.account_id, row.model);
-          if (next[key]?.loading) return;
-          next[key] = {
-            success: Boolean(row.success),
-            latency: row.latency,
-            error: row.error,
-            lastChecked: row.last_checked,
-            limitsCache: row.limits_cache,
-            limitsUpdatedAt: row.limits_cache_updated_at,
-            via: (row.supported?.[0] ?? row.via) ?? null,
-            supported: Array.isArray(row.supported) ? row.supported : undefined,
-            suspension: row.suspension ?? null,
-          };
-        });
-        return next;
-      });
+      setTestResults(prev => mergeHealthRows(prev, data));
     } catch (e) {
       console.error("Failed to fetch models health", e);
       setHealthError(e instanceof Error ? e.message : String(e));
@@ -303,27 +284,7 @@ export default function Models() {
   // summary 到位后把 health/queue 同步到本地 state（首屏不再等最慢一路）
   useEffect(() => {
     if (!healthCache?.length) return;
-    setTestResults(prev => {
-      const next = { ...prev };
-      for (const row of healthCache as any[]) {
-        const key = healthKey(row.account_id as number, row.model as string);
-        if (next[key]?.loading) continue;
-        next[key] = {
-          success: Boolean((row as any).success),
-          latency: (row as any).latency,
-          error: (row as any).error,
-          lastChecked: (row as any).last_checked,
-          limitsCache: (row as any).limits_cache,
-          limitsUpdatedAt: (row as any).limits_cache_updated_at,
-          via: ((row as any).supported?.[0] ?? (row as any).via) ?? null,
-          supported: Array.isArray((row as any).supported) ? (row as any).supported : undefined,
-          // 连续失败暂停（方案 A）。suspended 为 false 时也带着 failures，
-          // 卡片可显示「已连续失败 N 次」而还没到暂停阈值。
-          suspension: (row as any).suspension ?? null,
-        };
-      }
-      return next;
-    });
+    setTestResults(prev => mergeHealthRows(prev, healthCache));
   }, [healthCache]);
 
   const setQueueForScope = (scope: TestScope, status: QueueStatus) => {

@@ -70,6 +70,20 @@ test('health protocol evidence distinguishes unknown from historically unsupport
   assert.equal(protocolEvidenceLabel({ unsupported: ['responses'] }), 'responses unsupported');
 });
 
+test('both health loads keep mixed evidence, historical flags and pending probes', async () => {
+  const { mergeHealthRows } = await server.ssrLoadModule('/src/components/Models/healthRows.ts');
+  const { protocolEvidenceLabel } = await server.ssrLoadModule('/src/components/Models/ModelsHealthTab.tsx');
+  const pending = { loading: true, success: false };
+  const rows = mergeHealthRows({ '3:m': pending }, [
+    { account_id: 1, model: 'm', supported: ['chat'], unsupported: ['responses'], protocol_sources: { chat: 'traffic', responses: 'probe' } },
+    { account_id: 2, model: 'm', supported: ['messages'], historical: true },
+    { account_id: 3, model: 'm', success: 1 },
+  ]);
+  assert.equal(protocolEvidenceLabel(rows['1:m'], 'zh-CN'), 'chat（真实请求） · responses 不支持（拨测）');
+  assert.equal(protocolEvidenceLabel(rows['2:m'], 'zh'), '历史记录：messages');
+  assert.equal(rows['3:m'], pending);
+});
+
 test('health rows parse account keys and use the account index', () => {
   assert.deepEqual(parseHealthKey('12:org:model'), { accountId: 12, model: 'org:model' });
   assert.deepEqual(parseHealthKey('na:gpt-x'), { accountId: null, model: 'gpt-x' });

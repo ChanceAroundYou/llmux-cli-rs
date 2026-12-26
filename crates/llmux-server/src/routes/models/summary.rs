@@ -11,7 +11,7 @@ pub async fn get_models_summary(Extension(state): Extension<AppState>) -> Respon
         fetch_aliases(&state),
         fetch_aggregate_aliases(&state),
         fetch_accounts_light(&state),
-        fetch_health(&state),
+        super::health::fetch_health(&state),
         fetch_queue(&state),
     );
 
@@ -82,82 +82,6 @@ async fn fetch_accounts_light(state: &AppState) -> anyhow::Result<Value> {
                 "messages_endpoint": r.try_get::<Option<String>, _>("messages_endpoint").unwrap_or_default(),
                 "balance_status": crate::routes::accounts::balance_status(r),
                 "default_protocol": r.try_get::<Option<String>, _>("default_protocol").unwrap_or_default(),
-            })
-        })
-        .collect();
-    Ok(Value::Array(out))
-}
-
-async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
-    // 流量侧模型名折回展示名（gemini-pro 的 effort 变体 → 家族名），
-    // 与 models/health 同一口径；只聚合最新 id，不物化全历史。
-    let query = format!(
-        "WITH {LATEST_TRAFFIC_CTE} \
-         SELECT k.account_id, a.provider_id, k.model, a.limits_cache, a.limits_cache_updated_at, a.alias AS account_name, \
-                t.timestamp AS traffic_at, t.success AS traffic_ok, t.latency_ms AS traffic_latency, t.error_message AS traffic_err \
-         FROM ( \
-           SELECT account_id, model FROM latest_traffic \
-           UNION \
-           SELECT account_id, model FROM model_test_results \
-         ) k \
-         JOIN accounts a ON a.id = k.account_id \
-         LEFT JOIN latest_traffic lt ON lt.account_id = k.account_id AND lt.model = k.model \
-         LEFT JOIN usage_logs t ON t.id = lt.id \
-         ORDER BY k.account_id, k.model",
-        LATEST_TRAFFIC_CTE = super::LATEST_TRAFFIC_CTE,
-    );
-    let rows = sqlx::query(&query)
-        .fetch_all(&state.pool)
-        .await?;
-    let tests = llmux_core::probe::load_test_results(&state.pool).await;
-    let suspensions = llmux_core::probe::load_suspensions(&state.pool).await;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    let out: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            let limits_cache_str: Option<String> = r.try_get("limits_cache").unwrap_or_default();
-            let limits_cache: Value = limits_cache_str.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
-            let account_id = r.try_get::<i64, _>("account_id").unwrap_or_default();
-            let model = r.try_get::<String, _>("model").unwrap_or_default();
-            let test = tests.get(&(account_id, model.clone()));
-            // 同 health：展示层面合并「最近一次」，但只有手工拨测能覆盖真实流量
-            // —— 后台聚合探活每 300s 一轮，采信它等于用户永远看不到手工结果。
-            let traffic_at = r.try_get::<Option<i64>, _>("traffic_at").ok().flatten().unwrap_or(0);
-            let (success, latency, error, last_checked) = match test.filter(|t| t.is_manual() && t.checked_at > traffic_at) {
-                Some(t) => (t.success, t.latency_ms, t.error_message.clone(), t.checked_at),
-                None => (
-                    r.try_get::<Option<i64>, _>("traffic_ok").ok().flatten().unwrap_or_default(),
-                    r.try_get::<Option<i64>, _>("traffic_latency").ok().flatten().unwrap_or_default(),
-                    r.try_get::<Option<String>, _>("traffic_err").ok().flatten(),
-                    traffic_at,
-                )
-            };
-            let (supported, unsupported, historical) = super::health::protocol_labels(account_id, &model, test);
-            json!({
-                "account_id": r.try_get::<i64, _>("account_id").unwrap_or_default(),
-                "provider_id": r.try_get::<String, _>("provider_id").unwrap_or_default(),
-                "model": r.try_get::<String, _>("model").unwrap_or_default(),
-                "last_checked": last_checked,
-                "success": success,
-                "latency": latency,
-                "error": error,
-                "limits_cache": limits_cache,
-                "limits_cache_updated_at": r.try_get::<Option<String>, _>("limits_cache_updated_at").unwrap_or_default(),
-                "account_name": r.try_get::<String, _>("account_name").unwrap_or_default(),
-                // 探测到的可用协议（角标用）；只回显事实，不参与路由。
-                "supported": supported,
-                "unsupported": unsupported,
-                "historical": historical,
-                // 连续失败暂停状态（方案 A），与 health 同形。
-                "suspension": suspensions.get(&(account_id, model.clone())).map(|s| json!({
-                    "suspended": s.is_suspended(now_ms),
-                    "failures": s.consecutive_failures,
-                    "remaining_secs": s.remaining_secs(now_ms),
-                    "last_error": s.last_error,
-                })),
             })
         })
         .collect();

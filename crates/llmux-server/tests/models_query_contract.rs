@@ -263,16 +263,9 @@ async fn summary_and_health_keep_latest_gemini_normalization_and_test_semantics(
         get_models_summary(Extension(state.clone())).await,
     )
     .await;
-    // summary.health 与 /api/models/health 共用同一份查询语义（summary 一直不回
-    // 传单独的 `test` 对象，只回合并后的状态与 supported）。
-    let mut health_shared_fields = health.clone();
-    for row in health_shared_fields.as_array_mut().unwrap() {
-        row.as_object_mut().unwrap().remove("test");
-    }
-    assert_eq!(
-        summary["health"], health_shared_fields,
-        "summary.health 与 /api/models/health 必须同口径"
-    );
+    assert_eq!(summary["health"], health, "summary 必须保留拨测详情");
+    assert_eq!(manual_only["historical"], true);
+    assert_eq!(manual_only["protocol_sources"], json!({}));
     let accounts = summary["accounts"].as_array().expect("summary accounts");
     let gem = accounts.iter().find(|a| a["id"] == json!(1)).unwrap();
     assert_eq!(gem["category"], json!("gemini-pro"));

@@ -9,7 +9,7 @@ const SUCCESS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const REJECTION_TTL: Duration = Duration::from_secs(30 * 60);
 
 type Key = (i64, String, Protocol);
-struct Evidence { supported: bool, started: Instant, fingerprint: [u8; 32], profile: [u8; 32] }
+struct Evidence { source: &'static str, supported: bool, started: Instant, fingerprint: [u8; 32], profile: [u8; 32] }
 #[derive(Default)]
 struct Cache { entries: HashMap<Key, Evidence>, invalidated: HashMap<i64, Instant>, floor: Option<Instant> }
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -55,6 +55,15 @@ pub fn invalidate_account(id: i64) {
 }
 
 pub fn observe_protocol(account: &Account, model: &str, protocol: Protocol, supported: bool, started: Instant) {
+    record(account, model, protocol, supported, started, "traffic");
+}
+
+pub(crate) fn observe_probe(account: &Account, model: &str, protocol: Protocol, supported: bool, started: Instant) {
+    record(account, model, protocol, supported, started, "probe");
+}
+
+fn record(account: &Account, model: &str, protocol: Protocol, supported: bool, started: Instant, source: &'static str) {
+    let evidence = Evidence { source, supported, started, fingerprint: fingerprint(account), profile: profile_key(&account.into()) };
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     if c.invalidated.get(&account.id).copied().or(c.floor).is_some_and(|time| started <= time) { return; }
     let key = (account.id, model.to_owned(), protocol);
@@ -64,7 +73,7 @@ pub fn observe_protocol(account: &Account, model: &str, protocol: Protocol, supp
             c.entries.remove(&oldest);
         }
     }
-    c.entries.insert(key, Evidence { supported, started, fingerprint: fingerprint(account), profile: profile_key(&account.into()) });
+    c.entries.insert(key, evidence);
 }
 
 impl Evidence {
@@ -76,15 +85,30 @@ impl Evidence {
 
 /// Display only. Dispatch additionally verifies the current account fingerprint.
 pub fn observed_protocols(id: i64, model: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    let view = protocol_evidence(id, model);
+    (view.supported, view.rejected)
+}
+
+#[derive(Default)]
+pub struct ProtocolEvidence {
+    pub supported: Vec<&'static str>,
+    pub rejected: Vec<&'static str>,
+    pub sources: HashMap<&'static str, &'static str>,
+}
+
+pub fn protocol_evidence(id: i64, model: &str) -> ProtocolEvidence {
+    let mut view = ProtocolEvidence::default();
+    let mut key = (id, model.to_owned(), Protocol::Chat);
     let c = cache().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    let (mut yes, mut no) = (Vec::new(), Vec::new());
     for protocol in [Protocol::Chat, Protocol::Responses, Protocol::Messages] {
-        if let Some(e) = c.entries.get(&(id, model.to_owned(), protocol)).filter(|e| e.fresh(now)) {
-            if e.supported { yes.push(protocol.as_str()); } else { no.push(protocol.as_str()); }
+        key.2 = protocol;
+        if let Some(e) = c.entries.get(&key).filter(|e| e.fresh(now)) {
+            view.sources.insert(protocol.as_str(), e.source);
+            if e.supported { view.supported.push(protocol.as_str()); } else { view.rejected.push(protocol.as_str()); }
         }
     }
-    (yes, no)
+    view
 }
 
 pub fn plan_protocols(ingress: Option<Protocol>, account: &Account, model: &str) -> Vec<Protocol> {
@@ -150,6 +174,21 @@ mod tests {
             balance_provider: String::new(), balance_auth: String::new(), codex_auth_json: String::new(), category: "custom".into() }
     }
     #[test]
+    fn sources_follow_latest_valid_observation_per_protocol() {
+        let a = account(887645);
+        let old = Instant::now() - Duration::from_secs(1);
+        observe_probe(&a, "x", Protocol::Chat, false, old);
+        observe_protocol(&a, "x", Protocol::Chat, true, Instant::now());
+        observe_probe(&a, "x", Protocol::Chat, false, old);
+        observe_probe(&a, "x", Protocol::Messages, false, old);
+        let view = protocol_evidence(a.id, "x");
+        assert_eq!(view.sources["chat"], "traffic");
+        assert_eq!(view.sources["messages"], "probe");
+        assert_eq!(view.rejected, ["messages"]);
+        invalidate_account(a.id);
+        assert!(protocol_evidence(a.id, "x").sources.is_empty());
+    }
+    #[test]
     fn evidence_is_per_model_and_account_and_invalidation_is_scoped() {
         let a = account(887612); let b = account(887613);
         let start = Instant::now();
@@ -189,8 +228,8 @@ mod tests {
         let a = account(887614);
         let now = Instant::now();
         { let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-          c.entries.insert((a.id, "expired-success".into(), Protocol::Messages), Evidence { supported: true, started: now - SUCCESS_TTL, fingerprint: fingerprint(&a), profile: profile_key(&(&a).into()) });
-          c.entries.insert((a.id, "expired-rejection".into(), Protocol::Chat), Evidence { supported: false, started: now - REJECTION_TTL, fingerprint: fingerprint(&a), profile: profile_key(&(&a).into()) });
+          c.entries.insert((a.id, "expired-success".into(), Protocol::Messages), Evidence { source: "traffic", supported: true, started: now - SUCCESS_TTL, fingerprint: fingerprint(&a), profile: profile_key(&(&a).into()) });
+          c.entries.insert((a.id, "expired-rejection".into(), Protocol::Chat), Evidence { source: "traffic", supported: false, started: now - REJECTION_TTL, fingerprint: fingerprint(&a), profile: profile_key(&(&a).into()) });
         }
         assert_eq!(plan_protocols(Some(Protocol::Chat), &a, "expired-success")[0], Protocol::Chat);
         observe_protocol(&a, "fresh-rejection", Protocol::Chat, false, now);

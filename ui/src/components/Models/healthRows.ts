@@ -1,0 +1,31 @@
+import type { ModelHealthResult } from './types';
+
+export const healthKey = (accountId: number | null | undefined, model: string) => `${accountId ?? 'na'}:${model}`;
+
+type HealthRow = Pick<ModelHealthResult, 'latency' | 'error' | 'supported' | 'unsupported' | 'via' | 'historical' | 'suspension'> & {
+  account_id: number;
+  model: string;
+  success: number | boolean;
+  last_checked?: ModelHealthResult['lastChecked'];
+  limits_cache?: unknown;
+  limits_cache_updated_at?: string;
+  protocol_sources?: ModelHealthResult['protocolSources'];
+};
+
+export function mergeHealthRows(previous: Record<string, ModelHealthResult>, rows: HealthRow[]) {
+  const next = { ...previous };
+  for (const row of rows) {
+    const key = healthKey(row.account_id, row.model);
+    if (next[key]?.loading) continue;
+    const supported = Array.isArray(row.supported) ? row.supported : undefined;
+    next[key] = {
+      success: Boolean(row.success), latency: row.latency, error: row.error,
+      lastChecked: row.last_checked, limitsCache: row.limits_cache,
+      limitsUpdatedAt: row.limits_cache_updated_at, suspension: row.suspension ?? null,
+      via: supported?.[0] ?? row.via ?? null, supported,
+      unsupported: Array.isArray(row.unsupported) ? row.unsupported : undefined,
+      historical: row.historical, protocolSources: row.protocol_sources,
+    };
+  }
+  return next;
+}
