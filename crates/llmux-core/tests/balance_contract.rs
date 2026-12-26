@@ -560,6 +560,42 @@ fn oc_goat_no_exhaustion_shows_expiry() {
 }
 
 #[test]
+fn oc_goat_single_weekly_window_is_not_mislabeled_five_hour() {
+    let text = r#"{"usage":{"weekly":{"usagePercent":25,"resetInSec":300000}}}"#;
+    let v = oc_parse_subscription_goat(text).expect("parses one usage window");
+    let windows = v["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0]["label"], "本周");
+    assert_eq!(windows[0]["percent"], 75.0);
+    assert_eq!(v["summary"], "本周 75%");
+}
+
+#[test]
+fn oc_goat_single_unkeyed_usage_is_weekly() {
+    let text = r#"{"usage":{"usagePercent":25,"resetInSec":300000}}"#;
+    let v = oc_parse_subscription_goat(text).expect("parses unkeyed usage window");
+    assert_eq!(v["windows"][0]["label"], "本周");
+    assert_eq!(v["summary"], "本周 75%");
+}
+
+#[test]
+fn oc_goat_single_rolling_window_remains_five_hour() {
+    let text = r#"{"usage":{"rolling":{"usagePercent":25,"resetInSec":18000}}}"#;
+    let v = oc_parse_subscription_goat(text).expect("parses one rolling usage window");
+    assert_eq!(v["windows"][0]["label"], "5小时");
+    assert_eq!(v["summary"], "5小时 75%");
+}
+
+#[test]
+fn oc_goat_two_explicit_windows_keep_their_labels() {
+    let text = r#"{"usage":{"rolling":{"usagePercent":25,"resetInSec":18000},"weekly":{"usagePercent":40,"resetInSec":300000}}}"#;
+    let v = oc_parse_subscription_goat(text).expect("parses both windows");
+    assert_eq!(v["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(v["windows"][0]["label"], "5小时");
+    assert_eq!(v["windows"][1]["label"], "本周");
+}
+
+#[test]
 fn oc_goat_missing_monthly_keeps_two_windows() {
     // 上游某些负载只有 rolling/weekly（如早期形态），不得捏造本月
     let text = r#"{"usage":{"rolling":{"usagePercent":50,"resetInSec":3600},
@@ -604,6 +640,9 @@ fn commandcode_monthly_window_real_remaining() {
     let month_pct = windows[2]["percent"].as_f64().unwrap();
     assert!((month_pct - 49.97).abs() < 0.1, "本月剩余% 应约 50%，got {month_pct}");
     assert_eq!(windows[2]["resets_at"], expiry);
+    assert_eq!(windows[0]["time_kind"], "expiry");
+    assert_eq!(windows[2]["time_kind"], "expiry");
+    assert_ne!(windows[1]["time_kind"], "expiry");
     // B 折叠态 summary 不再带时间；E 时间为 CST 东八区（08:11Z → 16:11）
     let summary = v["summary"].as_str().unwrap();
     assert_eq!(summary, "5小时 100% · 本周 0% · 本月 50%");
@@ -766,6 +805,42 @@ fn chatgpt_detected_explicitly_and_by_host() {
 }
 
 #[test]
+fn chatgpt_single_usage_is_weekly() {
+    for limit in [
+        serde_json::json!({"primary_window":{"used_percent":25}}),
+        serde_json::json!({"primary_window":{"used_percent":25,"limit_window_seconds":604800},"secondary_window":null}),
+        serde_json::json!({"primary_window":{"used_percent":25},"secondary_window":{}}),
+        serde_json::json!({"secondary_window":{"used_percent":25}}),
+    ] {
+        let v = chatgpt_result(&serde_json::json!({"plan_type":"free", "rate_limit":limit}));
+        assert_eq!(v["windows"][0]["label"], "本周", "{v}");
+        assert_eq!(v["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(v["summary"], "free 本周余 75%");
+        assert_eq!(v["detail"], "本周余 75%");
+    }
+}
+
+#[test]
+fn chatgpt_models_classify_windows_independently() {
+    let v = chatgpt_result(&serde_json::json!({
+        "rate_limit":{"primary_window":{"used_percent":0}},
+        "additional_rate_limits":[
+            {"metered_feature":"A", "rate_limit":{"primary_window":{"used_percent":10},"secondary_window":{"used_percent":90}}},
+            {"limit_name":"B", "rate_limit":{"secondary_window":{"used_percent":100,"reset_at":123}}}
+        ]
+    }));
+    let w = v["windows"].as_array().unwrap();
+    assert_eq!(w.len(), 4);
+    assert_eq!(w[0]["label"], "本周");
+    assert_eq!(w[1]["label"], "A · 5小时");
+    assert_eq!(w[2]["label"], "A · 本周");
+    assert_eq!(w[2]["percent"], 10.0);
+    assert_eq!(w[3]["label"], "B · 本周");
+    assert_eq!(w[3]["resets_at"], 123000);
+    assert_eq!(w[3]["exceeded"], true);
+}
+
+#[test]
 fn chatgpt_usage_real_payload() {
     // 2026-10-11 ChatGPT Plus 实测形态（wham/usage）
     let v = chatgpt_result(&serde_json::json!({
@@ -782,12 +857,12 @@ fn chatgpt_usage_real_payload() {
     let windows = v["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 2, "{v}");
     // llmux 的 percent 是「剩余」：100 - used_percent
-    assert_eq!(windows[0]["label"], "5 小时");
+    assert_eq!(windows[0]["label"], "5小时");
     assert_eq!(windows[0]["percent"], 88.0);
     assert_eq!(windows[0]["exceeded"], false);
     // reset_at 是秒 → 毫秒
     assert_eq!(windows[0]["resets_at"], 1_760_000_000_000i64);
-    assert_eq!(windows[1]["label"], "每周");
+    assert_eq!(windows[1]["label"], "本周");
     assert_eq!(windows[1]["percent"], 59.0);
     // summary/detail 也报剩余比例
     assert!(v["summary"].as_str().unwrap().contains("plus"), "{v}");
@@ -815,7 +890,8 @@ fn chatgpt_unlimited_credits_and_additional_limits() {
     assert_eq!(windows[0]["percent"], 0.0, "{v}");
     // 用满 = exceeded
     assert_eq!(windows[0]["exceeded"], true);
-    assert_eq!(windows[1]["label"], "gpt-5.3-codex-spark");
+    assert_eq!(windows[0]["label"], "5小时");
+    assert_eq!(windows[1]["label"], "gpt-5.3-codex-spark · 本周");
     assert_eq!(windows[1]["percent"], 95.0);
     assert_eq!(v["rows"][0]["value"], "无限");
 }

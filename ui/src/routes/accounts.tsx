@@ -1,3 +1,4 @@
+import { groupWindows, windowTime, type BalanceWindow } from '@/lib/balance';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useAccountsStore } from '../stores/accounts';
 import { useModelsStore } from '../stores/models';
@@ -119,7 +120,7 @@ const BALANCE_AUTH_HELP: Record<string, string[]> = {
     '3. 余额查询选“阿里百炼”：折叠态常显可用余额 ¥；填了 LTAI…:Secret 才可展开查看“本月已用”，否则不可展开。',
   ],
   chatgpt: [
-    'ChatGPT 订阅用量走 chatgpt.com 的 wham/usage 接口，显示 Plus/Pro 的 5 小时与每周配额窗口。',
+    'ChatGPT 订阅用量走 chatgpt.com 的 wham/usage 接口，按套餐显示本周、5小时及模型专属额度。',
     '方式一（推荐）· Codex OAuth access_token：终端执行 cat ~/.codex/auth.json，复制 tokens.access_token（形如 eyJhbGciOi… 的三段 JWT）；',
     '方式二 · 网页登录 Cookie：浏览器登录 chatgpt.com → F12 → Application → Storage → Cookies → https://chatgpt.com，整串复制（或只复制 __Secure-next-auth.session-token 的 Value）；',
     '可带 Bearer 前缀，系统会自动剥离；凭据只用于余额查询，不影响转发。',
@@ -202,7 +203,7 @@ interface BalanceResult {
   ok: boolean;
   summary?: string;
   detail?: string;
-  windows?: { label: string; percent: number; resets_at?: number; exceeded?: boolean }[];
+  windows?: BalanceWindow[];
   rows?: { label: string; value: string }[];
   error?: string;
 }
@@ -250,62 +251,19 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
   const [open, setOpen] = useState(false);
   const hasData = !!balance;
   const showBtn = !unsupported;
-  // 拆出「模型组 · 窗口」两段（Antigravity 按模型组返回多窗口，如 Gemini Models × 每周/5小时）
-  const splitLabel = (label: string) => {
-    const i = label.indexOf(' · ');
-    return i >= 0 ? { group: label.slice(0, i), phase: label.slice(i + 3) } : { group: '', phase: label };
-  };
-  const shortGroup = (g: string) => {
-    const l = g.toLowerCase();
-    if (l.includes('gemini')) return 'Gemini';
-    if (l.includes('claude') || l.includes('gpt')) return 'Claude/GPT';
-    return g;
-  };
-  // 排序：Google 系（Gemini）模型组的窗口在前、同组相邻，组内再按 5小时 → 周 → 月
-  const sortedWindows = useMemo(() => {
-    const ws = balance?.windows ?? [];
-    if (ws.length === 0) return ws;
-    const phaseOrder = (phase: string) => {
-      if (phase.includes('每日') || phase.includes('日') || phase.includes('5') || phase.includes('小时') || phase.includes('滚动')) return 0;
-      if (phase.includes('周')) return 1;
-      if (phase.includes('月')) return 2;
-      return 3;
-    };
-    const groupOrder = (group: string) => {
-      const g = group.toLowerCase();
-      return g.includes('gemini') || g.includes('google') ? 0 : 1;
-    };
-    return [...ws].sort((a, b) => {
-      const ga = splitLabel(a.label);
-      const gb = splitLabel(b.label);
-      return groupOrder(ga.group) - groupOrder(gb.group) || phaseOrder(ga.phase) - phaseOrder(gb.phase);
-    });
-  }, [balance?.windows]);
-  // 按模型组把窗口聚成段（sortedWindows 已保证同组相邻、Gemini 组在前）
-  const windowGroups = useMemo(() => {
-    const groups: { group: string; windows: typeof sortedWindows }[] = [];
-    for (const w of sortedWindows) {
-      const { group } = splitLabel(w.label);
-      const last = groups[groups.length - 1];
-      if (last && last.group === group) last.windows.push(w);
-      else groups.push({ group, windows: [w] });
-    }
-    return groups;
-  }, [sortedWindows]);
-  // 仅当存在 windows 时才按订阅样式渲染；zen 钱包等 windows 为空但 rows 有余额时走计费分支
-  const hasWindows = sortedWindows.length > 0;
-  const isSubscription = hasWindows && (balance?.provider === 'commandcode' || balance?.provider === 'opencode' || balance?.provider === 'opencode-go' || balance?.provider === 'api123');
+  const windowGroups = useMemo(() => groupWindows(balance?.windows ?? []), [balance?.windows]);
   if (unsupported) return null;
 
   const collapsedContent = (() => {
     if (hasData && balance!.ok) {
       if (windowGroups.length > 0) {
-        // 收起：只显示第一组（Gemini）的百分比
+        // 收起：优先显示账户额度，否则显示第一组
         const first = windowGroups[0];
         return (
           <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs min-w-0">
+            {first.group && <span>{first.group}</span>}
             {first.windows.map(w => {
-              const { phase } = splitLabel(w.label);
+              const { phase } = w;
               return (
                 <span key={w.label} className="inline-flex items-center gap-1">
                   <span className="text-muted-foreground">{phase}</span>
@@ -335,7 +293,7 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
   })();
 
   const hasRows = (balance?.rows?.length ?? 0) > 0;
-  const canExpand = hasData && balance!.ok && (sortedWindows.length > 0 || hasRows);
+  const canExpand = hasData && balance!.ok && (windowGroups.length > 0 || hasRows);
 
   return (
     <div className="mt-2 rounded-lg border border-border/50 bg-muted/20 overflow-hidden">
@@ -370,7 +328,7 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
               )}
               <div className="space-y-2.5">
                 {g.windows.map((w, wi) => {
-                  const { phase } = splitLabel(w.label);
+                  const { phase } = w;
                   const pct = Math.round(w.percent);
                   const exhausted = !!w.exceeded;
                   const timeStr = w.resets_at ? formatAbsMs(w.resets_at) : '';
@@ -379,7 +337,7 @@ function BalanceLine({ account: acc, balance, loading, unsupported, onRefresh }:
                       <span className="text-xs font-semibold text-foreground whitespace-nowrap">{phase}</span>
                       <span className={cn('font-mono text-xs font-semibold tabular-nums shrink-0', exhausted ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
                       <span className="text-xs text-muted-foreground font-mono shrink-0">
-                        {timeStr ? (exhausted ? `重置于 ${timeStr}` : `过期于 ${timeStr}`) : '—'}
+                        {windowTime(timeStr, w.time_kind)}
                       </span>
                     </div>
                   );

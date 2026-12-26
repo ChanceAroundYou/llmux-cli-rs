@@ -1012,7 +1012,7 @@ pub fn api123_result(v: &Value) -> Value {
         if limit > 0.0 {
             let remaining = ((1.0 - daily_usage / limit) * 100.0).clamp(0.0, 100.0);
             let exceeded = remaining <= 0.5;
-            let reset_ms = api123_next_midnight_cst_ms().or(expires_ms);
+            let reset_ms = api123_next_midnight_cst_ms();
             wins.push(Win {
                 label: "每日",
                 remaining,
@@ -1026,8 +1026,7 @@ pub fn api123_result(v: &Value) -> Value {
             let remaining = ((1.0 - weekly_usage / limit) * 100.0).clamp(0.0, 100.0);
             let exceeded = remaining <= 0.5;
             let reset_ms = weekly_start_ms
-                .map(|ms| ms + 7 * 24 * 3600 * 1000)
-                .or(expires_ms);
+                .map(|ms| ms + 7 * 24 * 3600 * 1000);
             wins.push(Win {
                 label: "每周",
                 remaining,
@@ -1045,8 +1044,9 @@ pub fn api123_result(v: &Value) -> Value {
     let mut windows_json: Vec<Value> = Vec::new();
     for w in &wins {
         let mut obj = json!({ "label": w.label, "percent": w.remaining });
-        if let Some(ms) = w.reset_ms {
+        if let Some(ms) = w.reset_ms.or(expires_ms) {
             obj["resets_at"] = json!(ms);
+            if w.reset_ms.is_none() { obj["time_kind"] = json!("expiry"); }
         }
         if w.exceeded {
             obj["exceeded"] = json!(true);
@@ -1721,23 +1721,20 @@ pub fn commandcode_result(
         if total > 0.0 {
             let rem = c.get("monthlyCredits").and_then(Value::as_f64).unwrap_or(0.0);
             let remaining = (rem / total * 100.0).clamp(0.0, 100.0);
-            wins.push(Win { label: "本月", remaining, reset_ms: expiry_ms, exceeded: false });
+            wins.push(Win { label: "本月", remaining, reset_ms: None, exceeded: false });
         }
     }
-    // 5小时/本周 若无独立 resetAt（上游返回 0），用订阅过期时间兜底，避免展开态缺时间
-    for w in &mut wins {
-        if w.reset_ms.is_none() {
-            if let Some(ms) = expiry_ms { w.reset_ms = Some(ms); }
-            else if let Some(ref s) = expiry_raw { if let Some(ms) = parse_rfc3339_ms(s) { w.reset_ms = Some(ms); } }
-        }
-    }
+    let expiry_ms = expiry_ms.or_else(|| expiry_raw.as_deref().and_then(parse_rfc3339_ms));
     wins.sort_by_key(|w| match w.label { "5小时" => 0, "本周" => 1, "本月" => 2, _ => 3 });
 
     // 将 wins 转为前端 windows（percent=剩余%，resets_at=到期/重置 ms）
     let mut windows_json: Vec<Value> = Vec::new();
     for w in &wins {
         let mut obj = json!({ "label": w.label, "percent": w.remaining });
-        if let Some(ms) = w.reset_ms { obj["resets_at"] = json!(ms); }
+        if let Some(ms) = w.reset_ms.or(expiry_ms) {
+            obj["resets_at"] = json!(ms);
+            if w.reset_ms.is_none() { obj["time_kind"] = json!("expiry"); }
+        }
         if w.exceeded || w.remaining <= 0.5 { obj["exceeded"] = json!(true); }
         windows_json.push(obj);
     }
@@ -1748,6 +1745,8 @@ pub fn commandcode_result(
         let latest = exhausted.iter().filter_map(|w| w.reset_ms).max();
         if let Some(ms) = latest {
             (format!("重置于 {}", format_abs_ms(ms)), Some(ms))
+        } else if let Some(ms) = expiry_ms {
+            (format!("过期于 {}", format_abs_ms(ms)), Some(ms))
         } else {
             ("有窗口已耗尽".to_string(), None)
         }
@@ -2152,6 +2151,25 @@ fn oc_parse_subscription_inner(text: &str, goat: bool) -> Option<Value> {
         let mut monthly = None;
         oc_find_windows(&v, &mut rolling, &mut weekly, &mut monthly, 0, !goat);
         let renewal_ms = oc_find_renewal_ms(&v);
+        if goat && rolling.is_none() {
+            let single = v.get("usage").and_then(|usage| usage.as_object().and_then(|map| {
+                map.iter().find_map(|(key, value)| {
+                    let key = key.to_lowercase();
+                    let label = if key.contains("rolling") || key.contains("hour") || key.contains("5h") {
+                        "5小时"
+                    } else if key.contains("weekly") || key.contains("week") {
+                        "本周"
+                    } else {
+                        return None;
+                    };
+                    oc_parse_window(value, false).map(|window| (window, label))
+                })
+            }).or_else(|| oc_parse_window(usage, false).map(|window| (window, "本周"))))
+                .or_else(|| weekly.clone().map(|window| (window, "本周")));
+            if let Some((window, label)) = single {
+                return Some(oc_build_goat_single_window_value(window, label, renewal_ms));
+            }
+        }
         if let (Some(r), Some(w)) = (rolling, weekly) {
             return Some(oc_build_windows_value(goat, r, w, monthly, renewal_ms));
         }
@@ -2161,10 +2179,46 @@ fn oc_parse_subscription_inner(text: &str, goat: bool) -> Option<Value> {
     let rolling = oc_scan_window_full(text, "rollingUsage").or_else(|| oc_scan_window_full(text, "rolling"));
     let weekly = oc_scan_window_full(text, "weeklyUsage").or_else(|| oc_scan_window_full(text, "weekly"));
     let monthly = oc_scan_window_full(text, "monthlyUsage").or_else(|| oc_scan_window_full(text, "monthly"));
+    if goat && rolling.is_none() {
+        let loose_single = if text.contains("weekly") || text.contains("week") {
+            weekly.clone().or_else(|| oc_scan_window_full(text, "usage"))
+                .map(|window| (window, "本周"))
+        } else if text.contains("rolling") || text.contains("5h") || text.contains("hour") {
+            rolling.clone().or_else(|| oc_scan_window_full(text, "usage"))
+                .map(|window| (window, "5小时"))
+        } else {
+            oc_scan_window_full(text, "usage").map(|window| (window, "本周"))
+        };
+        if let Some((window, label)) = loose_single {
+            return Some(oc_build_goat_single_window_value(window, label, oc_scan_renewal_ms(text)));
+        }
+    }
     if let (Some(r), Some(w)) = (rolling, weekly) {
         return Some(oc_build_windows_value(goat, r, w, monthly, oc_scan_renewal_ms(text)));
     }
     None
+}
+
+/// Build a single Go usage window without inventing a 5-hour limit.
+fn oc_build_goat_single_window_value(window: Value, label: &str, renewal_ms: Option<u64>) -> Value {
+    let raw = window["percent"].as_f64().unwrap_or(0.0);
+    let pct = (100.0 - raw).clamp(0.0, 100.0);
+    let now_ms = now_ms_u64() as u64;
+    let resets_at = window
+        .get("resets_at")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+        .filter(|v| *v > 0)
+        .or_else(|| window.get("resets_in_sec").and_then(Value::as_u64).filter(|s| *s > 0).map(|s| now_ms + s * 1000));
+    let mut item = json!({"label": label, "percent": pct});
+    if let Some(ms) = resets_at { item["resets_at"] = json!(ms); }
+    if pct <= 0.5 { item["exceeded"] = json!(true); }
+    let detail = if item["exceeded"].as_bool() == Some(true) {
+        item["resets_at"].as_u64().map(|ms| format!("重置于 {}", format_abs_ms(ms))).unwrap_or_else(|| "有窗口已耗尽".to_string())
+    } else {
+        renewal_ms.map(|ms| format!("过期于 {}", format_abs_ms(ms))).unwrap_or_else(|| "Go 订阅用量".to_string())
+    };
+    let summary = format!("{} {:.0}%", label, pct);
+    ok_result("opencode-go", summary, detail, json!([item]), json!([]))
 }
 
 /// Build the normalized result from parsed windows.
@@ -2776,6 +2830,34 @@ async fn fetch_chatgpt(credential: &str, endpoints: &[String]) -> Result<Value> 
     Ok(chatgpt_result(&v))
 }
 
+// 每组独立判断：明确时长优先，否则只有两个有效用量时才按位置区分。
+fn chatgpt_windows(limit: &Value, group: Option<&str>) -> Vec<Value> {
+    let mut windows = Vec::new();
+    for (index, key) in ["primary_window", "secondary_window"].iter().enumerate() {
+        let w = &limit[*key];
+        let Some(used) = w["used_percent"].as_f64() else { continue };
+        let phase = match w["limit_window_seconds"].as_u64() {
+            Some(18000) => "5小时".to_string(),
+            Some(604800) => "本周".to_string(),
+            Some(86400) => "每日".to_string(),
+            Some(seconds) if seconds > 0 => format!("{seconds}秒"),
+            _ if index == 0 && limit["secondary_window"]["used_percent"].is_number() => "5小时".to_string(),
+            _ => "本周".to_string(),
+        };
+        let label = match group {
+            Some(name) => format!("{name} · {phase}"),
+            None => phase,
+        };
+        let remaining = 100.0 - used.clamp(0.0, 100.0);
+        let mut item = json!({"label": label, "percent": remaining, "exceeded": remaining <= 0.5});
+        if let Some(ms) = w["reset_at"].as_u64().and_then(|s| s.checked_mul(1000)).filter(|ms| *ms > 0) {
+            item["resets_at"] = json!(ms);
+        }
+        windows.push(item);
+    }
+    windows
+}
+
 /// Pure: build the ChatGPT subscription-usage result from the `wham/usage`
 /// payload. Exposed for contract tests.
 ///
@@ -2787,50 +2869,16 @@ pub fn chatgpt_result(v: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("ChatGPT")
         .to_string();
-    let primary = v.get("rate_limit").and_then(|r| r.get("primary_window"));
-    let secondary = v.get("rate_limit").and_then(|r| r.get("secondary_window"));
     let credits = v.get("credits");
-    let additional = v.get("additional_rate_limits").and_then(Value::as_array);
-
-    struct Win {
-        label: &'static str,
-        used: f64,
-        reset_ms: Option<u64>,
-    }
-    let mut wins: Vec<Win> = Vec::new();
-    let mut push_window = |label: &'static str, w: Option<&Value>| {
-        let Some(w) = w else { return };
-        let Some(used) = w.get("used_percent").and_then(Value::as_f64) else { return };
-        // reset_at 是秒；limit_window_seconds 只用来在缺失时兜底推算。
-        let reset_ms = w
-            .get("reset_at")
-            .and_then(Value::as_i64)
-            .filter(|s| *s > 0)
-            .map(|s| (s as u64) * 1000);
-        wins.push(Win { label, used: used.clamp(0.0, 100.0), reset_ms });
-    };
-    // primary = 5 小时窗口，secondary = 每周窗口（Codex 的默认两段）。
-    push_window("5 小时", primary);
-    push_window("每周", secondary);
-    for extra in additional.into_iter().flatten() {
-        let name = extra
-            .get("limit_name")
-            .and_then(Value::as_str)
-            .or_else(|| extra.get("metered_feature").and_then(Value::as_str))
-            .unwrap_or("额外限额");
-        let w = extra.get("rate_limit").and_then(|r| r.get("primary_window"));
-        // additional_rate_limits 的 label 来自上游，借用堆上的字符串——这里只能
-        // 放进 Vec 后再转 JSON，所以用 owned label。
-        if let Some(w) = w {
-            if let Some(used) = w.get("used_percent").and_then(Value::as_f64) {
-                let reset_ms = w
-                    .get("reset_at")
-                    .and_then(Value::as_i64)
-                    .filter(|s| *s > 0)
-                    .map(|s| (s as u64) * 1000);
-                wins.push(Win { label: Box::leak(name.to_string().into_boxed_str()), used: used.clamp(0.0, 100.0), reset_ms });
-            }
-        }
+    let mut windows_json = chatgpt_windows(&v["rate_limit"], None);
+    let describe = |w: &Value| format!("{}余 {}%", w["label"].as_str().unwrap_or_default(),
+        w["percent"].as_f64().unwrap_or_default().round());
+    let summary = windows_json.first().map(|w| format!("{plan} {}", describe(w))).unwrap_or(plan);
+    let detail = windows_json.last().map(describe).unwrap_or_else(|| "订阅配额".to_string());
+    for extra in v["additional_rate_limits"].as_array().into_iter().flatten() {
+        let name = extra["limit_name"].as_str().filter(|s| !s.is_empty())
+            .or_else(|| extra["metered_feature"].as_str()).unwrap_or("额外限额");
+        windows_json.extend(chatgpt_windows(&extra["rate_limit"], Some(name)));
     }
 
     // rows：额度余额（credits）+ 各窗口的重置时间
@@ -2844,32 +2892,6 @@ pub fn chatgpt_result(v: &Value) -> Value {
             _ => {}
         }
     }
-
-    let windows_json: Vec<Value> = wins
-        .iter()
-        .map(|w| {
-            let remaining = 100.0 - w.used;
-            let mut obj = json!({
-                "label": w.label,
-                "percent": remaining,
-                "exceeded": remaining <= 0.5,
-            });
-            if let Some(ms) = w.reset_ms {
-                obj["resets_at"] = json!(ms);
-            }
-            obj
-        })
-        .collect();
-
-    // summary：主窗口剩余百分比 + 计划名
-    let summary = match primary.and_then(|p| p.get("used_percent")).and_then(Value::as_f64) {
-        Some(used) => format!("{} 5h 余 {}%", plan, (100.0 - used.clamp(0.0, 100.0)).round()),
-        None => plan.clone(),
-    };
-    let detail = match secondary.and_then(|p| p.get("used_percent")).and_then(Value::as_f64) {
-        Some(used) => format!("每周窗口余 {}%", (100.0 - used.clamp(0.0, 100.0)).round()),
-        None => "订阅配额".to_string(),
-    };
 
     ok_result("chatgpt", summary, detail, json!(windows_json), json!(rows))
 }
