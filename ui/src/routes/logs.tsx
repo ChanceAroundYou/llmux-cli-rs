@@ -59,6 +59,7 @@ interface LogEntry {
   requestedModel?: string | null;
   aggregateAlias?: string | null;
   candidateIdx?: number | null;
+  protocolPath?: string | null;
   accountId: number;
   providerId: string;
   model: string;
@@ -77,6 +78,8 @@ interface LogEntry {
   accountName: string | null;
   clientIp?: string | null;
 }
+
+const formatProtocolPath = (log: Pick<LogEntry, 'protocolPath'>): string => log.protocolPath || '—';
 
 const PAGE_SIZE = 50;
 
@@ -534,6 +537,7 @@ export default function Logs() {
                   [t('logs.account'), detailLog.accountName || `#${detailLog.accountId}`],
                   [t('logs.alias', { defaultValue: '别名' }), inboundAlias(detailLog)],
                   [t('logs.candidateIndex', { defaultValue: '候选序号' }), detailLog.candidateIdx ?? '—'],
+                  [t('logs.protocolPath', { defaultValue: '协议路径' }), formatProtocolPath(detailLog)],
                   [t('logs.elapsed', { defaultValue: '耗时' }), detailLog.latencyMs ? fmtSec(netMs(detailLog.latencyMs, detailLog.ttftMs, detailLog.isStream)) : '—'],
                   [t('logs.ttft'), typeof detailLog.ttftMs === 'number' ? fmtSec(detailLog.ttftMs) : '—'],
                   [t('logs.input'), formatK(detailLog.inputTokens)],

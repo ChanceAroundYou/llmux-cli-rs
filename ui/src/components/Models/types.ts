@@ -15,5 +15,7 @@ export type ModelHealthResult = {
   limitsUpdatedAt?: string;
   via?: string | null;
   supported?: string[];
+  unsupported?: string[];
+  historical?: boolean;
   suspension?: SuspensionInfo | null;
 };

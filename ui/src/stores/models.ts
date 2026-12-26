@@ -24,7 +24,6 @@ export interface ModelAlias {
   /// 此前这里写成 `firstByteTimeoutSecs`，取到的永远是 undefined，
   /// 于是列表里的超时值和编辑弹窗的回填都是空的。
   first_byte_timeout_secs: number | null;
-  upstream_api?: string | null;
 }
 
 export interface Account {
@@ -36,7 +35,6 @@ export interface Account {
   chat_endpoint?: string | null;
   responses_endpoint?: string | null;
   messages_endpoint?: string | null;
-  default_protocol?: string | null;
 }
 
 export interface PerAccountMeta {
@@ -53,8 +51,7 @@ export interface AggregateCandidate {
   /// 这一候选来自哪条**聚合别名**（后端把那条聚合拍平进来时打的标记）。
   /// 与 `via_alias` 互斥；来源聚合被删后这张候选会在运行时被跳过、不计失败。
   via_aggregate?: string | null;
-  /// 来源别名自己强制的协议 / 配的首字节超时 —— 后端用它做保存侧告警与运行时取值。
-  upstream_api?: string | null;
+  /// 候选来源标记保留用于级联刷新；协议路由由网关自动决定。
   first_byte_timeout_secs?: number | null;
 }
 /// 提交给后端的候选：要么是一对 (账户, 模型)，要么是引用 ——
@@ -71,7 +68,6 @@ export interface AggregateAlias {
   /// 同上，来源是**聚合别名**的那一批（`via_aggregate`）。
   missing_aggregate_sources?: string[];
   interval_secs: number;
-  upstream_api?: string | null;
   /// 首字节超时（秒）。null = 走后端默认 30s（aggregate.rs 的 payload 用同一个字段名）。
   first_byte_timeout_secs?: number | null;
   /// 性能自适应调度开关（默认关闭）。开启后主候选拥塞、流式首包超时或软断路时避让到备用候选。
@@ -110,9 +106,9 @@ interface ModelsState {
   fetchAggregateAliases: () => Promise<void>;
   fetchAccounts: () => Promise<void>;
   fetchSummary: (signal?: AbortSignal) => Promise<{ queue?: ModelsState['queueCache'] } | null>;
-  addAlias: (alias: string, targetModel: string, providerId?: string, accountIds?: number[], preferredAccountId?: number, confirm?: boolean, upstreamApi?: string, firstByteTimeoutSecs?: number | null, id?: number) => Promise<void>;
+  addAlias: (alias: string, targetModel: string, providerId?: string, accountIds?: number[], preferredAccountId?: number, confirm?: boolean, firstByteTimeoutSecs?: number | null, id?: number) => Promise<void>;
   deleteAlias: (id: number) => Promise<void>;
-  saveAggregateAlias: (alias: string, candidates: AggregateCandidateInput[], intervalSecs?: number, confirm?: boolean, upstreamApi?: string, firstByteTimeoutSecs?: number | null, adaptive?: { split: boolean; maxSpillPct: number }, id?: number) => Promise<string[]>;
+  saveAggregateAlias: (alias: string, candidates: AggregateCandidateInput[], intervalSecs?: number, confirm?: boolean, firstByteTimeoutSecs?: number | null, adaptive?: { split: boolean; maxSpillPct: number }, id?: number) => Promise<string[]>;
   deleteAggregateAlias: (id: number) => Promise<void>;
   setAggregateActive: (id: number, active: number) => Promise<void>;
   setAggregateLock: (id: number, locked: boolean, active?: number) => Promise<void>;
@@ -318,7 +314,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     }
   },
 
-  addAlias: async (alias, targetModel, providerId, accountIds, preferredAccountId, confirm, upstreamApi, firstByteTimeoutSecs, id) => {
+  addAlias: async (alias, targetModel, providerId, accountIds, preferredAccountId, confirm, firstByteTimeoutSecs, id) => {
     try {
       const body: any = { alias, target_model: targetModel, provider_id: providerId };
       // 编辑态必须带上这条别名自己的主键：后端靠「同名且不是自己」判同名占用，
@@ -331,8 +327,6 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
         body.preferred_account_id = preferredAccountId;
       }
       if (confirm) body.confirm = true;
-      // downstreamMode (default/chat/responses/messages) → wire field upstream_api
-      body.upstream_api = upstreamApi ?? 'default';
       body.first_byte_timeout_secs = firstByteTimeoutSecs ?? null;
       const res = await apiFetch('/api/models/aliases', {
         method: 'POST',
@@ -369,9 +363,9 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     }
   },
 
-  saveAggregateAlias: async (alias, candidates, intervalSecs, confirm, upstreamApi, firstByteTimeoutSecs, adaptive, id) => {
+  saveAggregateAlias: async (alias, candidates, intervalSecs, confirm, firstByteTimeoutSecs, adaptive, id) => {
     try {
-      const body: any = { alias, candidates, ...(id == null ? { create: true } : { id }), interval_secs: intervalSecs ?? 300, ...(confirm ? { confirm: true } : {}), upstream_api: upstreamApi ?? 'default', ...(firstByteTimeoutSecs != null ? { first_byte_timeout_secs: firstByteTimeoutSecs } : {}), ...(adaptive ? { adaptive_split: adaptive.split, adaptive_max_spill_pct: adaptive.maxSpillPct } : {}) };
+      const body: any = { alias, candidates, ...(id == null ? { create: true } : { id }), interval_secs: intervalSecs ?? 300, ...(confirm ? { confirm: true } : {}), ...(firstByteTimeoutSecs != null ? { first_byte_timeout_secs: firstByteTimeoutSecs } : {}), ...(adaptive ? { adaptive_split: adaptive.split, adaptive_max_spill_pct: adaptive.maxSpillPct } : {}) };
       const res = await apiFetch('/api/aggregate-aliases', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!res.ok) { const data = await res.json(); const err: any = new Error(data.error || 'Failed to save aggregate alias'); err.code = data.code; err.conflict = data.conflict; err.status = res.status; throw err; }
       // 别名候选展开成了什么、丢了哪些停用账户、协议不一致 —— 只有后端知道，

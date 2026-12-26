@@ -14,19 +14,12 @@ import type {
 } from '@/stores/models';
 import {
   DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
-  DOWNSTREAM_MODES,
-  downstreamHintKey,
-  downstreamLabelKey,
-  fixedProtocolFor,
-  normalizeMode,
   routeDraft,
   routeKindForStrategy,
   strategies,
   strategyForRoute,
-  supports,
   type AggregateCandidateDraft,
   type AggregateDraft,
-  type DownstreamMode,
   type OrdinaryDraft,
   type RouteDraft,
   type Strategy,
@@ -69,7 +62,6 @@ export type RouteEditorProps = {
     accountIds?: number[],
     preferredAccountId?: number,
     confirm?: boolean,
-    upstreamApi?: string,
     firstByteTimeoutSecs?: number | null,
     id?: number,
   ) => Promise<void>;
@@ -78,7 +70,6 @@ export type RouteEditorProps = {
     candidates: AggregateCandidateInput[],
     intervalSecs?: number,
     confirm?: boolean,
-    upstreamApi?: string,
     firstByteTimeoutSecs?: number | null,
     adaptive?: { split: boolean; maxSpillPct: number },
     id?: number,
@@ -92,7 +83,6 @@ export type OverwriteConfirm =
     pending: {
       candidates: AggregateCandidateInput[];
       intervalSecs?: number;
-      upstreamApi: string;
       firstByteTimeoutSecs: number | null;
       adaptive: { split: boolean; maxSpillPct: number };
       id?: number;
@@ -106,7 +96,6 @@ export type OverwriteConfirm =
       provider: string;
       selectedAccountIds: number[];
       preferredAccountId: number | null;
-      downstreamMode: string;
       firstByteTimeoutSecs: number | null;
       id?: number;
     };
@@ -133,7 +122,6 @@ export function emptyOrdinaryDraft(alias = ''): OrdinaryDraft {
     provider: '',
     selectedAccountIds: [],
     preferredAccountId: null,
-    downstreamMode: 'default',
     firstByteTimeoutSecs: null,
   };
 }
@@ -142,7 +130,6 @@ export function emptyAggregateDraft(alias = '', adaptiveSplit = false): Aggregat
   return {
     id: null,
     alias,
-    downstreamMode: 'default',
     candidates: [{ account_id: '', model: '' }],
     firstByteTimeoutSecs: '',
     adaptiveSplit,
@@ -158,7 +145,6 @@ export function ordinaryDraftFromRoute(route: ModelAlias): OrdinaryDraft {
     provider: route.provider_id || '',
     selectedAccountIds: parseAccountIds(route.account_ids),
     preferredAccountId: route.preferred_account_id ?? null,
-    downstreamMode: normalizeMode((route as any).upstream_api),
     firstByteTimeoutSecs: route.first_byte_timeout_secs ?? null,
   };
 }
@@ -171,13 +157,11 @@ export function aggregateDraftFromRoute(agg: AggregateAlias): AggregateDraft {
     ...(c.aggregate_ref != null ? { aggregate_ref: c.aggregate_ref } : {}),
     ...(c.via_alias ? { via_alias: c.via_alias } : {}),
     ...(c.via_aggregate ? { via_aggregate: c.via_aggregate } : {}),
-    ...(c.upstream_api ? { upstream_api: c.upstream_api } : {}),
     ...(c.first_byte_timeout_secs != null ? { first_byte_timeout_secs: c.first_byte_timeout_secs } : {}),
   }));
   return {
     id: agg.id ?? null,
     alias: agg.alias,
-    downstreamMode: normalizeMode((agg as any).upstream_api),
     candidates: candidates.length ? candidates : [{ account_id: '', model: '' }],
     intervalSecs: (agg as any).interval_secs ?? undefined,
     firstByteTimeoutSecs: (agg as any).first_byte_timeout_secs ?? '',
@@ -208,7 +192,6 @@ export function buildAggregateCandidates(rows: AggregateCandidateDraft[]): Aggre
       model: c.model.trim(),
       ...(c.via_alias ? { via_alias: c.via_alias } : {}),
       ...(c.via_aggregate ? { via_aggregate: c.via_aggregate } : {}),
-      ...(c.upstream_api ? { upstream_api: c.upstream_api } : {}),
       ...(c.first_byte_timeout_secs != null ? { first_byte_timeout_secs: c.first_byte_timeout_secs } : {}),
     });
   }
@@ -243,7 +226,6 @@ export function RouteEditor(props: RouteEditorProps) {
   const ordinaryId = editingAliasId ?? (seed.kind === 'ordinary' ? seed.editingId ?? seed.route?.id ?? null : null);
   const aggregateId = editingAggregateId ?? (seed.kind === 'aggregate' ? seed.editingId ?? seed.route?.id ?? null : null);
 
-  const [modeNotice, setModeNotice] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [overwriteConfirm, setOverwriteConfirm] = useState<OverwriteConfirm | null>(null);
   const [targetFilter, setTargetFilter] = useState('');
@@ -275,10 +257,6 @@ export function RouteEditor(props: RouteEditorProps) {
   const kind = routeKindForStrategy(strategy);
   const effectiveOrdinary = { ...ordinary, alias };
   const effectiveAggregate = { ...aggregate, alias };
-  const selectedFixedProtocols = ordinary.selectedAccountIds.map(id => fixedProtocolFor(accountById.get(Number(id))));
-  const aliasFixedProtocol = selectedFixedProtocols.length > 0 && selectedFixedProtocols.every(p => p === selectedFixedProtocols[0])
-    ? selectedFixedProtocols[0] : null;
-  const aliasDownstreamMode = aliasFixedProtocol ?? (ordinary.downstreamMode || 'default');
 
   const preview = useMemo(() => buildRoutePreview({
     strategy,
@@ -320,28 +298,9 @@ export function RouteEditor(props: RouteEditorProps) {
     [aliases, alias],
   );
 
-  const aliasModeConflict = (aliasMode?: string | null) => {
-    const aggMode = aggregate.downstreamMode;
-    if (aggMode === 'default' || !aliasMode || aliasMode === 'default') return null;
-    return aliasMode === aggMode ? null : tr('modeConflict', { candidate: aliasMode, aggregate: aggMode });
-  };
-
   const handleAddAlias = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      if (aliasDownstreamMode !== 'default') {
-        const unsupported = ordinary.selectedAccountIds.filter(id => {
-          const acc = accountById.get(Number(id));
-          return acc ? !supports(acc, aliasDownstreamMode) : true;
-        });
-        if (unsupported.length > 0) {
-          setModeNotice(tr('unsupportedSelectedNotice', {
-            count: unsupported.length,
-            mode: t(downstreamLabelKey(aliasDownstreamMode)),
-          }));
-          return;
-        }
-      }
       await addAlias(
         alias,
         ordinary.target,
@@ -349,7 +308,6 @@ export function RouteEditor(props: RouteEditorProps) {
         ordinary.selectedAccountIds.length > 0 ? ordinary.selectedAccountIds : undefined,
         ordinary.preferredAccountId ?? undefined,
         undefined,
-        aliasDownstreamMode,
         ordinary.firstByteTimeoutSecs,
         ordinaryId ?? undefined,
       );
@@ -364,7 +322,6 @@ export function RouteEditor(props: RouteEditorProps) {
             provider: ordinary.provider,
             selectedAccountIds: [...ordinary.selectedAccountIds],
             preferredAccountId: ordinary.preferredAccountId,
-            downstreamMode: aliasDownstreamMode,
             firstByteTimeoutSecs: ordinary.firstByteTimeoutSecs,
             id: ordinaryId ?? undefined,
           },
@@ -372,14 +329,10 @@ export function RouteEditor(props: RouteEditorProps) {
         return;
       }
       if (err?.status === 409 && err?.code === 'alias_name_taken') {
-        setModeNotice(tr('nameTakenNotice', {
+        setSaveNotice(tr('nameTakenNotice', {
           name: alias,
           existing: err.existingId != null ? tr('existingIdSuffix', { id: err.existingId }) : '',
         }));
-        return;
-      }
-      if (err?.status === 409) {
-        setModeNotice(err?.message || tr('unsupportedModeDefault', { mode: ordinary.downstreamMode }));
         return;
       }
       console.error(err);
@@ -405,21 +358,6 @@ export function RouteEditor(props: RouteEditorProps) {
       }));
       return;
     }
-    const refMode = (c: AggregateCandidateDraft) => isAggregateRefRow(c)
-      ? aggregateByName.get(c.aggregate_ref!)?.upstream_api
-      : aliasByName.get(c.alias_ref!)?.upstream_api;
-    const refLabel = (c: AggregateCandidateDraft) => isAggregateRefRow(c)
-      ? tr('protocolClashRefAggregate', { name: c.aggregate_ref })
-      : tr('protocolClashRefAlias', { name: c.alias_ref });
-    const clash = rows.filter(c => aliasModeConflict(isAliasRefRow(c) ? refMode(c) : c.upstream_api));
-    if (clash.length > 0) {
-      setSaveNotice(tr('protocolClashNotice', {
-        list: clash.map(c => isAliasRefRow(c)
-          ? refLabel(c)
-          : tr('protocolClashItem', { id: c.account_id, model: c.model })).join(tr('listSeparator')),
-      }));
-      return;
-    }
     try {
       const timeout = aggregate.firstByteTimeoutSecs === '' ? null : Number(aggregate.firstByteTimeoutSecs);
       const notes = await saveAggregateAlias(
@@ -427,7 +365,6 @@ export function RouteEditor(props: RouteEditorProps) {
         candidates,
         aggregate.intervalSecs,
         undefined,
-        aggregate.downstreamMode || 'default',
         timeout,
         { split: aggregate.adaptiveSplit, maxSpillPct: aggregate.adaptiveMaxSpillPct },
         aggregateId ?? undefined,
@@ -441,7 +378,6 @@ export function RouteEditor(props: RouteEditorProps) {
           pending: {
             candidates,
             intervalSecs: aggregate.intervalSecs,
-            upstreamApi: aggregate.downstreamMode || 'default',
             firstByteTimeoutSecs: aggregate.firstByteTimeoutSecs === '' ? null : Number(aggregate.firstByteTimeoutSecs),
             adaptive: { split: aggregate.adaptiveSplit, maxSpillPct: aggregate.adaptiveMaxSpillPct },
             id: aggregateId ?? undefined,
@@ -464,7 +400,6 @@ export function RouteEditor(props: RouteEditorProps) {
           pd.candidates,
           pd.intervalSecs,
           true,
-          pd.upstreamApi,
           pd.firstByteTimeoutSecs,
           pd.adaptive,
           pd.id,
@@ -479,7 +414,6 @@ export function RouteEditor(props: RouteEditorProps) {
           pd.selectedAccountIds.length ? pd.selectedAccountIds : undefined,
           pd.preferredAccountId ?? undefined,
           true,
-          pd.downstreamMode || 'default',
           pd.firstByteTimeoutSecs,
           pd.id,
         );
@@ -585,8 +519,7 @@ export function RouteEditor(props: RouteEditorProps) {
                             .filter(g => !pickedAliasNames.has(g.alias))
                             .filter(g => !q || g.alias.toLowerCase().includes(q));
                           const pickAlias = (name: string) => {
-                            setModeNotice(null);
-                            setOrdinary({ ...ordinary, target: name, provider: '', selectedAccountIds: [], preferredAccountId: null, downstreamMode: 'default' });
+                            setOrdinary({ ...ordinary, target: name, provider: '', selectedAccountIds: [], preferredAccountId: null });
                             setTargetFilter('');
                             setTargetOpen(false);
                           };
@@ -595,7 +528,6 @@ export function RouteEditor(props: RouteEditorProps) {
                             const matchingAccounts = owners
                               ? activeAccounts.filter(a => owners.has(a.alias))
                               : [];
-                            setModeNotice(null);
                             setOrdinary({
                               ...ordinary,
                               target: id,
@@ -700,9 +632,8 @@ export function RouteEditor(props: RouteEditorProps) {
                     <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted/30 p-2">
                       {filteredBindings.map(acc => {
                         const checked = ordinary.selectedAccountIds.includes(acc.id);
-                        const unsupported = aliasDownstreamMode !== 'default' && !supports(acc, aliasDownstreamMode);
                         return (
-                          <label key={acc.id} className={cn('flex items-center gap-2 rounded px-2 py-1 cursor-pointer text-sm', unsupported ? 'bg-destructive/5 ring-1 ring-destructive/30' : 'hover:bg-muted/50')}>
+                          <label key={acc.id} className="flex items-center gap-2 rounded px-2 py-1 cursor-pointer text-sm hover:bg-muted/50">
                             <input
                               type="checkbox"
                               checked={checked}
@@ -716,11 +647,6 @@ export function RouteEditor(props: RouteEditorProps) {
                               }}
                             />
                             <span className="truncate">[{acc.provider_id}] {acc.alias}</span>
-                            {unsupported && (
-                              <span className="ml-auto shrink-0 text-[10px] font-bold text-destructive">
-                                {t('models.downstreamUnsupportedBadge', { mode: t(downstreamLabelKey(aliasDownstreamMode)) })}
-                              </span>
-                            )}
                           </label>
                         );
                       })}
@@ -760,50 +686,6 @@ export function RouteEditor(props: RouteEditorProps) {
                   />
                 </div>
 
-                <div className="space-y-1.5 border-t border-border pt-3">
-                  <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.downstreamMode')}</label>
-                  {aliasFixedProtocol ? (
-                    <>
-                      <p className="text-xs font-mono text-muted-foreground">{aliasFixedProtocol}</p>
-                      <p className="text-xs text-muted-foreground">
-                        {t('models.fixedProtocolHint', {
-                          category: t(`accounts.categoryOptions.${aliasFixedProtocol === 'chat' ? 'gemini-pro' : 'codex'}`),
-                          protocol: aliasFixedProtocol,
-                        })}
-                      </p>
-                      <p className="text-xs text-muted-foreground">{t(downstreamHintKey(aliasFixedProtocol))}</p>
-                    </>
-                  ) : (
-                    <>
-                      <select
-                        value={ordinary.downstreamMode}
-                        onChange={e => {
-                          const nextMode = e.target.value;
-                          const nextSelected = nextMode === 'default'
-                            ? ordinary.selectedAccountIds
-                            : ordinary.selectedAccountIds.filter(id => {
-                              const acc = accountById.get(Number(id));
-                              return acc ? supports(acc, nextMode) : false;
-                            });
-                          setModeNotice(null);
-                          setOrdinary({ ...ordinary, downstreamMode: nextMode, selectedAccountIds: nextSelected });
-                        }}
-                        className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm"
-                      >
-                        {DOWNSTREAM_MODES.map(m => (
-                          <option key={m} value={m}>{t(downstreamLabelKey(m))}</option>
-                        ))}
-                      </select>
-                      <p className="text-xs text-muted-foreground">
-                        {t(downstreamHintKey(ordinary.downstreamMode))}
-                        {ordinary.downstreamMode !== 'default' && t('models.downstreamHintValidate')}
-                      </p>
-                    </>
-                  )}
-                </div>
-                {modeNotice && (
-                  <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1.5">{modeNotice}</p>
-                )}
               </div>
             ) : (
               <div className="space-y-4">
@@ -904,11 +786,6 @@ export function RouteEditor(props: RouteEditorProps) {
                                       </span>
                                     </p>
                                   )}
-                                  {aliasRef && aliasModeConflict(ref?.upstream_api) && (
-                                    <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">
-                                      {aliasModeConflict(ref?.upstream_api)}
-                                    </p>
-                                  )}
                                   {aggregateRef && ref && ((ref as AggregateAlias).missing_alias_sources?.length || (ref as AggregateAlias).missing_aggregate_sources?.length) && (
                                     <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">
                                       {tr('aggregateRefStale', { alias: c.aggregate_ref })}
@@ -927,7 +804,6 @@ export function RouteEditor(props: RouteEditorProps) {
                                           account_id: e.target.value ? Number(e.target.value) : '',
                                           via_alias: undefined,
                                           via_aggregate: undefined,
-                                          upstream_api: undefined,
                                           first_byte_timeout_secs: undefined,
                                         };
                                         setAggregate({ ...aggregate, candidates: next });
@@ -949,7 +825,6 @@ export function RouteEditor(props: RouteEditorProps) {
                                           model: e.target.value,
                                           via_alias: undefined,
                                           via_aggregate: undefined,
-                                          upstream_api: undefined,
                                           first_byte_timeout_secs: undefined,
                                         };
                                         setAggregate({ ...aggregate, candidates: next });
@@ -1006,19 +881,6 @@ export function RouteEditor(props: RouteEditorProps) {
                                       )}
                                     </div>
                                   )}
-                                  {aliasModeConflict(c.upstream_api) && (
-                                    <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">
-                                      {aliasModeConflict(c.upstream_api)}
-                                    </p>
-                                  )}
-                                  {aggregate.downstreamMode !== 'default' && c.account_id !== '' && (() => {
-                                    const acc = accountById.get(Number(c.account_id));
-                                    return acc && !supports(acc, aggregate.downstreamMode) ? (
-                                      <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1">
-                                        {t('models.accountUnsupportedMode', { mode: t(downstreamLabelKey(aggregate.downstreamMode)) })}
-                                      </p>
-                                    ) : null;
-                                  })()}
                                 </>
                               )}
                             </div>
@@ -1075,22 +937,6 @@ export function RouteEditor(props: RouteEditorProps) {
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-muted-foreground uppercase">{t('models.downstreamMode')}</label>
-                  <select
-                    value={aggregate.downstreamMode}
-                    onChange={e => setAggregate({ ...aggregate, downstreamMode: e.target.value })}
-                    className="w-full h-10 px-3 py-2 rounded-md border border-input bg-background text-sm"
-                  >
-                    {DOWNSTREAM_MODES.map(m => (
-                      <option key={m} value={m}>{t(downstreamLabelKey(m))}</option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-muted-foreground">
-                    {t(downstreamHintKey(aggregate.downstreamMode))}
-                    {aggregate.downstreamMode !== 'default' && t('models.downstreamHintValidate')}
-                  </p>
-                </div>
                 {saveNotice && (
                   <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1.5">{saveNotice}</p>
                 )}

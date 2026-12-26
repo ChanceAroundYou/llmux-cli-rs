@@ -37,9 +37,7 @@ import { cn } from '../lib/utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { StatusDot } from '@/components/shared/StatusDot';
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-
-import { PROTOCOLS, type Protocol, toggleEndpoint, endpointPayload } from '../lib/account-endpoints';
+import { PROTOCOLS, type Protocol, endpointPayload } from '../lib/account-endpoints';
 type AccountCategory = 'custom' | 'codex' | 'zen' | 'gemini-pro';
 const ACCOUNT_CATEGORIES: AccountCategory[] = ['custom', 'codex', 'zen', 'gemini-pro'];
 
@@ -453,10 +451,10 @@ export default function Accounts() {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<any>(null);
-  const [formData, setFormData] = useState({ alias: '', category: 'custom' as AccountCategory, api_key: '', chat_endpoint: '', responses_endpoint: '', messages_endpoint: '', default_protocol: '', balance_provider: '', balance_auth: '' });
+  const [formData, setFormData] = useState({ alias: '', category: 'custom' as AccountCategory, api_key: '', chat_endpoint: '', responses_endpoint: '', messages_endpoint: '', balance_provider: '', balance_auth: '' });
   const [formEnabled, setFormEnabled] = useState<Record<Protocol, boolean>>({ chat: false, responses: false, messages: false });
   const [formShowKey, setFormShowKey] = useState(false);
-  const [editData, setEditData] = useState({ alias: '', category: 'custom' as AccountCategory, api_key: '', chat_endpoint: '', responses_endpoint: '', messages_endpoint: '', default_protocol: '', notes: '', balance_provider: '', balance_auth: '' });
+  const [editData, setEditData] = useState({ alias: '', category: 'custom' as AccountCategory, api_key: '', chat_endpoint: '', responses_endpoint: '', messages_endpoint: '', notes: '', balance_provider: '', balance_auth: '' });
   const [editEnabled, setEditEnabled] = useState<Record<Protocol, boolean>>({ chat: false, responses: false, messages: false });
   const [editShowKey, setEditShowKey] = useState(false);
   const [accountToDelete, setAccountToDelete] = useState<{ id: number; name: string } | null>(null);
@@ -560,15 +558,11 @@ export default function Accounts() {
     return [...new Set([...distinctUrls, ...own])];
   }, [distinctUrls, editingAccount]);
 
-  // 固定端点账户（codex / gemini-pro）的地址由后端钉死：表单里没有可配的端点，
-  // 所以也不该报「至少要启用一个端点」——那条规则只对 custom 账户成立。
   function endpoints(data: typeof formData, enabled: typeof formEnabled) {
     const fixed = fixedEndpointCategory(data.category);
     const available = PROTOCOLS.filter(p => enabled[p]);
     const error = fixed ? null : !available.length
-      ? t('accounts.needEndpoint', 'At least one endpoint must be enabled')
-      : !available.some(p => p === data.default_protocol)
-        ? t('accounts.defaultInEnabled', 'Default protocol must be one of the enabled endpoints') : null;
+      ? t('accounts.needEndpoint', 'At least one endpoint must be enabled') : null;
     return { fixed, available, error };
   }
   function renderEndpoints<T extends typeof formData>(data: T, enabled: typeof formEnabled,
@@ -581,34 +575,11 @@ export default function Accounts() {
           <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.endpoints', 'Endpoints')}</label>
           {PROTOCOLS.map(p => <EndpointRow key={p} label={p} enabled={enabled[p]}
             url={data[`${p}_endpoint`]} urls={urls}
-            onToggle={value => {
-              const next = toggleEndpoint(enabled, data.default_protocol, p, value);
-              setEnabled(next.enabled);
-              setData({ ...data, default_protocol: next.default_protocol });
-            }}
+            onToggle={value => setEnabled({ ...enabled, [p]: value })}
             onChange={value => setData({ ...data, [`${p}_endpoint`]: value })} />)}
           {config.error && (
             <p className="text-xs font-medium text-destructive">{config.error}</p>
           )}
-        </div>
-      )}
-
-      {!config.fixed && (
-        <div className="space-y-1.5">
-          <label className="text-xs font-bold text-muted-foreground uppercase">{t('accounts.defaultProtocol', 'Default protocol')}</label>
-          <ToggleGroup
-            type="single"
-            variant="outline"
-            value={data.default_protocol}
-            disabled={config.available.length === 0 || isValidating}
-            onValueChange={v => { if (v) setData({ ...data, default_protocol: v }); }}
-            className="justify-start flex-wrap"
-          >
-            {config.available.map(p => (
-              <ToggleGroupItem key={p} value={p} className="capitalize">{p}</ToggleGroupItem>
-            ))}
-          </ToggleGroup>
-          <p className="text-xs text-muted-foreground">{t('accounts.defaultProtocolHint', 'Used when a request does not specify a protocol')}</p>
         </div>
       )}
     </>;
@@ -638,7 +609,7 @@ export default function Accounts() {
       });
       setIsModalOpen(false);
       setEditingAccount(null);
-      setFormData({ alias: '', category: 'custom', api_key: '', chat_endpoint: '', responses_endpoint: '', messages_endpoint: '', default_protocol: '', balance_provider: '', balance_auth: '' });
+      setFormData({ alias: '', category: 'custom', api_key: '', chat_endpoint: '', responses_endpoint: '', messages_endpoint: '', balance_provider: '', balance_auth: '' });
       setFormEnabled({ chat: false, responses: false, messages: false });
       setFormShowKey(false);
       if (formData.category === 'codex' || formData.category === 'gemini-pro') {
@@ -670,7 +641,6 @@ export default function Accounts() {
       chat_endpoint: acc.chat_endpoint || '',
       responses_endpoint: acc.responses_endpoint || '',
       messages_endpoint: acc.messages_endpoint || '',
-      default_protocol: acc.default_protocol || '',
       notes: acc.notes || '',
       balance_provider: acc.balance_provider || '',
       balance_auth: '',

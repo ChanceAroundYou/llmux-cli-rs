@@ -62,6 +62,14 @@ test('cooldown formatting and per-card countdown render independently', () => {
   assert.equal(html, '<span>65|1:05</span>');
 });
 
+test('health protocol evidence distinguishes unknown from historically unsupported', async () => {
+  const { protocolEvidenceLabel } = await server.ssrLoadModule('/src/components/Models/ModelsHealthTab.tsx');
+  assert.equal(protocolEvidenceLabel({}), 'Unknown');
+  assert.equal(protocolEvidenceLabel({ supported: ['chat'], historical: true }), 'Historical: chat');
+  assert.equal(protocolEvidenceLabel({ unsupported: ['responses'], historical: true }), 'Historical: responses unsupported');
+  assert.equal(protocolEvidenceLabel({ unsupported: ['responses'] }), 'responses unsupported');
+});
+
 test('health rows parse account keys and use the account index', () => {
   assert.deepEqual(parseHealthKey('12:org:model'), { accountId: 12, model: 'org:model' });
   assert.deepEqual(parseHealthKey('na:gpt-x'), { accountId: null, model: 'gpt-x' });

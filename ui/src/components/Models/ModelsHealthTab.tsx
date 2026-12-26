@@ -82,6 +82,14 @@ function formatHealthTime(value: string | undefined, language: string): string {
   });
 }
 
+export function protocolEvidenceLabel(result: Pick<ModelHealthResult, 'supported' | 'unsupported' | 'historical'>): string {
+  const verified = result.supported?.length ? result.supported.join(' / ') : '';
+  const rejected = result.unsupported?.length ? `${result.unsupported.join(' / ')} unsupported` : '';
+  const evidence = [verified, rejected].filter(Boolean).join(' · ');
+  if (!evidence) return 'Unknown';
+  return result.historical ? `Historical: ${evidence}` : evidence;
+}
+
 function useHealthRowDisplay(row: HealthRow) {
   const { t, i18n } = useTranslation();
   const susp = row.result?.suspension;
@@ -105,9 +113,7 @@ function useHealthRowDisplay(row: HealthRow) {
     statusClass = 'text-destructive';
   }
 
-  const protocols = row.result?.supported?.length
-    ? row.result.supported.join(' / ')
-    : row.result?.via || '—';
+  const protocols = protocolEvidenceLabel(row.result);
 
   return {
     accountLabel: row.accountAlias || (row.accountId != null ? `#${row.accountId}` : '—'),

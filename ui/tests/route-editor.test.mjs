@@ -1,4 +1,3 @@
-// Run with node --test tests/route-editor.test.mjs from ui/.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -24,7 +23,7 @@ const refsMod = await server.ssrLoadModule('/src/components/Models/routeReferenc
 const textMod = await server.ssrLoadModule('/src/components/Models/routeEditorText.ts');
 
 const {
-  routeDraft, supports, fixedProtocolFor, strategyForRoute, routeKindForStrategy,
+  routeDraft, strategyForRoute, routeKindForStrategy,
   sameRouteStrategy, DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
 } = strategyMod;
 const {
@@ -92,12 +91,6 @@ test('strategy helpers preserve legacy routeDraft behavior and classify routes',
   assert.deepEqual(routeDraft('agg', 'adaptive'), { alias: 'agg', kind: 'aggregate', adaptiveSplit: true });
   assert.equal(routeDraft('   ', 'adaptive'), null);
 
-  assert.equal(fixedProtocolFor(accounts[3]), 'responses');
-  assert.equal(fixedProtocolFor(accounts[4]), 'chat');
-  assert.equal(fixedProtocolFor(accounts[0]), null);
-  assert.equal(supports(accounts[0], 'chat'), true);
-  assert.equal(supports(accounts[0], 'messages'), false);
-  assert.equal(supports(accounts[3], 'responses'), true);
   assert.equal(DEFAULT_FIRST_BYTE_TIMEOUT_SECS, 30);
 
   assert.equal(strategyForRoute('ordinary'), 'direct');
@@ -120,19 +113,19 @@ test('editor draft builders preserve every stored field and existing id', () => 
   assert.deepEqual(ordinary, {
     id: 11, alias: 'bound', target: 'model-1', provider: 'openai',
     selectedAccountIds: [1], preferredAccountId: null,
-    downstreamMode: 'chat', firstByteTimeoutSecs: 45,
+    firstByteTimeoutSecs: 45,
   });
 
   const aggregate = aggregateDraftFromRoute(aggregateAliases[0]);
   assert.equal(aggregate.id, 20);
   assert.equal(aggregate.alias, 'agg-one');
-  assert.equal(aggregate.downstreamMode, 'responses');
+  assert.ok(!('downstreamMode' in aggregate));
   assert.equal(aggregate.intervalSecs, 180);
   assert.equal(aggregate.firstByteTimeoutSecs, 60);
   assert.equal(aggregate.adaptiveSplit, true);
   assert.equal(aggregate.adaptiveMaxSpillPct, 40);
   assert.deepEqual(aggregate.candidates[0], {
-    account_id: 1, model: 'model-1', upstream_api: 'chat',
+    account_id: 1, model: 'model-1',
     first_byte_timeout_secs: 25, via_alias: 'bound',
   });
   assert.deepEqual(aggregate.candidates[1], {
@@ -155,7 +148,7 @@ test('aggregate payload builder keeps refs, provenance markers, timeouts and ski
     { account_id: '', model: '', alias_ref: '' },
   ]);
   assert.deepEqual(payload, [
-    { account_id: 1, model: 'model-1', via_alias: 'd4', upstream_api: 'chat', first_byte_timeout_secs: 25 },
+    { account_id: 1, model: 'model-1', via_alias: 'd4', first_byte_timeout_secs: 25 },
     { alias: 'bound' },
     { aggregate: 'agg-one' },
   ]);
@@ -247,7 +240,7 @@ test('ordinary redirect chains follow aliases and aggregates, and cycles/missing
   }, 'en');
   assert.equal(toAggregate.mode, 'redirect');
   assert.ok(toAggregate.rows.some(r => r.key.includes('agg-agg-one')));
-  assert.ok(toAggregate.issues.some(i => i.code === 'modeConflict'));
+  assert.ok(!toAggregate.issues.some(i => i.code === 'modeConflict'));
 });
 
 test('aggregate preview starts its path at the stored active candidate and marks lock at that candidate', () => {
@@ -288,7 +281,7 @@ test('aggregate preview starts its path at the stored active candidate and marks
   assert.ok(activeData.rows.some(r => r.key?.includes('agg-one-agg-one')) === false); // no nested self-ref issue
 });
 
-test('aggregate preview reports stale references, missing accounts/models and protocol conflicts', () => {
+test('aggregate preview reports stale references, missing accounts/models but ignores legacy protocol conflicts', () => {
   const stale = buildRoutePreview({
     strategy: 'fallback',
     alias: 'agg-stale',
@@ -317,8 +310,8 @@ test('aggregate preview reports stale references, missing accounts/models and pr
     }),
     aliases, aggregateAliases, accounts, models,
   }, 'en');
-  assert.ok(custom.issues.some(i => i.code === 'modeConflict' && i.level === 'error'));
-  assert.ok(custom.issues.some(i => i.code === 'accountUnsupported'));
+  assert.ok(!custom.issues.some(i => i.code === 'modeConflict' && i.level === 'error'));
+  assert.ok(!custom.issues.some(i => i.code === 'accountUnsupported'));
 
   const missingRef = buildRoutePreview({
     strategy: 'fallback', alias: 'bad-ref', ordinary: ord(),
@@ -432,10 +425,15 @@ test('RouteEditor exposes strategy switching, live preview and preserves ordinar
   assert.ok(source.includes('<RoutePreview data={preview} language={i18n?.language} />'));
   assert.ok(source.includes('adaptiveMaxSpillPct'));
   assert.ok(source.includes("adaptiveSplit: next === 'adaptive'"));
-  assert.ok(source.includes('downstreamMode'));
   assert.ok(source.includes('firstByteTimeoutSecs'));
   assert.ok(source.includes('preferredAccountId'));
   assert.ok(source.includes('account_ids'));
-  assert.ok(source.includes('upstream_api'));
   assert.ok(source.includes('first_byte_timeout_secs'));
+});
+
+test('route editor does not expose or submit protocol forcing', async () => {
+  const source = await readFile(new URL('../src/components/Models/RouteEditor.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /models\.downstreamMode/);
+  assert.doesNotMatch(source, /upstream_api:/);
+  assert.doesNotMatch(source, /protocolClashNotice/);
 });

@@ -4,9 +4,6 @@ import type { Account, AggregateAlias, AvailableModel, ModelAlias } from '@/stor
 import { isRedirect } from './routeReferences';
 import {
   DEFAULT_FIRST_BYTE_TIMEOUT_SECS,
-  fixedProtocolFor,
-  normalizeMode,
-  supports,
   type AggregateCandidateDraft,
   type AggregateDraft,
   type OrdinaryDraft,
@@ -197,7 +194,6 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
     acc: Account | undefined,
     owner: string,
     modelName: string,
-    modeForSupport: string,
     keyPrefix: string,
   ): PreviewRow => {
     if (!acc) {
@@ -214,21 +210,15 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
       badges.push(t('accountInactive', { name: acc.alias }));
       addIssue('warning', 'accountInactive', t('accountInactive', { name: acc.alias }), acc.alias);
     }
-    if (modeForSupport !== 'default' && !supports(acc, modeForSupport)) {
-      status = 'error';
-      const msg = t('accountUnsupported', { name: acc.alias, mode: modeForSupport });
-      badges.push(msg);
-      addIssue('error', 'accountUnsupported', msg, acc.alias);
-    }
     if (modelName) {
       const ownerModels = modelsByOwner.get(acc.alias) ?? [];
       const found = ownerModels.find(m => m.id === modelName);
       if (ownerModels.length > 0 && !found) {
-        status = status === 'error' ? status : 'warn';
+        status = 'warn';
         badges.push(t('modelMissing', { model: modelName, provider: acc.alias }));
         addIssue('warning', 'modelMissing', t('modelMissing', { model: modelName, provider: acc.alias }), modelName);
       } else if (found?.disabled) {
-        status = status === 'error' ? status : 'warn';
+        status = 'warn';
         badges.push(t('modelDisabled', { model: modelName }));
         addIssue('warning', 'modelDisabled', t('modelDisabled', { model: modelName }), modelName);
       }
@@ -239,10 +229,8 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
 
   const evaluateAggregate = (
     candidates: AggregateCandidateDraft[],
-    aggModeRaw: string,
     opts: { seededActive?: number | null; lockedFlag?: boolean; pending?: number | null; confirm?: number; storedMissingAlias?: string[]; storedMissingAggregate?: string[] } = {},
   ) => {
-    const aggMode = aggModeRaw || 'default';
     const lockedHere = !!opts.lockedFlag;
     if (lockedHere) locked = true;
     if (opts.seededActive != null) {
@@ -316,12 +304,6 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
             refBadges.push(t('aggregateRefStale', { alias: refName }));
             addIssue('warning', 'aggregateRefStale', t('aggregateRefStale', { alias: refName }), refName);
           }
-          if (aggMode !== 'default' && ref.upstream_api && ref.upstream_api !== 'default' && ref.upstream_api !== aggMode) {
-            status = 'error';
-            const msg = t('modeConflict', { candidate: ref.upstream_api, aggregate: aggMode });
-            addIssue('error', 'modeConflict', msg, refName);
-            refBadges.push(msg);
-          }
           const refTimeout = ref.first_byte_timeout_secs ?? DEFAULT_FIRST_BYTE_TIMEOUT_SECS;
           rows.push({
             key, label: `〔聚合〕${refName}`,
@@ -346,12 +328,6 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
         }
         const refBadges = [...badges];
         let status: PreviewStatus = 'ok';
-        if (aggMode !== 'default' && ref.upstream_api && ref.upstream_api !== 'default' && ref.upstream_api !== aggMode) {
-          status = 'error';
-          const msg = t('modeConflict', { candidate: ref.upstream_api, aggregate: aggMode });
-          addIssue('error', 'modeConflict', msg, refName);
-          refBadges.push(msg);
-        }
         const boundCount = parseAccountIds(ref.account_ids).length;
         const refTimeout = ref.first_byte_timeout_secs ?? DEFAULT_FIRST_BYTE_TIMEOUT_SECS;
         rows.push({
@@ -388,28 +364,16 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
         badgeList.push(t('accountInactive', { name: acc.alias }));
         addIssue('warning', 'accountInactive', t('accountInactive', { name: acc.alias }), acc.alias);
       }
-      if (aggMode !== 'default' && !supports(acc, aggMode)) {
-        status = 'error';
-        const msg = t('accountUnsupported', { name: acc.alias, mode: aggMode });
-        badgeList.push(msg);
-        addIssue('error', 'accountUnsupported', msg, acc.alias);
-      }
       const ownerModels = modelsByOwner.get(acc.alias) ?? [];
       const found = ownerModels.find(m => m.id === c.model);
       if (ownerModels.length > 0 && !found) {
-        status = status === 'error' ? status : 'warn';
+        status = 'warn';
         badgeList.push(t('modelMissing', { model: c.model, provider: acc.alias }));
         addIssue('warning', 'modelMissing', t('modelMissing', { model: c.model, provider: acc.alias }), c.model);
       } else if (found?.disabled) {
-        status = status === 'error' ? status : 'warn';
+        status = 'warn';
         badgeList.push(t('modelDisabled', { model: c.model }));
         addIssue('warning', 'modelDisabled', t('modelDisabled', { model: c.model }), c.model);
-      }
-      if (c.upstream_api && aggMode !== 'default' && c.upstream_api !== 'default' && c.upstream_api !== aggMode) {
-        status = 'error';
-        const msg = t('modeConflict', { candidate: c.upstream_api, aggregate: aggMode });
-        badgeList.push(msg);
-        addIssue('error', 'modeConflict', msg, c.via_alias || c.via_aggregate || undefined);
       }
       if (c.via_alias) {
         if (!aliasByName.has(c.via_alias)) {
@@ -443,9 +407,6 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
     const draft = ordinary;
     const selectedIds = draft.selectedAccountIds || [];
     const selectedAccounts = selectedIds.map(id => accountById.get(Number(id)));
-    const fixedProtocols = selectedIds.map(id => fixedProtocolFor(accountById.get(Number(id))));
-    const fixedProtocol = fixedProtocols.length > 0 && fixedProtocols.every(p => p === fixedProtocols[0])
-      ? fixedProtocols[0] : null;
     const storedOrdinary = input.editingOrdinaryId != null ? ordinaryById.get(Number(input.editingOrdinaryId)) : undefined;
     const emissionProvider = draft.provider || '';
     // Same rule as routeReferences::isRedirect: bound account_ids make this a
@@ -555,7 +516,7 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
           const tempRows: PreviewRow[] = [];
           // Evaluate into local rows by temporarily swapping? Simpler: run evaluator with a fresh capture is complex;
           // reuse evaluateAggregate, then move newly added rows under key prefix and restore route-level state.
-          evaluateAggregate(targetAgg.candidates as any[], targetAgg.upstream_api || 'default', {
+          evaluateAggregate(targetAgg.candidates as any[], {
             seededActive: active, lockedFlag: isLocked, pending: pending ?? null, confirm: targetAgg.confirm_count || 0,
           });
           for (let i = beforeRows; i < rows.length; i++) rows[i] = { ...rows[i], key: `agg-${targetAgg.alias}-${rows[i].key}` };
@@ -594,16 +555,9 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
       mode = 'direct';
       path.push(name || '?', emissionProvider ? `[${emissionProvider}] ${draft.target}` : draft.target);
       summary = path.join(' → ');
-      const effectiveMode = fixedProtocol ?? normalizeMode(draft.downstreamMode || 'default');
-      if (fixedProtocol) {
-        rows.push({
-          key: 'fixed-protocol', label: t('fixedProtocol', { mode: fixedProtocol }),
-          status: 'info', badges: [t('effectiveMode', { mode: effectiveMode })],
-        });
-      } else {
-        rows.push({ key: 'downstream', label: t('effectiveMode', { mode: effectiveMode }), status: 'ok' });
-      }
-      if (fixedProtocol) rows.push({ key: 'effective-mode', label: t('effectiveMode', { mode: effectiveMode }), status: 'ok' });
+      const effectiveMode = 'automatic';
+      rows.push({ key: 'effective-mode', label: t('effectiveMode', { mode: effectiveMode }), status: 'info' });
+
       // The provider's model catalogue is only authoritative when models are loaded.
       if (models.length > 0) {
         if (emissionProvider) {
@@ -640,7 +594,7 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
         rows.push({ key: 'accounts-count', label: t('boundAccounts', { count: selectedIds.length }), status: 'ok' });
         selectedIds.forEach((id, i) => {
           const acc = selectedAccounts[i];
-          const row = checkAccountRow(acc, String(id), '', effectiveMode, `acct-${id}`);
+          const row = checkAccountRow(acc, String(id), '', `acct-${id}`);
           rows.push(row);
         });
       }
@@ -687,7 +641,7 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
       else path.push(`${accountById.get(Number(c.account_id))?.alias ?? `#${c.account_id}`}:${c.model}`);
     }
     summary = path.join(' → ');
-    evaluateAggregate(draft.candidates, draft.downstreamMode, {
+    evaluateAggregate(draft.candidates, {
       seededActive,
       lockedFlag: !!stored?.locked,
       pending: stored?.pending_target ?? null,
@@ -713,8 +667,8 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
     });
     rows.push({
       key: 'agg-mode',
-      label: t('effectiveMode', { mode: draft.downstreamMode || 'default' }),
-      status: 'ok',
+      label: t('effectiveMode', { mode: 'automatic' }),
+      status: 'info',
     });
   }
 

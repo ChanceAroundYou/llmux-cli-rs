@@ -16,7 +16,6 @@ export interface Account {
   chat_endpoint: string | null;
   responses_endpoint: string | null;
   messages_endpoint: string | null;
-  default_protocol: string | null;
   balance_provider: string | null;
   balance_auth: string | null;
   // Activity (server-computed, read-only): rolling 5h/24h/7d + normalized score
@@ -41,8 +40,8 @@ interface AccountsState {
   keys: Record<number, string>;
   fetchAccounts: (force?: boolean) => Promise<void>;
   fetchAccountKey: (id: number) => Promise<string | null>;
-  addAccount: (account: { alias: string; provider_id: string; category?: 'custom' | 'codex' | 'zen' | 'gemini-pro'; api_key?: string; chat_endpoint?: string | null; responses_endpoint?: string | null; messages_endpoint?: string | null; default_protocol?: string; balance_provider?: string; balance_auth?: string; openai_compatible?: number; skip_validation?: boolean }) => Promise<number>;
-  updateAccount: (id: number, account: { alias?: string; provider_id?: string; category?: 'custom' | 'codex' | 'zen' | 'gemini-pro'; api_key?: string; chat_endpoint?: string | null; responses_endpoint?: string | null; messages_endpoint?: string | null; default_protocol?: string; balance_provider?: string; balance_auth?: string; notes?: string; openai_compatible?: number; skip_validation?: boolean }) => Promise<void>;
+  addAccount: (account: { alias: string; provider_id: string; category?: 'custom' | 'codex' | 'zen' | 'gemini-pro'; api_key?: string; chat_endpoint?: string | null; responses_endpoint?: string | null; messages_endpoint?: string | null; balance_provider?: string; balance_auth?: string; openai_compatible?: number; skip_validation?: boolean }) => Promise<number>;
+  updateAccount: (id: number, account: { alias?: string; provider_id?: string; category?: 'custom' | 'codex' | 'zen' | 'gemini-pro'; api_key?: string; chat_endpoint?: string | null; responses_endpoint?: string | null; messages_endpoint?: string | null; balance_provider?: string; balance_auth?: string; notes?: string; openai_compatible?: number; skip_validation?: boolean }) => Promise<void>;
   deleteAccount: (id: number) => Promise<void>;
   toggleActive: (id: number, currentStatus: number) => Promise<void>;
 }

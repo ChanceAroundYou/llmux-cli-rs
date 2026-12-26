@@ -52,9 +52,10 @@ test('aggregate create and edit explicitly identify their intent, including over
     return Response.json([]);
   };
   for (const id of [undefined, 37]) {
-    await store.getState().saveAggregateAlias('test', [], 180, true, 'chat', 75, {split:true,maxSpillPct:20}, id);
+    await store.getState().saveAggregateAlias('test', [], 180, true, 75, {split:true,maxSpillPct:20}, id);
   }
   assert.equal(posts[0].create, true);
+  assert.ok(posts.every(post => !('upstream_api' in post)));
   assert.equal(posts[1].id, 37);
   assert.ok(!posts[1].create);
   assert.equal(posts[1].first_byte_timeout_secs, 75);
