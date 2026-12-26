@@ -1899,3 +1899,33 @@ async fn non_stream_and_last_candidate_are_not_gated() {
         "non-streaming success must not record TTFT samples: {health:?}"
     );
 }
+
+#[tokio::test]
+async fn adaptive_quota_moves_only_the_exhausted_model_and_keeps_it_as_fallback() {
+    let _guard = TEST_LOCK.lock().await;
+    reset_globals();
+    let ctx = setup().await;
+    let balance = llmux_core::balance::chatgpt_result(&json!({
+        "rate_limit":{"primary_window":{"used_percent":99.5}},
+        "additional_rate_limits":[{"limit_name":"limited", "rate_limit":{"primary_window":{"used_percent":100}}}]
+    }));
+    sqlx::query("UPDATE accounts SET balance_provider='codex', limits_cache=?, limits_cache_updated_at=datetime('now') WHERE id=?")
+        .bind(balance.to_string()).bind(ctx.primary).execute(&ctx.state.pool).await.unwrap();
+    for (alias, model, expected) in [("quota-low", "limited", "BACKUP"), ("quota-ok", "other", "PRIMARY"), ("quota-retry", "limited", "PRIMARY")] {
+        if alias == "quota-retry" { ctx.mock.set("backup", Behavior::Status(503)); }
+        insert_aggregate(&ctx.state, alias, &[(ctx.primary, model), (ctx.backup, model)], None).await;
+        let resp = send_json(&ctx.app, "/v1/chat/completions", &chat_body(alias, "quota check", false), &[]).await;
+        let (status, raw) = response_text(resp).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert!(raw.contains(expected), "{alias}: {raw}");
+        if alias == "quota-low" {
+            assert_eq!(ctx.mock.hits("primary"), 0);
+            let d = serde_json::to_value(decision(alias).unwrap()).unwrap();
+            assert_eq!(d["reason"], "quota_preference");
+            assert_eq!(d["candidates"][0]["quota"], "model_exhausted");
+            assert_eq!(d["candidates"][1]["quota"], "unknown");
+        }
+    }
+    assert_eq!(ctx.mock.hits("backup"), 2);
+    assert_eq!(ctx.mock.hits("primary"), 2);
+}

@@ -86,6 +86,7 @@ impl RouteStrategy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteDecisionReason {
+    QuotaPreference,
     Primary,
     StickyBackup,
     CircuitOpen,
@@ -100,6 +101,7 @@ pub enum RouteDecisionReason {
 impl RouteDecisionReason {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::QuotaPreference => "quota_preference",
             Self::Primary => "primary",
             Self::StickyBackup => "sticky_backup",
             Self::CircuitOpen => "circuit_open",
@@ -126,6 +128,45 @@ pub struct RouteCandidateMetrics {
 #[serde(rename_all = "snake_case")]
 pub enum CandidateBlock { StaleSource, AccountOrProtocol, Cooldown, Unavailable }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSignal {
+    #[default]
+    Unknown,
+    Remaining,
+    AccountExhausted,
+    ModelExhausted,
+}
+
+impl QuotaSignal {
+    pub fn from_windows(balance: &serde_json::Value, model: &str, now_ms: i64) -> Self {
+        let mut signal = Self::Unknown;
+        for w in balance["windows"].as_array().into_iter().flatten() {
+            // Display thresholds and rounded labels are not evidence of exhaustion.
+            if let Some(reset) = w.get("resets_at") {
+                if reset.as_i64().is_none_or(|t| t <= now_ms) { continue; }
+            }
+            let Some(pct) = w["remaining_percent"].as_f64().filter(|v| (0.0..=100.0).contains(v)) else { continue };
+            let exhausted = match w["quota_scope"].as_str() {
+                Some("account") => Self::AccountExhausted,
+                Some("model") if w["quota_model"].as_str() == Some(model) => Self::ModelExhausted,
+                _ => continue,
+            };
+            if pct == 0.0 {
+                if exhausted == Self::AccountExhausted { return exhausted; }
+                signal = exhausted;
+            } else if signal == Self::Unknown {
+                signal = Self::Remaining;
+            }
+        }
+        signal
+    }
+
+    fn exhausted(self) -> bool {
+        matches!(self, Self::AccountExhausted | Self::ModelExhausted)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDecisionCandidate {
     pub index: usize,
@@ -139,6 +180,8 @@ pub struct RouteDecisionCandidate {
     pub selected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<CandidateBlock>,
+    #[serde(default)]
+    pub quota: QuotaSignal,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<RouteCandidateMetrics>,
     /// Metric keys without fresh enough data; `[]` means complete.
@@ -263,6 +306,7 @@ impl Default for CandidateAvailability {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CandidateSignals {
+    pub quota: QuotaSignal,
     /// Legacy fresh EWMA view retained for the stats/decision payload.
     pub performance: PerfFreshView,
     /// First-token/decode health view consumed by the adaptive planner.
@@ -507,7 +551,7 @@ impl SmartRouteRegistry {
             && active + 1 < len;
 
         let mut adaptive_plan: Option<AdaptivePlan> = None;
-        let mut adaptive_order: Vec<usize> = Vec::new();
+        let mut quota_changed = false;
         if use_adaptive {
             let adaptive_candidates: Vec<AdaptiveCandidate<'_>> = input
                 .candidates
@@ -545,7 +589,7 @@ impl SmartRouteRegistry {
             } else {
                 input.circuit
             };
-            let plan = adaptive::plan_adaptive_order(adaptive::AdaptivePlanInput {
+            let mut plan = adaptive::plan_adaptive_order(adaptive::AdaptivePlanInput {
                 alias: input.alias,
                 active,
                 candidates: &adaptive_candidates,
@@ -559,12 +603,12 @@ impl SmartRouteRegistry {
                 now: input.now,
                 circuit,
             });
-            adaptive_order = plan.order.clone();
+            quota_changed = prefer_quota(&mut plan, &input);
             adaptive_plan = Some(plan);
         }
 
-        let dispatch_order = match (use_adaptive, input.mode) {
-            (true, SmartRouteMode::Live) => adaptive_order.clone(),
+        let dispatch_order = match (adaptive_plan.as_mut(), input.mode) {
+            (Some(plan), SmartRouteMode::Live) => std::mem::take(&mut plan.order),
             _ => base_order.clone(),
         };
         let original_plan_target = first_eligible(&base_order, &input);
@@ -588,6 +632,8 @@ impl SmartRouteRegistry {
         let reason = if planned_target.is_none() && (adaptive_plan.is_none() || smart_target.is_none())
         {
             RouteDecisionReason::Unavailable
+        } else if quota_changed {
+            RouteDecisionReason::QuotaPreference
         } else if let Some(plan) = adaptive_plan.as_ref() {
             let mut reason = adaptive_reason(plan.reason);
             if input.mode == SmartRouteMode::Live {
@@ -671,6 +717,7 @@ impl SmartRouteRegistry {
                     .then_some(true),
                 selected: selected_index == Some(i),
                 blocked_by: Self::blocked_by(candidate, signals),
+                quota: signals.quota,
                 metrics: Some(RouteCandidateMetrics {
                     ttft_ms: signals.performance.ttft_ms.or(signals.health.fast_ttft),
                     tokens_per_sec: signals
@@ -739,6 +786,27 @@ fn adaptive_reason(reason: AdaptiveReason) -> RouteDecisionReason {
     }
 }
 
+// Keep circuit, overflow, sticky and trial precedence. Stable ordering retains
+// performance ranking within each tier. Never remove a fallback candidate.
+fn prefer_quota(plan: &mut AdaptivePlan, input: &RoutePlanInput<'_>) -> bool {
+    let exhausted = |i: usize| input.signals.get(i).is_some_and(|s| s.quota.exhausted());
+    if !plan.order.iter().copied().any(exhausted) { return false; }
+    let n = plan.order.len();
+    let range = match plan.reason {
+        AdaptiveReason::Primary => 0..n,
+        AdaptiveReason::HalfOpenTrial => 1..n,
+        AdaptiveReason::StickyBackup => 1..n-1,
+        AdaptiveReason::CircuitOpen | AdaptiveReason::ConcurrencyOverflow => 0..n-1,
+        _ => return false,
+    };
+    let before = first_eligible(&plan.order, input);
+    plan.order[range].sort_by_key(|&i| exhausted(i));
+    let after = first_eligible(&plan.order, input);
+    if before == after { return false; }
+    plan.planned_target = after;
+    true
+}
+
 fn first_eligible(order: &[usize], input: &RoutePlanInput<'_>) -> Option<usize> {
     order.iter().copied().find(|&i| {
         let Some(candidate) = input.candidates.get(i) else {
@@ -756,6 +824,7 @@ fn reason_text(
     strategy: RouteStrategy,
 ) -> String {
     let base = match reason {
+        RouteDecisionReason::QuotaPreference => "优先选择未确认耗尽的候选，额度耗尽的候选保留兜底",
         RouteDecisionReason::Primary if locked => "路由已锁定：仅按当前主候选计划",
         RouteDecisionReason::Primary => {
             if matches!(strategy, RouteStrategy::Adaptive) {
@@ -973,6 +1042,53 @@ mod tests {
             now,
             circuit,
         })
+    }
+
+    #[test]
+    fn quota_scope_reset_and_near_zero_are_independent_of_display_flags() {
+        use QuotaSignal::*;
+        let balance = crate::balance::chatgpt_result(&serde_json::json!({
+            "rate_limit":{"primary_window":{"used_percent":100,"reset_at":10}},
+            "additional_rate_limits":[{"limit_name":"m", "rate_limit":{
+                "primary_window":{"used_percent":100,"reset_at":20},
+                "secondary_window":{"used_percent":99.5,"reset_at":30}}}]
+        }));
+        let at = |model, ms| QuotaSignal::from_windows(&balance, model, ms);
+        assert_eq!(at("other", 9999), AccountExhausted);
+        assert_eq!(at("m", 9999), AccountExhausted);
+        assert_eq!(at("m", 10000), ModelExhausted);
+        assert_eq!(at("m-extra", 10000), Unknown);
+        assert_eq!(at("m", 20000), Remaining);
+        assert_eq!(at("m", 30000), Unknown);
+    }
+
+    #[test]
+    fn quota_preferences_respect_shadow_lock_fallback_and_all_depleted() {
+        use SmartRouteMode::*;
+        let now = Instant::now();
+        let c = candidates();
+        let run = |mode, locked, adaptive_enabled, all| {
+            let mut s = signals(c.len());
+            s[0].quota = QuotaSignal::AccountExhausted;
+            if all { for signal in &mut s { signal.quota = QuotaSignal::AccountExhausted; } }
+            SmartRouteRegistry::new().plan(RoutePlanInput {
+                alias: "quota", strategy: if adaptive_enabled { RouteStrategy::Adaptive } else { RouteStrategy::Fallback },
+                mode, active: 0, locked, recovery: false, streaming: false, adaptive_enabled,
+                est_prompt_tokens: 1, pin: None, primary_warm: false, primary_inflight: 0,
+                candidates: &c, signals: &s, hints: RequestHints::none(), observed_at: 1,
+                now, circuit: &mut PrimaryCircuit::new(now),
+            })
+        };
+        let shadow = run(Shadow, false, true, false);
+        assert_eq!(shadow.order, [0, 1, 2]);
+        assert_eq!(shadow.planned_target, Some(0));
+        assert_eq!(shadow.shadow_target, Some(1));
+        assert_eq!(shadow.decision.reason, RouteDecisionReason::QuotaPreference);
+        assert_eq!(run(Live, true, true, false).order, [0]);
+        assert_eq!(run(Live, false, false, false).order, [0, 1, 2]);
+        let all = run(Live, false, true, true);
+        assert_eq!(all.order, [0, 1, 2]);
+        assert_eq!(all.decision.reason, RouteDecisionReason::Primary);
     }
 
     #[test]

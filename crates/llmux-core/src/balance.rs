@@ -2190,7 +2190,7 @@ fn oc_build_windows_value(
                         .filter(|s| *s > 0)
                         .map(|s| now_ms + s * 1000)
                 });
-            let mut j = json!({ "label": label, "percent": pct });
+            let mut j = json!({ "label": label, "percent": pct, "quota_scope": "account" });
             if let Some(ms) = resets_at_opt { j["resets_at"] = json!(ms); }
             if pct <= 0.5 { j["exceeded"] = json!(true); }
             j
@@ -2797,6 +2797,8 @@ fn chatgpt_windows(limit: &Value, group: Option<&str>) -> Vec<Value> {
         };
         let remaining = 100.0 - used.clamp(0.0, 100.0);
         let mut item = json!({"label": label, "percent": remaining, "exceeded": remaining <= 0.5});
+        item["quota_scope"] = json!(if group.is_some() { "model" } else { "account" });
+        if let Some(name) = group { item["quota_model"] = json!(name); }
         if let Some(ms) = w["reset_at"].as_u64().and_then(|s| s.checked_mul(1000)).filter(|ms| *ms > 0) {
             item["resets_at"] = json!(ms);
         }
@@ -2825,7 +2827,11 @@ pub fn chatgpt_result(v: &Value) -> Value {
     for extra in v["additional_rate_limits"].as_array().into_iter().flatten() {
         let name = extra["limit_name"].as_str().filter(|s| !s.is_empty())
             .or_else(|| extra["metered_feature"].as_str()).unwrap_or("额外限额");
-        windows_json.extend(chatgpt_windows(&extra["rate_limit"], Some(name)));
+        let mut extra_windows = chatgpt_windows(&extra["rate_limit"], Some(name));
+        if name == "额外限额" {
+            for w in &mut extra_windows { w["quota_model"] = Value::Null; }
+        }
+        windows_json.extend(extra_windows);
     }
 
     // rows：额度余额（credits）+ 各窗口的重置时间

@@ -74,20 +74,24 @@ fn cached_balance(row: &sqlx::sqlite::SqliteRow, provider: &str) -> Option<(u64,
 
 /// Cache state only. Individual quota windows do not determine account availability.
 pub(crate) fn balance_status(row: &sqlx::sqlite::SqliteRow) -> &'static str {
+    fresh_balance(row).map_or_else(|status| status, |_| "fresh")
+}
+
+pub(crate) fn fresh_balance(row: &sqlx::sqlite::SqliteRow) -> Result<Value, &'static str> {
     use sqlx::Row;
     let explicit = row.try_get::<&str, _>("balance_provider").unwrap_or_default();
-    if explicit.trim().eq_ignore_ascii_case("none") { return "disabled"; }
+    if explicit.trim().eq_ignore_ascii_case("none") { return Err("disabled"); }
     let endpoints = balance_endpoints(row);
     let Some(kind) = llmux_core::balance::detect_kind(
         row.try_get("provider_id").unwrap_or_default(),
         &endpoints.iter().map(String::as_str).collect::<Vec<_>>(), explicit,
-    ) else { return "unknown"; };
-    let Some((at, value)) = cached_balance(row, kind.as_str()) else { return "unknown"; };
-    if value["ok"] == false { return "failed"; }
-    if value["refresh_failed"] == true { return "refresh_failed"; }
+    ) else { return Err("unknown"); };
+    let Some((at, value)) = cached_balance(row, kind.as_str()) else { return Err("unknown"); };
+    if value["ok"] == false { return Err("failed"); }
+    if value["refresh_failed"] == true { return Err("refresh_failed"); }
     match chrono_now_secs().checked_sub(at) {
-        Some(age) if age < BALANCE_TTL => "fresh",
-        _ => "stale",
+        Some(age) if age < BALANCE_TTL => Ok(value),
+        _ => Err("stale"),
     }
 }
 

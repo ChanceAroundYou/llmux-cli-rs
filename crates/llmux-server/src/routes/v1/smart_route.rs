@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
 use serde_json::Value;
-use sqlx::{QueryBuilder, Row, SqlitePool};
+use sqlx::{FromRow, QueryBuilder, Row, SqlitePool};
 
 use llmux_core::adaptive::PRIMARY_WARM_CACHE_TTL;
 use llmux_core::aggregate::AggregateCandidate;
@@ -59,6 +59,8 @@ pub fn hints_for_analysis(analysis: &RequestAnalysis) -> RequestHints {
 #[derive(Debug, sqlx::FromRow)]
 struct AccountProtocolRow {
     id: i64,
+    #[sqlx(skip)]
+    balance: Option<Value>,
     alias: String,
     category: String,
     base_url: Option<String>,
@@ -77,7 +79,7 @@ async fn load_accounts(
     let mut out = HashMap::new();
     for chunk in ids.chunks(400) {
         let mut qb: QueryBuilder<'_, sqlx::Sqlite> = QueryBuilder::new(
-            "SELECT id, alias, COALESCE(category, '') AS category, base_url, \
+            "SELECT id, alias, provider_id, balance_provider, limits_cache, unixepoch(limits_cache_updated_at) AS cache_ts, COALESCE(category, '') AS category, base_url, \
              anthropic_base_url, chat_endpoint, responses_endpoint, \
              messages_endpoint, default_protocol, COALESCE(is_active, 1) AS is_active \
              FROM accounts WHERE id IN (",
@@ -89,8 +91,11 @@ async fn load_accounts(
             }
         }
         qb.push(")");
-        let rows: Vec<AccountProtocolRow> = qb.build_query_as().fetch_all(pool).await?;
-        for row in rows {
+        for raw in qb.build().fetch_all(pool).await? {
+            let mut row = AccountProtocolRow::from_row(&raw)?;
+            if raw.try_get::<&str, _>("limits_cache").is_ok() {
+                row.balance = crate::routes::accounts::fresh_balance(&raw).ok();
+            }
             out.insert(row.id, row);
         }
     }
@@ -392,7 +397,13 @@ pub async fn evaluate_aggregate(
             } else {
                 availability_for(c, ingress, body, custom, &accounts, &cooling)
             };
+            let quota = accounts.get(&c.account_id).and_then(|row| {
+                let balance = row.balance.as_ref()?;
+                let model = super::compat::effective_model(&row.category, &c.model, body);
+                Some(smart_route::QuotaSignal::from_windows(balance, &model, observed_at))
+            }).unwrap_or_default();
             CandidateSignals {
+                quota,
                 performance: perf_views.get(i).copied().unwrap_or_default(),
                 health: healths.get(i).copied().unwrap_or_default(),
                 history: histories.get(i).copied().unwrap_or_default(),
@@ -464,10 +475,27 @@ pub async fn evaluate_aggregate(
 mod automatic_protocol_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn quota_loading_ignores_expired_failed_and_wrong_provider_caches() {
+        let state = crate::test_state().await;
+        for (age, provider, failed, expected) in [
+            (0, "codex", false, true), (-300, "codex", false, false),
+            (0, "codex", true, false), (0, "none", false, false), (0, "newapi", false, false),
+        ] {
+            let cache = serde_json::json!({"ok":true,"provider":"chatgpt","refresh_failed":failed});
+            let id = sqlx::query("INSERT INTO accounts(alias,provider_id,api_key,balance_provider,limits_cache,limits_cache_updated_at) VALUES(?,'custom','',?,?,datetime('now', ?))")
+                .bind(format!("{age}-{provider}-{failed}")).bind(provider).bind(cache.to_string())
+                .bind(format!("{age} seconds")).execute(&state.pool).await.unwrap().last_insert_rowid();
+            let accounts = load_accounts(&state.pool, &[id]).await.unwrap();
+            assert_eq!(accounts[&id].balance.is_some(), expected, "{age}-{provider}-{failed}");
+        }
+    }
+
     #[test]
     fn availability_ignores_legacy_forced_protocol_but_respects_inactive_and_cooling() {
         let candidate = AggregateCandidate { account_id: 7, model: "m".into(), upstream_api: Some("chat".into()), ..Default::default() };
         let row = AccountProtocolRow {
+            balance: None,
             id: 7, alias: "a".into(), category: "custom".into(), base_url: None,
             anthropic_base_url: None, chat_endpoint: None,
             responses_endpoint: Some("http://localhost/v1/responses".into()),
@@ -486,6 +514,7 @@ mod automatic_protocol_tests {
         let id = 988712;
         let mut candidate = AggregateCandidate { account_id: id, model: "one".into(), ..Default::default() };
         let row = AccountProtocolRow {
+            balance: None,
             id, alias: "a".into(), category: "codex".into(), base_url: None,
             anthropic_base_url: None, chat_endpoint: None, responses_endpoint: None,
             messages_endpoint: None, default_protocol: None, is_active: 1,
