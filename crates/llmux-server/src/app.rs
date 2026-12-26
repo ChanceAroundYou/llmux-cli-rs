@@ -586,6 +586,26 @@ pub async fn test_state() -> AppState {
 }
 
 
+// Trim in batches so a burst of distinct names does not scan the map on every miss.
+pub(crate) fn cache_insert<T>(cache: &mut HashMap<String, T>, key: String, value: T, expiry: impl Fn(&T) -> Instant) {
+    const LIMIT: usize = 512;
+    if cache.len() >= LIMIT && !cache.contains_key(&key) {
+        let now = Instant::now();
+        cache.retain(|_, entry| expiry(entry) > now);
+        if cache.len() >= LIMIT {
+            let mut deadlines: Vec<_> = cache.values().map(&expiry).collect();
+            let cutoff = *deadlines.select_nth_unstable(LIMIT / 8 - 1).1;
+            let mut remove = LIMIT / 8;
+            cache.retain(|_, entry| {
+                if remove == 0 || expiry(entry) > cutoff { return true; }
+                remove -= 1;
+                false
+            });
+        }
+    }
+    cache.insert(key, value);
+}
+
 impl AppState {
     pub async fn resolve_model_cached(&self, model_name: &str) -> anyhow::Result<ModelResolution> {
         let key = llmux_core::dispatcher::sanitize_model_name(model_name);
@@ -596,8 +616,7 @@ impl AppState {
         }
         let res = llmux_core::dispatcher::resolve_model(&self.pool, &key).await?;
         let mut guard = self.model_cache.lock().unwrap();
-        guard.insert(key.clone(), CachedModel { resolution: res.clone(), expires: Instant::now() + HOT_CACHE_TTL });
-        if guard.len() > 512 { guard.retain(|_, v| v.expires > Instant::now()); }
+        cache_insert(&mut guard, key, CachedModel { resolution: res.clone(), expires: Instant::now() + HOT_CACHE_TTL }, |v| v.expires);
         Ok(res)
     }
     pub async fn resolve_aggregate_cached(&self, model_name: &str) -> anyhow::Result<Option<AggregateResolution>> {
@@ -656,7 +675,7 @@ impl AppState {
             Some(r)
         } else { None };
         let _ = active; // keep for future probe logic
-        self.aggregate_cache.lock().unwrap().insert(key, CachedAggregate { resolution: res.clone(), expires: Instant::now() + HOT_CACHE_TTL });
+        cache_insert(&mut self.aggregate_cache.lock().unwrap(), key, CachedAggregate { resolution: res.clone(), expires: Instant::now() + HOT_CACHE_TTL }, |v| v.expires);
         Ok(res)
     }
     pub fn invalidate_aggregate_cache(&self, alias: &str) {
@@ -814,4 +833,20 @@ mod tests {
             HashSet::from([12])
         );
     }
+}
+
+#[tokio::test]
+async fn resolution_caches_stay_bounded_under_distinct_model_names() {
+    let state = test_state().await;
+    for i in 0..600 {
+        let key = format!("model-{i}");
+        state.resolve_model_cached(&key).await.unwrap();
+        state.resolve_aggregate_cached(&key).await.unwrap();
+    }
+    let ordinary = state.model_cache.lock().unwrap().len();
+    let aggregate = state.aggregate_cache.lock().unwrap().len();
+    assert!(ordinary <= 512 && aggregate <= 512, "ordinary={ordinary} aggregate={aggregate}");
+    let key = "model-599";
+    assert!(state.model_cache.lock().unwrap().contains_key(key));
+    assert!(state.aggregate_cache.lock().unwrap().contains_key(key));
 }

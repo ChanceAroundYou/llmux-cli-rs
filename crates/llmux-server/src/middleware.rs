@@ -42,8 +42,7 @@ pub async fn v1_auth_middleware(
                 let res = validate_api_key(&state.pool, &k).await;
                 if let Ok(ref c) = res {
                     let mut guard = state.auth_cache.lock().unwrap();
-                    guard.insert(k.clone(), crate::app::CachedAuth { ctx: c.clone(), expires: std::time::Instant::now() + crate::app::HOT_CACHE_TTL });
-                    if guard.len() > 512 { guard.retain(|_, v| v.expires > std::time::Instant::now()); }
+                    crate::app::cache_insert(&mut guard, k.clone(), crate::app::CachedAuth { ctx: c.clone(), expires: std::time::Instant::now() + crate::app::HOT_CACHE_TTL }, |v| v.expires);
                 }
                 res
             };
