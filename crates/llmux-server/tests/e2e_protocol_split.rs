@@ -131,7 +131,7 @@ async fn spawn_mock_upstreams() -> (String, String) {
                     "data: [DONE]\n\n",
                 ).to_string());
             }
-            axum::Json(chat_completion_body(if body["model"] == "d4x-resp-model" { "A-chat-exact" } else { "A-chat" })).into_response()
+            axum::Json(chat_completion_body("A-chat")).into_response()
         }))
         .route("/responses", axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
             if body["stream"].as_bool() == Some(true) {
@@ -2442,7 +2442,26 @@ async fn restricted_key_grants_name_entry_not_redirect_target() {
 /// 时才解析回 <alias>）。
 #[tokio::test]
 async fn prefixed_route_does_not_inherit_shorter_grant() {
-    let (upstream_a, _upstream_b) = spawn_mock_upstreams().await;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    // Count actual client requests, not asynchronous usage writes or alias probes.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_a = format!("http://{}", listener.local_addr().unwrap());
+    let mock = axum::Router::new().fallback(axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        let counter = counter.clone();
+        async move {
+            if body.to_string().contains("prefix-grant-marker") {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            axum::Json(chat_completion_body(match body["model"].as_str() {
+                Some("d4x-resp-model") => "A-chat-exact",
+                Some("d4x-model") => "A-chat-short",
+                _ => "unexpected model",
+            }))
+        }
+    }));
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let state = llmux_server::app::test_state().await;
     let app = llmux_server::app(state.clone());
     sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
@@ -2477,11 +2496,11 @@ async fn prefixed_route_does_not_inherit_shorter_grant() {
     // Phase 1 —— 库里还没有叫 "claude-d4x" 的别名：这个拼写只是 "d4x"
     // 的客户端写法，继承它的授权，按 chat 端点分派。
     let (code, resp, raw) = v1_post(app.clone(), "sk-pfx-short", "/v1/chat/completions",
-        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "hi"}]})).await;
+        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "prefix-grant-marker"}]})).await;
     assert_eq!(code, StatusCode::OK, "prefixed spelling of granted alias: {code} {raw}");
-    assert!(resp.to_string().contains("A-chat"), "resolved via d4x (chat): {raw}");
+    assert!(resp.to_string().contains("A-chat-short"), "resolved via d4x (chat): {raw}");
 
-    // Phase 2 —— 现在库里真有了叫 "claude-d4x" 的别名（responses 协议）。
+    // Phase 2 —— 现在库里真有了叫 "claude-d4x" 的别名。
     // 它自己是另一条路由，不能蹭 "d4x" 的授权。
     let (st, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
         "alias": "claude-d4x",
@@ -2492,21 +2511,18 @@ async fn prefixed_route_does_not_inherit_shorter_grant() {
     })).await;
     assert_eq!(st, StatusCode::OK, "real prefixed alias: {body:?}");
 
-    // is_test=0：保存别名后的后台拨测也会写 usage_logs，但标 is_test=1。
-    let rows_before = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_logs WHERE is_test = 0")
-        .fetch_one(&state.pool).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // 短授权不再覆盖真实的前缀路由，且被拒的请求不得触达上游。
     let (code, _resp, raw) = v1_post(app.clone(), "sk-pfx-short", "/v1/chat/completions",
-        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "hi"}]})).await;
+        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "prefix-grant-marker"}]})).await;
     assert_eq!(code, StatusCode::UNAUTHORIZED, "real prefixed route inherited the shorter grant: {raw}");
-    let rows_after = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_logs WHERE is_test = 0")
-        .fetch_one(&state.pool).await.unwrap();
-    assert_eq!(rows_before, rows_after, "a denied request must not dispatch");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "a denied request must not dispatch");
 
-    // 精确授权放行，且解析选中精确别名（responses → A-resp），不是剥前缀的写法。
+    // 精确授权放行，且解析选中精确别名，不是剥前缀的写法。
     let (code, resp, raw) = v1_post(app, "sk-pfx-full", "/v1/chat/completions",
-        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "hi"}]})).await;
+        json!({"model": "claude-d4x", "messages": [{"role": "user", "content": "prefix-grant-marker"}]})).await;
     assert_eq!(code, StatusCode::OK, "exact prefixed grant: {code} {raw}");
     assert!(resp.to_string().contains("A-chat-exact"), "exact alias must win over prefix stripping: {raw}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
