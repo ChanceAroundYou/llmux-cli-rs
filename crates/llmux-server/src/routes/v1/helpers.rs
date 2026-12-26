@@ -801,20 +801,23 @@ impl StreamCapture {
         const TAIL_FRACTION: usize = 3; // 尾部约占上限的 1/4
         let head_cap = self.max * TAIL_FRACTION / 4;
         let tail_cap = self.max - head_cap;
-        if self.head.len() < head_cap {
-            let take = (head_cap - self.head.len()).min(chunk.len());
-            self.head.extend_from_slice(&chunk[..take]);
-            if take < chunk.len() {
-                self.tail.extend_from_slice(&chunk[take..]);
+        let take = (head_cap - self.head.len()).min(chunk.len());
+        if take > 0 {
+            if self.head.capacity() * 2 > head_cap && self.head.len() + take > self.head.capacity() {
+                self.head.reserve_exact(head_cap - self.head.len());
             }
-        } else {
-            self.tail.extend_from_slice(chunk);
+            self.head.extend_from_slice(&chunk[..take]);
         }
-        if self.tail.len() > tail_cap {
-            let excess = self.tail.len() - tail_cap;
-            self.tail.drain(..excess);
-            self.dropped += excess;
-        }
+        // Trim before appending: Vec::drain doesn't release oversized allocations.
+        let rest = &chunk[take..];
+        if rest.is_empty() { return; }
+        let skip = rest.len().saturating_sub(tail_cap);
+        let keep = &rest[skip..];
+        let excess = (self.tail.len() + keep.len()).saturating_sub(tail_cap);
+        self.dropped += skip + excess;
+        self.tail.drain(..excess);
+        if self.tail.capacity() == 0 { self.tail.reserve_exact(tail_cap); }
+        self.tail.extend_from_slice(keep);
     }
 
     /// 头部 + （若有丢弃）标记 + 尾部。空则返回 `None`。
@@ -1576,6 +1579,15 @@ mod tests {
     }
 
     // --- StreamCapture: 有界头尾缓冲 ---------------------------------------
+
+    #[test]
+    fn capture_limits_allocations_for_concurrent_large_chunks() {
+        let chunk = vec![42; 1024 * 1024];
+        let mut streams: Vec<_> = (0..32).map(|_| StreamCapture::new(131072)).collect();
+        for c in &mut streams { c.push(&chunk); }
+        let allocated: usize = streams.iter().map(|c| c.head.capacity() + c.tail.capacity()).sum();
+        assert!(allocated <= 32 * 131072, "retained capacity: {allocated}");
+    }
 
     /// 未超上限时必须逐字节等于原文 —— 绝大多数流（p50 6KB）不该有任何损失。
     #[test]
