@@ -320,6 +320,11 @@ async fn mock_handler(
                 .body(Body::from_stream(ReceiverStream::new(rx)))
                 .unwrap()
         }
+        Behavior::Status(503) => Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error":{"code":"server_is_overloaded","message":"capacity rejected"}}"#))
+            .unwrap(),
         Behavior::Status(code) => Response::builder()
             .status(StatusCode::from_u16(code).unwrap())
             .header(header::CONTENT_TYPE, "application/json")
@@ -1268,9 +1273,9 @@ async fn pin_and_warm_written_on_first_frame_then_accounting_overwrites() {
         assert_eq!(warm.cached_tokens, 200);
     }
 
-    // Hard first-frame failure falls back and pins only the backup.
+    // Explicit capacity rejection falls back and pins only the backup.
     session_affinity::global().lock().unwrap().clear();
-    ctx.mock.set("primary", Behavior::SseError);
+    ctx.mock.set("primary", Behavior::Status(503));
     ctx.mock.set("backup", Behavior::sse("BACKUP"));
     insert_aggregate(
         &ctx.state,
@@ -1338,7 +1343,7 @@ async fn first_frame_hard_failures_keep_hard_three_confirm_and_exhaustion() {
     reset_globals();
     let ctx = setup().await;
 
-    ctx.mock.set("primary", Behavior::SseError);
+    ctx.mock.set("primary", Behavior::Status(503));
     ctx.mock.set("backup", Behavior::sse("BACKUP"));
     insert_aggregate(
         &ctx.state,
@@ -1400,10 +1405,12 @@ async fn first_frame_hard_failures_keep_hard_three_confirm_and_exhaustion() {
         )
         .await;
         let body = chat_body(alias, &format!("HARD FAIL {alias}"), true);
+        let before = (ctx.mock.hits("primary"), ctx.mock.hits("backup"));
         let resp = send_json(&ctx.app, "/v1/chat/completions", &body, &[]).await;
         let (status, raw) = response_text(resp).await;
-        assert_eq!(status, StatusCode::OK, "{alias}: {raw}");
-        assert!(raw.contains("BACKUP"), "{alias}: {raw}");
+        assert_eq!((ctx.mock.hits("primary"), ctx.mock.hits("backup")), (before.0 + 1, before.1));
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{alias}: {raw}");
+        assert!(!raw.contains("BACKUP"), "{alias}: {raw}");
         let hist = ctx
             .state
             .aggregate_router
@@ -1411,10 +1418,10 @@ async fn first_frame_hard_failures_keep_hard_three_confirm_and_exhaustion() {
             .unwrap()
             .candidate_history(alias, 2);
         assert_eq!(hist[0].last_status, Some(false), "{alias}");
-        assert_eq!(hist[1].last_status, Some(true), "{alias}");
+        assert_eq!(hist[1].last_status, None, "{alias}");
     }
 
-    // Both candidates hard-fail -> 502 and no pin.
+    // SSE error stops dispatch -> 502 and no pin.
     session_affinity::global().lock().unwrap().clear();
     ctx.mock.set("primary", Behavior::SseError);
     ctx.mock.set("backup", Behavior::Status(500));
@@ -1427,8 +1434,10 @@ async fn first_frame_hard_failures_keep_hard_three_confirm_and_exhaustion() {
     .await;
     let body = chat_body("ff-allfail", "FF ALL FAIL", true);
     let analysis = analyze_request(Ingress::ChatCompletions, &HeaderMap::new(), &body);
+    let before = (ctx.mock.hits("primary"), ctx.mock.hits("backup"));
     let resp = send_json(&ctx.app, "/v1/chat/completions", &body, &[]).await;
     let (status, _) = response_text(resp).await;
+    assert_eq!((ctx.mock.hits("primary"), ctx.mock.hits("backup")), (before.0 + 1, before.1));
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     {
         let aff = session_affinity::global().lock().unwrap();
@@ -1438,7 +1447,7 @@ async fn first_frame_hard_failures_keep_hard_three_confirm_and_exhaustion() {
         assert_eq!(aff.pin_count(), 0);
     }
 
-    // First-frame escape to a backup that fails (500) exhausts and returns 502
+    // First-frame timeout returns 502 without sending to the backup
     // instead of hanging or falsely succeeding.
     ctx.mock.set(
         "primary",
@@ -1455,8 +1464,10 @@ async fn first_frame_hard_failures_keep_hard_three_confirm_and_exhaustion() {
     let body = chat_body("ff-exhaust", "FF EXHAUSTED BACKUP", true);
     let analysis = analyze_request(Ingress::ChatCompletions, &HeaderMap::new(), &body);
     let started = Instant::now();
+    let before = (ctx.mock.hits("primary"), ctx.mock.hits("backup"));
     let resp = send_json(&ctx.app, "/v1/chat/completions", &body, &[]).await;
     let (status, _) = response_text(resp).await;
+    assert_eq!((ctx.mock.hits("primary"), ctx.mock.hits("backup")), (before.0 + 1, before.1));
     let elapsed = started.elapsed();
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(
@@ -1635,11 +1646,13 @@ async fn half_open_trial_lease_success_tps_failure_and_timeout() {
     open_primary_past(&ctx.state, ctx.primary, "hotmo-0", 91);
     let body = chat_body("ho-timeout", "HALF OPEN TIMEOUT TRY", true);
     let started = Instant::now();
+    let before = (ctx.mock.hits("primary"), ctx.mock.hits("backup"));
     let resp = send_json(&ctx.app, "/v1/chat/completions", &body, &[]).await;
     let (status, raw) = response_text(resp).await;
+    assert_eq!((ctx.mock.hits("primary"), ctx.mock.hits("backup")), (before.0 + 1, before.1));
     let elapsed = started.elapsed();
-    assert_eq!(status, StatusCode::OK, "{raw}");
-    assert!(raw.contains("BACKUP"), "{raw}");
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}");
+    assert!(!raw.contains("BACKUP"), "{raw}");
     assert!(
         elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(5),
         "elapsed={elapsed:?}"
@@ -1741,11 +1754,11 @@ async fn first_frame_escape_three_ingresses_and_cold_prefix_grace() {
         ("esc-responses", r_resp),
         ("esc-grace", r_grace),
     ] {
-        assert_eq!(status, StatusCode::OK, "{label}: {raw}");
-        assert!(raw.contains("BACKUP"), "{label}: {raw}");
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{label}: {raw}");
+        assert!(!raw.contains("BACKUP"), "{label}: {raw}");
     }
     assert_eq!(ctx.mock.hits("primary"), 4);
-    assert_eq!(ctx.mock.hits("backup"), 4);
+    assert_eq!(ctx.mock.hits("backup"), 0);
 
     for (alias, model) in [
         ("esc-chat", "esc-chat-0"),
@@ -1771,13 +1784,13 @@ async fn first_frame_escape_three_ingresses_and_cold_prefix_grace() {
             Some(false),
             "{alias}: first-frame escape must not record a hard failure"
         );
-        let entry = router.entries.get(alias).expect("entry after backup success");
+        let entry = router.entries.get(alias).expect("entry after timeout");
         assert_eq!(entry.confirm_count, 0, "{alias}");
         assert_eq!(entry.pending_target, None, "{alias}");
     }
 
     // Cold-prefix grace: a 16s escape cap fires far before base+prefill, so the
-    // circuit stays Closed while the request still escapes to the backup.
+    // circuit stays Closed and the timed-out request is not replayed.
     let d_grace = decision("esc-grace").unwrap();
     assert_eq!(d_grace.reason, RouteDecisionReason::FirstTokenEscape);
     assert!(d_grace.reason_text.contains("流式首帧超时"));

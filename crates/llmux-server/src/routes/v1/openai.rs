@@ -1490,7 +1490,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         );
     }
     let mut in_flight_guard: Option<llmux_core::smart_route::InFlightGuard> = None;
+    let mut visited = 0;
     'candidate: for (pos, &i) in order.iter().enumerate() {
+        visited = pos + 1;
         // A guard from a failed previous candidate ends before any skip checks or
         // waits for the next candidate; the stream handoff moves it into tracker.
         drop(in_flight_guard.take());
@@ -2225,7 +2227,8 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     if let (None, Some(reason)) = (last_attempt, attempts.incompatible) {
         return middleware::send_error(reason, "invalid_request_error", StatusCode::BAD_REQUEST, is_anthropic);
     }
-    let switched = state.aggregate_router
+    // A non-replayable error stops early. Unvisited backups did not fail.
+    let switched = visited == order.len() && state.aggregate_router
         .lock()
         .unwrap()
         .record_request_all_failed(&alias, len, Instant::now(), anchor_attempted);
