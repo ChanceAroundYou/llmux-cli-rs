@@ -421,8 +421,8 @@ async fn flagged_account_gets_estimated_usage_on_chat_conversion_path() {
             "alias": "lying-chat-relay",
             "provider_id": "custom",
             "api_key": "sk-mock",
-            "base_url": upstream,
-            "anthropic_base_url": upstream,
+            // Only Chat is served. Advertising Messages would select passthrough.
+            "chat_endpoint": upstream,
             "default_protocol": "chat",
             "skip_validation": true,
         }),
