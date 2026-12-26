@@ -571,7 +571,7 @@ async fn saving_the_referenced_alias_re_expands_the_aggregate() {
     let cookie = login(&app).await;
 
     let acct_a = create_account(&app, &cookie, "sync-a", &format!("{base}/fast")).await;
-    let acct_b = create_account(&app, &cookie, "sync-b", &format!("{base}/fast")).await;
+    let acct_b = create_account(&app, &cookie, "sync-b", &format!("{base}/slow")).await;
 
     let (st, body) = create_alias(&app, &cookie, "d4sync", "m-v1", vec![acct_a], None).await;
     assert_eq!(st, StatusCode::OK, "{body:?}");
@@ -590,6 +590,19 @@ async fn saving_the_referenced_alias_re_expands_the_aggregate() {
     assert_eq!(st, StatusCode::OK, "{body:?}");
     let row = aggregate_row(&app, &cookie, "agg-sync").await;
     assert_eq!(row["candidates"].as_array().unwrap()[0]["account_id"], json!(acct_a));
+    let (st, body) = api_post(
+        &app, &cookie, "/api/aggregate-aliases",
+        json!({"alias": "agg-sync-chain", "candidates": [{"aggregate": "agg-sync"}]}),
+    ).await;
+    assert_eq!(st, StatusCode::OK, "{body:?}");
+
+    // 热缓存必须在变更前填充，才能验证下一次派发不使用旧候选。
+    let (st, raw) = v1_post(&app, "sk-sync", "/v1/chat/completions", chat_request("agg-sync")).await;
+    assert_eq!(st, StatusCode::OK, "{raw}");
+    assert!(raw.contains("A-fast"), "{raw}");
+    let (st, raw) = v1_post(&app, "sk-sync", "/v1/chat/completions", chat_request("agg-sync-chain")).await;
+    assert_eq!(st, StatusCode::OK, "{raw}");
+    assert!(raw.contains("A-fast"), "{raw}");
 
     // 别名换模型、换账户（带着自己的主键，走正常的编辑路径）
     let (st, body) = create_alias(
@@ -616,7 +629,10 @@ async fn saving_the_referenced_alias_re_expands_the_aggregate() {
     // 运行时也要跟着新绑定走（缓存不失效就会仍打 acct_a）
     let (st, raw) = v1_post(&app, "sk-sync", "/v1/chat/completions", chat_request("agg-sync")).await;
     assert_eq!(st, StatusCode::OK, "{raw}");
-    assert!(raw.contains("A-fast"), "{raw}");
+    assert!(raw.contains("A-slow"), "{raw}");
+    let (st, raw) = v1_post(&app, "sk-sync", "/v1/chat/completions", chat_request("agg-sync-chain")).await;
+    assert_eq!(st, StatusCode::OK, "{raw}");
+    assert!(raw.contains("A-slow"), "{raw}");
 }
 
 // --- 5. 来源被删：运行时跳过，且不算「确认死」 ----------------------------------

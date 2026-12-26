@@ -329,6 +329,12 @@ async fn e2e_protocol_split_passthrough_and_fallback() {
         assert_eq!(st, StatusCode::OK, "alias {alias}: {body:?}");
     }
 
+    // Replay pre-existing rows directly: the save route may normalize legacy fields.
+    for (alias, legacy_mode) in [("of-chat", "chat"), ("of-resp", "responses"), ("of-msg", "messages")] {
+        sqlx::query("UPDATE model_aliases SET upstream_api = ? WHERE alias = ?")
+            .bind(legacy_mode).bind(alias).execute(&state.pool).await.unwrap();
+    }
+
     // Step 3: route matrix — every (alias, ingress) combo must land on the
     // upstream implied by its target protocol, proven by response markers.
     let ingresses: &[(&str, &str)] = &[
