@@ -5,6 +5,30 @@ pub mod responses;
 
 use crate::adapters::{join_upstream_url, Account, ProviderRequest};
 use serde_json::{json, Value};
+
+/// Chat, Messages and Responses may signal failure inside a 2xx body. Check only
+/// the envelope before conversion; incomplete turns and null errors are valid.
+pub fn upstream_failure(resp: &Value) -> Option<String> {
+    let err = resp.get("error").filter(|v| !v.is_null());
+    let failed = resp.get("status").and_then(Value::as_str) == Some("failed");
+    if !failed && err.is_none() {
+        return None;
+    }
+    let message = err
+        .and_then(|e| e.as_str().or_else(|| e.get("message")?.as_str())
+            .or_else(|| e.pointer("/error/message")?.as_str()))
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "upstream response failed".to_string());
+    let code = err
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .filter(|c| !c.trim().is_empty());
+    Some(match code {
+        Some(code) => format!("{code}: {message}"),
+        None => message,
+    })
+}
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

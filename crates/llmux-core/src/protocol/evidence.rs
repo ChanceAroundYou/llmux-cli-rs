@@ -1,0 +1,185 @@
+use super::{endpoint_for, Account, Protocol};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const MAX_RECORDS: usize = 8192;
+const SUCCESS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const REJECTION_TTL: Duration = Duration::from_secs(30 * 60);
+
+type Key = (i64, String, Protocol);
+struct Evidence { supported: bool, started: Instant, fingerprint: [u8; 32] }
+#[derive(Default)]
+struct Cache { entries: HashMap<Key, Evidence>, invalidated: HashMap<i64, Instant>, floor: Option<Instant> }
+static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+fn cache() -> &'static Mutex<Cache> { CACHE.get_or_init(|| Mutex::new(Cache::default())) }
+
+fn fingerprint(a: &Account) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for field in [a.category.as_str(), a.provider_id.as_str(), a.api_key.as_str(),
+        a.codex_auth_json.as_str(), a.base_url.as_deref().unwrap_or(""),
+        a.anthropic_base_url.as_deref().unwrap_or(""), a.chat_endpoint.as_deref().unwrap_or(""),
+        a.responses_endpoint.as_deref().unwrap_or(""), a.messages_endpoint.as_deref().unwrap_or("")] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+/// Invalidation also fences any in-flight observation started before the edit.
+/// Bound tombstones too; only overflow requires a conservative global floor.
+pub fn invalidate_account(id: i64) {
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    c.entries.retain(|(account_id, _, _), _| *account_id != id);
+    c.invalidated.insert(id, Instant::now());
+    if c.invalidated.len() > MAX_RECORDS {
+        if let Some((&old, &time)) = c.invalidated.iter().min_by_key(|(_, t)| **t) {
+            c.invalidated.remove(&old);
+            c.floor = Some(time);
+        }
+    }
+}
+
+pub fn observe_protocol(account: &Account, model: &str, protocol: Protocol, supported: bool, started: Instant) {
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if c.invalidated.get(&account.id).copied().or(c.floor).is_some_and(|time| started <= time) { return; }
+    let key = (account.id, model.to_owned(), protocol);
+    if c.entries.get(&key).is_some_and(|old| old.started >= started) { return; }
+    if !c.entries.contains_key(&key) && c.entries.len() >= MAX_RECORDS {
+        if let Some(oldest) = c.entries.iter().min_by_key(|(_, v)| v.started).map(|(k, _)| k.clone()) {
+            c.entries.remove(&oldest);
+        }
+    }
+    c.entries.insert(key, Evidence { supported, started, fingerprint: fingerprint(account) });
+}
+
+impl Evidence {
+    fn fresh(&self, now: Instant) -> bool {
+        let ttl = if self.supported { SUCCESS_TTL } else { REJECTION_TTL };
+        now.checked_duration_since(self.started).is_some_and(|age| age < ttl)
+    }
+}
+
+/// Display only. Dispatch additionally verifies the current account fingerprint.
+pub fn observed_protocols(id: i64, model: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    let c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let (mut yes, mut no) = (Vec::new(), Vec::new());
+    for protocol in [Protocol::Chat, Protocol::Responses, Protocol::Messages] {
+        if let Some(e) = c.entries.get(&(id, model.to_owned(), protocol)).filter(|e| e.fresh(now)) {
+            if e.supported { yes.push(protocol.as_str()); } else { no.push(protocol.as_str()); }
+        }
+    }
+    (yes, no)
+}
+
+pub fn plan_protocols(ingress: Option<Protocol>, account: &Account, model: &str) -> Vec<Protocol> {
+    let c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let fingerprint = fingerprint(account);
+    let now = Instant::now();
+    let mut choices = Vec::new();
+    for (index, protocol) in [Protocol::Chat, Protocol::Responses, Protocol::Messages].into_iter().enumerate() {
+        if account.category == "codex" && protocol != Protocol::Responses { continue; }
+        if account.category == "gemini-pro" && protocol != Protocol::Chat { continue; }
+        if endpoint_for(account, protocol).is_none() { continue; }
+        let evidence = c.entries.get(&(account.id, model.to_owned(), protocol)).filter(|e| {
+            e.fingerprint == fingerprint && e.fresh(now)
+        });
+        if evidence.is_some_and(|e| !e.supported) { continue; }
+        let known = evidence.is_some();
+        let same = ingress == Some(protocol);
+        let tier = match (known, same) { (true, true) => 0, (true, false) => 1, (false, true) => 2, _ => 3 };
+        let explicit = match protocol {
+            Protocol::Chat => account.chat_endpoint.as_deref().is_some_and(|x| !x.is_empty()),
+            Protocol::Responses => account.responses_endpoint.as_deref().is_some_and(|x| !x.is_empty()),
+            Protocol::Messages => account.messages_endpoint.as_deref().is_some_and(|x| !x.is_empty()) || account.anthropic_base_url.as_deref().is_some_and(|x| !x.is_empty()),
+        };
+        choices.push(((tier, !explicit, index), protocol));
+    }
+    choices.sort_by_key(|(rank, _)| *rank);
+    choices.into_iter().map(|(_, p)| p).collect()
+}
+
+pub fn valid_success(protocol: Protocol, data: &serde_json::Value) -> bool {
+    if crate::proxy::upstream_failure(data).is_some() { return false; }
+    match protocol {
+        Protocol::Chat => data.get("choices").and_then(|v| v.as_array()).is_some_and(|choices| choices.iter().any(|c| {
+            let message = &c["message"];
+            message["content"].is_string() || message["content"].is_array()
+                || message["tool_calls"].is_array() || message["function_call"].is_object()
+                || (message.is_object() && c["finish_reason"].is_string())
+        })),
+        Protocol::Messages => data.get("type").and_then(|v| v.as_str()) == Some("message") && data.get("role").and_then(|v| v.as_str()) == Some("assistant") && data.get("content").and_then(|v| v.as_array()).is_some(),
+        Protocol::Responses => matches!(data.get("status").and_then(|v| v.as_str()), Some("completed" | "incomplete")) && data.get("output").and_then(|v| v.as_array()).is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn account(id: i64) -> Account {
+        Account { id, alias: String::new(), provider_id: "custom".into(), api_key: String::new(),
+            base_url: Some("http://localhost".into()), anthropic_base_url: None, is_active: 1,
+            weight: 1, openai_compatible: 1, chat_endpoint: None, responses_endpoint: None,
+            messages_endpoint: Some("http://localhost".into()), default_protocol: None,
+            balance_provider: String::new(), balance_auth: String::new(), codex_auth_json: String::new(), category: "custom".into() }
+    }
+    #[test]
+    fn evidence_is_per_model_and_account_and_invalidation_is_scoped() {
+        let a = account(887612); let b = account(887613);
+        let start = Instant::now();
+        observe_protocol(&a, "x", Protocol::Messages, true, start);
+        observe_protocol(&b, "x", Protocol::Messages, true, start);
+        assert_eq!(plan_protocols(Some(Protocol::Chat), &a, "x")[0], Protocol::Messages);
+        assert_eq!(plan_protocols(Some(Protocol::Chat), &a, "y")[0], Protocol::Chat);
+        invalidate_account(a.id);
+        assert_eq!(plan_protocols(Some(Protocol::Chat), &a, "x")[0], Protocol::Chat);
+        assert_eq!(plan_protocols(Some(Protocol::Chat), &b, "x")[0], Protocol::Messages);
+        observe_protocol(&a, "x", Protocol::Messages, true, start);
+        assert_eq!(plan_protocols(Some(Protocol::Chat), &a, "x")[0], Protocol::Chat);
+    }
+    #[test]
+    fn late_observation_after_other_account_edit_is_kept() {
+        let a = account(887619);
+        let start = Instant::now();
+        invalidate_account(887620);
+        observe_protocol(&a, "x", Protocol::Chat, false, start);
+        assert!(!plan_protocols(None, &a, "x").contains(&Protocol::Chat));
+        assert_eq!(observed_protocols(a.id, "x"), (vec![], vec!["chat"]));
+        observe_protocol(&a, "x", Protocol::Chat, true, Instant::now());
+        observe_protocol(&a, "x", Protocol::Chat, false, start);
+        assert_eq!(observed_protocols(a.id, "x"), (vec!["chat"], vec![]));
+    }
+    #[test]
+    fn mirrored_chat_is_not_a_responses_endpoint() {
+        let mut a = account(887615);
+        assert_eq!(plan_protocols(Some(Protocol::Responses), &a, "m")[0], Protocol::Responses);
+        a.chat_endpoint = a.base_url.clone();
+        assert!(!plan_protocols(Some(Protocol::Responses), &a, "m").contains(&Protocol::Responses));
+        a.responses_endpoint = a.base_url.clone();
+        assert_eq!(plan_protocols(Some(Protocol::Responses), &a, "m")[0], Protocol::Responses);
+    }
+    #[test]
+    fn evidence_expires_by_observation_start() {
+        let a = account(887614);
+        let now = Instant::now();
+        { let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+          c.entries.insert((a.id, "expired-success".into(), Protocol::Messages), Evidence { supported: true, started: now - SUCCESS_TTL, fingerprint: fingerprint(&a) });
+          c.entries.insert((a.id, "expired-rejection".into(), Protocol::Chat), Evidence { supported: false, started: now - REJECTION_TTL, fingerprint: fingerprint(&a) });
+        }
+        assert_eq!(plan_protocols(Some(Protocol::Chat), &a, "expired-success")[0], Protocol::Chat);
+        observe_protocol(&a, "fresh-rejection", Protocol::Chat, false, now);
+        assert!(!plan_protocols(Some(Protocol::Chat), &a, "fresh-rejection").contains(&Protocol::Chat));
+        assert!(plan_protocols(Some(Protocol::Chat), &a, "expired-rejection").contains(&Protocol::Chat));
+    }
+    #[test]
+    fn valid_results_are_not_empty_error_shells() {
+        assert!(!valid_success(Protocol::Chat, &json!({"choices":[]})));
+        assert!(valid_success(Protocol::Chat, &json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})));
+        assert!(!valid_success(Protocol::Responses, &json!({"status":"failed","error":{"code":"bad"}})));
+        assert!(valid_success(Protocol::Responses, &json!({"status":"completed","output":[]})));
+        assert!(valid_success(Protocol::Messages, &json!({"type":"message","role":"assistant","content":[]})));
+    }
+}

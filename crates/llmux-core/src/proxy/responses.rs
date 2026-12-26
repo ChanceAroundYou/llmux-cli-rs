@@ -451,50 +451,7 @@ pub fn extract_responses_function_calls(resp: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// Extract a human-readable message from an upstream error value.
-fn error_message_of(err: &Value) -> Option<String> {
-    match err {
-        Value::Null => None,
-        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-        _ => err
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .or_else(|| err.as_str().map(str::to_string)),
-    }
-}
-
-/// Detect an upstream Responses body that represents a **failed** turn.
-///
-/// The codex backend reports capacity/rate errors (e.g. `server_is_overloaded`)
-/// as HTTP 200 with `{"status":"failed","error":{...}}` instead of a 4xx/5xx.
-/// Treating that as success is silently destructive: `responses_to_anthropic`
-/// and `responses_to_chat` turn it into an **empty** assistant message
-/// (`content: []` / no choices), the turn is booked as a healthy 0/0, and the
-/// aggregate router boosts a candidate that just failed. 2026-11-27 production
-/// (`gpt-6.2-astra` via codex) hit this on ~40% of requests.
-///
-/// Returns `Some("<code>: <message>")` for a failed body, `None` otherwise.
-/// `status: "incomplete"` (e.g. `max_output_tokens`) is **not** a failure.
-pub fn responses_failure(resp: &Value) -> Option<String> {
-    let err = resp.get("error").filter(|v| !v.is_null());
-    let failed = resp.get("status").and_then(Value::as_str) == Some("failed");
-    if !failed && err.is_none() {
-        return None;
-    }
-    let message = err
-        .and_then(error_message_of)
-        .unwrap_or_else(|| "upstream response failed".to_string());
-    let code = err
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        .filter(|c| !c.trim().is_empty());
-    Some(match code {
-        Some(code) => format!("{code}: {message}"),
-        None => message,
-    })
-}
+pub use super::upstream_failure as responses_failure;
 
 fn token_limit_reached(resp: &Value) -> bool {
     resp["status"] == "incomplete" && resp["incomplete_details"]["reason"] == "max_output_tokens"

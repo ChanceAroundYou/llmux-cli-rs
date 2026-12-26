@@ -2,7 +2,7 @@ use crate::adapters::Account;
 
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Protocol {
     Chat,
     Responses,
@@ -132,7 +132,8 @@ pub fn endpoint_for_profile<'a>(
         Protocol::Responses => profile
             .responses_endpoint
             .filter(|s| !s.is_empty())
-            .or_else(|| profile.base_url.filter(|s| !s.is_empty())),
+            // A mirrored Chat URL is not evidence of a Responses endpoint.
+            .or_else(|| profile.base_url.filter(|s| !s.is_empty() && profile.chat_endpoint.is_none_or(str::is_empty))),
         // Messages deliberately does NOT fall back to base_url: base_url is an
         // OpenAI-compatible endpoint, and treating it as an Anthropic one would
         // make chat-only accounts POST /v1/messages blindly. Note the route
@@ -195,3 +196,27 @@ pub fn default_protocol_for_profile(profile: &AccountProtocolProfile<'_>) -> Pro
     }
 }
 
+
+
+mod evidence;
+pub use evidence::{invalidate_account, observe_protocol, observed_protocols, plan_protocols, valid_success};
+
+/// Only a complete error envelope without execution data can authorize replay.
+pub fn rejection_only(data: &serde_json::Value) -> bool {
+    let Some(obj) = data.as_object() else { return false };
+    if obj.iter().any(|(key, value)| !value.is_null() && match key.as_str() {
+        "error" => false,
+        "type" | "id" | "object" | "request_id" => !value.is_string(),
+        "status" => value != "failed",
+        _ => true,
+    }) { return false; }
+    let error = &data["error"];
+    error.is_string() || error.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
+        value.is_null() || (matches!(key.as_str(), "message" | "code" | "type" | "param" | "request_id")
+            && (value.is_string() || value.is_number()))
+    }))
+}
+
+pub fn definite_protocol_rejection(status: u16, data: &serde_json::Value) -> bool {
+    matches!(status, 400 | 422) && data["error"]["code"] == "ModelProtocolUnsupported" && rejection_only(data)
+}

@@ -759,7 +759,7 @@ pub async fn start_test_queue(
                 &resolution.provider_id
             };
             // 拨测的首选协议必须与真实路由同源：alias 的 upstream_api 决定 mode。
-            let probe_mode = DownstreamMode::from_str(resolution.upstream_api.as_str());
+            let probe_mode = DownstreamMode::Default;
 
             let accounts_for_test: Vec<llmux_core::adapters::Account> = if let Some(v) = targeted_accounts {
                 v
@@ -922,7 +922,7 @@ pub async fn test_model(
         .as_deref()
         .unwrap_or(&resolution.provider_id);
     // 拨测的首选协议必须与真实路由同源：alias 的 upstream_api 决定 mode。
-    let probe_mode = DownstreamMode::from_str(resolution.upstream_api.as_str());
+    let probe_mode = DownstreamMode::Default;
 
     let accounts = if let Some(acc_id) = account_id_override {
         // Directly fetch the specified account

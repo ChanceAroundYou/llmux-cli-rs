@@ -214,19 +214,7 @@ pub fn build_probe_request(account: &Account, model: &str, protocol: Protocol) -
 /// so a non-null `error` or `status:"failed"` is an unambiguous failure.
 fn body_reports_failure(body: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let has_error = v.get("error").is_some_and(|e| !e.is_null());
-    let failed = v.get("status").and_then(|s| s.as_str()) == Some("failed");
-    if !has_error && !failed {
-        return None;
-    }
-    let msg = v
-        .pointer("/error/message")
-        .or_else(|| v.pointer("/error/error/message"))
-        .and_then(|m| m.as_str())
-        .map(String::from)
-        .or_else(|| v.get("error").and_then(|e| e.as_str()).map(String::from))
-        .unwrap_or_else(|| "upstream reported a failed response".to_string());
-    Some(msg)
+    crate::proxy::upstream_failure(&v)
 }
 
 async fn send_probe(
@@ -274,7 +262,14 @@ async fn send_probe(
             // 实测 ~40%）。只看 `status.is_success()` 会把它记成「协议可用」，
             // 拨测结论于是与真实流量相反。
             let body_failure = body_reports_failure(&body);
-            let ok = status.is_success() && body_failure.is_none();
+            let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let ok = status.is_success() && body_failure.is_none()
+                && parsed.as_ref().is_some_and(|v| crate::protocol::valid_success(protocol, v));
+            if ok {
+                crate::protocol::observe_protocol(account, model, protocol, true, start);
+            } else if parsed.as_ref().is_some_and(|v| crate::protocol::definite_protocol_rejection(status.as_u16(), v)) {
+                crate::protocol::observe_protocol(account, model, protocol, false, start);
+            }
             let error = if ok {
                 String::new()
             } else if let Some(msg) = body_failure {
@@ -335,7 +330,21 @@ pub async fn run_probe(
     account: &Account,
     model: &str,
     provider_type: &str,
-    mode: DownstreamMode,
+    _mode: DownstreamMode,
+) -> ProbeOutcome {
+    let mut candidates = crate::protocol::plan_protocols(None, account, model);
+    for p in PROTOCOL_PRIORITY {
+        if probeable(account, p) && !candidates.contains(&p) { candidates.push(p); }
+    }
+    run_probe_with_protocols(client, account, model, provider_type, &candidates).await
+}
+
+pub async fn run_probe_with_protocols(
+    client: &reqwest::Client,
+    account: &Account,
+    model: &str,
+    provider_type: &str,
+    candidates: &[Protocol],
 ) -> ProbeOutcome {
     if crate::adapters::retired_model(account, model) {
         return ProbeOutcome { native: false, protocols: vec![], supported: vec![], mismatched_config: None };
@@ -350,13 +359,9 @@ pub async fn run_probe(
         };
     }
 
-    let candidates: Vec<Protocol> = PROTOCOL_PRIORITY
-        .into_iter()
-        .filter(|p| probeable(account, *p))
-        .collect();
     let probes = futures_util::future::join_all(
         candidates
-            .into_iter()
+            .iter().copied()
             .map(|p| send_probe(client, account, model, p)),
     )
     .await;
@@ -373,7 +378,7 @@ pub async fn run_probe(
 
     ProbeOutcome {
         native: false,
-        mismatched_config: mismatch_with_evidence(&probes, &supported, mode, account),
+        mismatched_config: None,
         protocols: probes,
         supported,
     }
@@ -1420,6 +1425,15 @@ mod tests {
         assert!(req.body.get("input").is_some(), "responses 要用 input 形状");
         assert_eq!(req.body["max_output_tokens"].as_i64(), Some(PROBE_MAX_TOKENS));
         assert!(PROBE_MAX_TOKENS >= 16, "Console Go responses 要求 >= 16");
+    }
+
+    #[test]
+    fn probe_and_dispatch_share_failure_details() {
+        let body = r#"{"error":{"code":"busy","error":{"message":"try later"}}}"#;
+        let parsed = serde_json::from_str(body).unwrap();
+        assert_eq!(body_reports_failure(body).as_deref(), Some("busy: try later"));
+        assert_eq!(body_reports_failure(body), crate::proxy::responses::responses_failure(&parsed));
+        assert!(body_reports_failure(r#"{"error":null,"choices":[{"message":{"error":"text"}}]}"#).is_none());
     }
 
     #[test]

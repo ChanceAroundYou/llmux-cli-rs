@@ -84,9 +84,7 @@ pub async fn get_models_health(Extension(state): Extension<AppState>) -> Respons
             };
             // 可用协议 = 该 (账户, 模型) 最近一次探测记下的集合（角标用），
             // 三个来源通用 —— 角标只看事实，不涉及「谁抢谁」。
-            let supported: Vec<String> = test
-                .map(|t| t.protocols().iter().map(|p| p.as_str().to_string()).collect())
-                .unwrap_or_default();
+            let (supported, unsupported, historical) = super::health::protocol_labels(account_id, &model, test);
             json!({
                 "account_id": account_id,
                 "provider_id": row.try_get::<String, _>("provider_id").unwrap_or_default(),
@@ -99,6 +97,8 @@ pub async fn get_models_health(Extension(state): Extension<AppState>) -> Respons
                 "limits_cache_updated_at": row.try_get::<Option<String>, _>("limits_cache_updated_at").unwrap_or_default(),
                 "account_name": row.try_get::<String, _>("account_name").unwrap_or_default(),
                 "supported": supported,
+                "unsupported": unsupported,
+                "historical": historical,
                 // 拨测结果单独回传，UI 可区分「拨测」与「真实流量」
                 "test": test.map(|t| json!({
                     "success": t.success, "latency": t.latency_ms,
@@ -118,4 +118,16 @@ pub async fn get_models_health(Extension(state): Extension<AppState>) -> Respons
         .collect();
 
     Json(Value::Array(health)).into_response()
+}
+
+pub(super) fn protocol_labels(id: i64, model: &str, test: Option<&llmux_core::probe::TestResult>)
+    -> (Vec<&'static str>, Vec<&'static str>, bool)
+{
+    let (supported, rejected) = llmux_core::protocol::observed_protocols(id, model);
+    if supported.is_empty() && rejected.is_empty() {
+        if let Some(test) = test {
+            return (test.protocols().iter().map(|p| p.as_str()).collect(), rejected, true);
+        }
+    }
+    (supported, rejected, false)
 }

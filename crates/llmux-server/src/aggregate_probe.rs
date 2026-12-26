@@ -195,7 +195,7 @@ async fn run_probe_round(
         .fetch_optional(pool)
         .await
         .unwrap_or_default();
-        let Some((candidates_json, upstream_api, stored_active)) = row else {
+        let Some((candidates_json, _upstream_api, stored_active)) = row else {
             continue;
         };
 
@@ -231,9 +231,7 @@ async fn run_probe_round(
         let active = aggregate_router.lock().unwrap().get_active(&alias);
         let active = active.min(len.saturating_sub(1));
 
-        // 按别名**实际配置**的协议探测。此前写死 Chat：配了 responses 的
-        // 别名（如 op）会拿 Chat 去比对，误报「配置可能写错了」。
-        let mode = llmux_core::protocol::DownstreamMode::from_str(upstream_api.as_deref().unwrap_or("chat"));
+        let mode = llmux_core::protocol::DownstreamMode::Default;
 
         // 只在这个别名**真有候选到期**时才动状态机 —— 见 `RoundOutcome::probed`。
         let trust_ms = llmux_core::probe::probe_trust_secs(interval_secs) * 1000;
@@ -456,6 +454,8 @@ async fn probe_candidate(
     // codex 原生账户：access_token 过期就先刷。这条路径此前只 load_creds，
     // 空闲账户到期后会卡成「拨测 401 → 冷却 → 加载模型 401 → 更没流量 → 没人刷新」。
     if llmux_core::adapters::retired_model(&account, &cand.model) { return Verdict::Deferred; }
+    let protocols = llmux_core::protocol::plan_protocols(None, &account, &cand.model);
+    if protocols.is_empty() { return Verdict::Deferred; }
     let account = if llmux_core::adapters::is_gemini_pro(&account) {
         llmux_core::gemini_auth::ensure_fresh(pool, &account, master_key).await
     } else {
@@ -495,7 +495,7 @@ async fn probe_candidate(
 
     let mut outcome = match tokio::time::timeout(
         Duration::from_secs(35),
-        llmux_core::probe::run_probe(&client, &account, &cand.model, &provider_type, mode),
+        llmux_core::probe::run_probe_with_protocols(&client, &account, &cand.model, &provider_type, &protocols),
     )
     .await
     {
@@ -521,7 +521,7 @@ async fn probe_candidate(
         tokio::time::sleep(Duration::from_secs(llmux_core::probe::PROBE_RETRY_SECS)).await;
         outcome = match tokio::time::timeout(
             Duration::from_secs(35),
-            llmux_core::probe::run_probe(&client, &account, &cand.model, &provider_type, mode),
+            llmux_core::probe::run_probe_with_protocols(&client, &account, &cand.model, &provider_type, &protocols),
         )
         .await
         {
