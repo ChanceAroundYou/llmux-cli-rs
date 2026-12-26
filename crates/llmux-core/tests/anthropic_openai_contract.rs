@@ -1294,3 +1294,13 @@ fn responses_stream_usage_survives_without_stream_options() {
 
     assert_eq!(c.usage_tokens(), (10, 5));
 }
+
+#[test]
+fn parse_sse_chunks_preserves_split_crlf_and_mixed_line_endings() {
+    let mut buf = b"data: one\r\n\r".to_vec();
+    assert!(parse_sse_chunks(&mut buf, 0).is_empty());
+    buf.extend_from_slice(b"\ndata: two\n\r\ndata: three\r\n\npartial");
+    assert_eq!(parse_sse_chunks(&mut buf, 1), ["data: one\r\n\r\n"]);
+    assert_eq!(parse_sse_chunks(&mut buf, 0), ["data: two\n\r\n", "data: three\r\n\n"]);
+    assert_eq!(buf, b"partial");
+}

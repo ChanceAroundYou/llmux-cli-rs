@@ -1355,12 +1355,16 @@ pub fn parse_sse_chunks(buffer: &mut Vec<u8>, max_events: usize) -> Vec<String> 
         if max_events > 0 && events.len() >= max_events {
             break;
         }
-        // scan for \n\n from start
+        // Accept LF and CRLF independently, preserving the original event bytes.
         let mut found = None;
         let mut i = start;
         while i + 1 < len {
             if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
                 found = Some(i + 2);
+                break;
+            }
+            if buffer[i..].starts_with(b"\n\r\n") {
+                found = Some(i + 3);
                 break;
             }
             i += 1;
