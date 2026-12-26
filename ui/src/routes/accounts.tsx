@@ -1,3 +1,4 @@
+import { balanceQueue, type BalanceState } from '@/lib/balance-queue';
 import { balanceStatusLabel, balanceUrl, groupWindows, parseBalanceResponse, remainingPercent, type BalanceResult } from '@/lib/balance';
 import { BalanceDetails } from '@/components/shared/BalanceDisplay';
 import React, { useEffect, useMemo, useState } from 'react';
@@ -455,52 +456,35 @@ export default function Accounts() {
   const [accountSearch, setAccountSearch] = useState('');
   const [accountFilter, setAccountFilter] = useState<'all' | 'disabled' | 'enabled'>('all');
   const FILTER_CYCLE = ['all', 'disabled', 'enabled'] as const;
-  // Balance probe: per-account result + loading flag. Unsupported upstreams (422)
-  // are remembered so the UI never re-probes them.
-  const [balances, setBalances] = useState<Record<number, BalanceResult>>({});
-  const [balanceLoading, setBalanceLoading] = useState<Record<number, boolean>>({});
-  const [unsupportedBalances, setUnsupportedBalances] = useState<Set<number>>(new Set());
-
-  const refreshBalance = async (id: number, force = false) => {
-    setBalanceLoading(s => ({ ...s, [id]: true }));
-    try {
-      const res = await apiFetch(balanceUrl(id, force));
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setBalances(s => ({ ...s, [id]: parseBalanceResponse(data) }));
-      } else {
-        if (res.status === 422) {
-          // 禁用查询：静默标记为不支持，不展示 422 错误文案
-          setUnsupportedBalances(prev => new Set(prev).add(id));
-          return;
-        }
-        setBalances(s => ({ ...s, [id]: { ok: false, error: data.message || `HTTP ${res.status}` } as BalanceResult }));
-      }
-    } catch (e: any) {
-      setBalances(s => ({ ...s, [id]: { ok: false, error: e.message || 'network error' } as BalanceResult }));
-    } finally {
-      setBalanceLoading(s => ({ ...s, [id]: false }));
-    }
-  };
-
-  // G: 打开页面即异步刷新全部余额（常显折叠态），不阻塞首屏；禁用查询的账户直接跳过不探针
+  const [balances, setBalances] = useState<Record<number, BalanceState>>({});
+  const [queue] = useState(() => balanceQueue(async (id, force, signal) => {
+    const res = await apiFetch(balanceUrl(id, force), { signal });
+    if (res.status === 422) return null;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
+    return parseBalanceResponse(data);
+  }, (id, state) => setBalances(prev => {
+    const next = { ...prev };
+    if (state.loading || state.balance || state.unsupported) next[id] = state;
+    else delete next[id];
+    return next;
+  })));
+  const mounted = React.useRef(false);
   useEffect(() => {
-    if (accounts.length === 0) return;
-    accounts.forEach(acc => {
-      if ((acc as any).balance_provider === 'none') {
-        setUnsupportedBalances(prev => {
-          if (prev.has(acc.id)) return prev;
-          const n = new Set(prev); n.add(acc.id); return n;
-        });
-        return;
-      }
-      if (balances[acc.id] !== undefined) return;
-      if (balanceLoading[acc.id]) return;
-      if (unsupportedBalances.has(acc.id)) return;
-      void refreshBalance(acc.id);
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accounts.length]);
+    mounted.current = true;
+    return () => { mounted.current = false; queue.clear(); };
+  }, [queue]);
+  useEffect(() => { queue.sync(accounts); }, [accounts, queue]);
+
+  function reloadBalance(id: number) {
+    if (mounted.current) queue.sync(useAccountsStore.getState().accounts, id);
+  }
+
+  function signedIn(account: { id: number } | null) {
+    if (account) reloadBalance(account.id);
+    void fetchAccounts(true);
+    void fetchModels(true);
+  }
 
   const filteredAccounts = useMemo(() => {
     const q = accountSearch.trim().toLowerCase();
@@ -644,10 +628,7 @@ export default function Accounts() {
         provider_id: editingAccount.provider_id,
         notes: editData.notes,
       });
-      // 余额配置可能变了：清掉旧的"不支持"标记与旧结果，让刷新按钮重新出现
-      const updatedId = editingAccount.id;
-      setUnsupportedBalances(prev => { const n = new Set(prev); n.delete(updatedId); return n; });
-      setBalances(s => { const n = { ...s }; delete n[updatedId]; return n; });
+      reloadBalance(editingAccount.id);
       setIsEditOpen(false);
       setEditingAccount(null);
     } catch (err: any) {
@@ -757,9 +738,9 @@ export default function Accounts() {
                 <span className="text-warning text-xs">{t('accounts.geminiNotConfigured')}</span>
               )}
               <div className="text-xs text-muted-foreground">
-                {balanceStatusLabel(acc.balance_status, i18n.language, balances[acc.id])}
+                {balanceStatusLabel(acc.balance_status, i18n.language, balances[acc.id]?.balance)}
               </div>
-              <BalanceLine balance={balances[acc.id]} loading={balanceLoading[acc.id] ?? false} unsupported={unsupportedBalances.has(acc.id)} onRefresh={() => refreshBalance(acc.id, true)} />
+              <BalanceLine balance={balances[acc.id]?.balance} loading={balances[acc.id]?.loading ?? false} unsupported={balances[acc.id]?.unsupported ?? false} onRefresh={() => queue.refresh(acc.id)} />
             </div>
           ))}
         </div>
@@ -1071,11 +1052,7 @@ export default function Accounts() {
           if (editingAccount) setIsEditOpen(true);
         }}
         account={codexLoginAccount}
-        onSignedIn={() => {
-          // 新凭据进了库，账户卡和模型列表都要重读，否则界面还按「未配置凭据」说话。
-          void fetchAccounts(true);
-          void fetchModels(true);
-        }}
+        onSignedIn={() => signedIn(codexLoginAccount)}
       />
 
       <GeminiLoginDialog
@@ -1085,11 +1062,7 @@ export default function Accounts() {
           if (editingAccount) setIsEditOpen(true);
         }}
         account={geminiLoginAccount}
-        onSignedIn={() => {
-          // 登录/导入成功后立即刷新，账户卡上的「未登录」标记和模型列表才会消失。
-          void fetchAccounts(true);
-          void fetchModels(true);
-        }}
+        onSignedIn={() => signedIn(geminiLoginAccount)}
       />
     </div>
   );
