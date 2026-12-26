@@ -151,7 +151,7 @@ test('live decision shows failover, active vs selected, percentage scale and sam
   assert.match(html, /data-mode="live"/);
   assert.ok(html.includes('Live'));
   assert.ok(html.includes('Failover'));
-  assert.ok(html.includes('Active candidate was unavailable; switched to the next one.'));
+  assert.ok(html.includes('Active candidate was unavailable; planned a fallback.'));
   assert.ok(!html.includes('Observation only'));
   assert.ok(html.includes('Selected'));
   assert.ok(html.includes('Active'));
@@ -274,7 +274,7 @@ test('empty state and Chinese copy stay concise and localized', async () => {
     assert.ok(html.includes('影子建议'));
     assert.ok(html.includes('影子候选'));
     assert.ok(html.includes('当前主候选'));
-    assert.ok(html.includes('实际选中'));
+    assert.ok(html.includes('计划选中'));
     assert.ok(html.includes('候选指标'));
     assert.ok(html.includes('TTFT 越低越好；tok/s 与成功率越高越好。'));
     assert.ok(html.includes('候选 1'));
@@ -460,4 +460,13 @@ test('quota preferences explain the shadow pick without implying a live switch',
     { index: 2, model: 'c', quota: 'account_exhausted' },
   ] })]);
   for (const text of ['额度避让', '模型额度耗尽', '额度未知', '账户额度耗尽', '保留兜底']) assert.ok(html.includes(text), text);
+});
+
+test('dispatch outcome is distinct from plan and does not claim timeout replay', async () => {
+  await i18n.changeLanguage('zh');
+  const html = render([baseDecision({ planned_index: 1, actual_index: 0, dispatch_status: 'response' })]);
+  assert.ok(html.includes('计划派发 #2 · 实际响应 #1'));
+  const failed = render([baseDecision({ reason: 'first_token_escape', planned_index: 0, actual_index: 0, dispatch_status: 'failed' })]);
+  assert.ok(failed.includes('最后尝试 #1（失败）'));
+  assert.ok(!failed.includes('已改派'));
 });

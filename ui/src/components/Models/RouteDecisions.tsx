@@ -65,6 +65,8 @@ export interface RouteDecision {
   reason_text?: string;
   active_index?: number | null;
   planned_index?: number | null;
+  actual_index?: number | null;
+  dispatch_status?: 'pending' | 'response' | 'stream_started' | 'failed' | 'not_sent';
   selected_index?: number | null;
   candidates: RouteDecisionCandidate[];
   samples?: number | null;
@@ -141,8 +143,8 @@ const COPY: Record<'zh' | 'en', Copy> = {
       circuit_open: { label: '软断路避让', description: '主候选处于软断路冷却，流量避让至备用候选。' },
       concurrency_overflow: { label: '并发溢出', description: '主候选在途请求达到上限，本次分流至候选。' },
       half_open_trial: { label: '半开试水', description: '主候选冷却结束，由单个流式请求试水验证。' },
-      first_token_escape: { label: '首帧逃生', description: '流式首帧超过逃生预算，已改派备用候选。' },
-      failover: { label: '故障切换', description: '当前候选不可用，已切换到下一候选。' },
+      first_token_escape: { label: '首帧超时', description: '流式首帧超过逃生预算，已停止重放。' },
+      failover: { label: '故障切换', description: '当前候选不可用，计划切换到后续候选。' },
       recovery: { label: '已恢复', description: '主候选恢复，停止分流。' },
       unavailable: { label: '不可用', description: '没有可用候选，或配置来源已失效。' },
       no_sample: { label: '缺样本', description: '缺少足够的新鲜样本，暂不判断。' },
@@ -152,7 +154,7 @@ const COPY: Record<'zh' | 'en', Copy> = {
     metricHint: 'TTFT 越低越好；tok/s 与成功率越高越好。',
     active: '当前主候选',
     planned: '计划派发',
-    selectedLive: '实际选中',
+    selectedLive: '计划选中',
     selectedShadow: '影子建议',
     shadowCandidate: '影子候选',
     metric: {
@@ -213,8 +215,8 @@ const COPY: Record<'zh' | 'en', Copy> = {
       circuit_open: { label: 'Circuit cooldown', description: 'Primary is in soft-breaker cooldown; traffic goes to backups.' },
       concurrency_overflow: { label: 'Concurrency overflow', description: 'Primary in-flight limit reached; this request spilled to a backup.' },
       half_open_trial: { label: 'Half-open trial', description: 'Primary cooldown elapsed; a single streaming request is probing it.' },
-      first_token_escape: { label: 'First-frame escape', description: 'Streaming first frame exceeded the escape budget; rerouted to a backup.' },
-      failover: { label: 'Failover', description: 'Active candidate was unavailable; switched to the next one.' },
+      first_token_escape: { label: 'First-frame timeout', description: 'Streaming first frame exceeded the escape budget; replay stopped.' },
+      failover: { label: 'Failover', description: 'Active candidate was unavailable; planned a fallback.' },
       recovery: { label: 'Recovery', description: 'Primary recovered; spill stopped.' },
       unavailable: { label: 'Unavailable', description: 'No eligible candidate, or its configured source is stale.' },
       no_sample: { label: 'No sample', description: 'Not enough fresh samples to decide yet.' },
@@ -224,7 +226,7 @@ const COPY: Record<'zh' | 'en', Copy> = {
     metricHint: 'TTFT lower is better; tok/s and success rate higher is better.',
     active: 'Active',
     planned: 'Planned',
-    selectedLive: 'Selected',
+    selectedLive: 'Selected in plan',
     selectedShadow: 'Shadow pick',
     shadowCandidate: 'Shadow candidate',
     metric: {
@@ -449,6 +451,19 @@ function MetricCell({
   );
 }
 
+function dispatchLabel(d: RouteDecision, zh: boolean) {
+  const index = isFiniteNumber(d.actual_index) ? `#${d.actual_index + 1}` : null;
+  if (d.dispatch_status === 'pending') return zh ? '等待派发结果' : 'Awaiting dispatch result';
+  if (d.dispatch_status === 'not_sent') return zh ? '未发送' : 'Not sent';
+  if (!index) return '';
+  switch (d.dispatch_status) {
+    case 'response': return zh ? `实际响应 ${index}` : `Response from ${index}`;
+    case 'stream_started': return zh ? `开始转发流 ${index}` : `Stream started from ${index}`;
+    case 'failed': return zh ? `最后尝试 ${index}（失败）` : `Last attempt ${index} (failed)`;
+    default: return '';
+  }
+}
+
 const quotaLabels = {
   unknown: ['额度未知', 'Quota unknown'],
   remaining: ['额度有剩余', 'Remaining quota'],
@@ -510,6 +525,7 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
           {list.map((decision, decisionIndex) => {
             const candidates = Array.isArray(decision.candidates) ? decision.candidates : [];
             const activeIndex = isFiniteNumber(decision.active_index) ? decision.active_index : null;
+            const outcome = dispatchLabel(decision, lang.startsWith('zh'));
             const selectedIndex = isFiniteNumber(decision.selected_index) ? decision.selected_index : null;
             const shadow = decision.mode === 'shadow';
             const reason = reasonCopy(decision.reason, copy);
@@ -600,9 +616,13 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
                             </span>
                           </>
                         ) : null}
-                        {shadow && isFiniteNumber(decision.planned_index) && selectedIndex !== null && (
+                        {(outcome || (shadow && isFiniteNumber(decision.planned_index))) && (
                           <span className="block font-medium text-foreground">
-                            {`${copy.planned} #${decision.planned_index + 1} · ${copy.selectedShadow} #${selectedIndex + 1}`}
+                            {[
+                              isFiniteNumber(decision.planned_index) && `${copy.planned} #${decision.planned_index + 1}`,
+                              outcome,
+                              shadow && selectedIndex !== null && `${copy.selectedShadow} #${selectedIndex + 1}`,
+                            ].filter(Boolean).join(' · ')}
                           </span>
                         )}
                         {shadow ? <> · {copy.shadowOnly}</> : null}
