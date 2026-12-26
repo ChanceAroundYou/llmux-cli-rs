@@ -78,22 +78,6 @@ pub use testing::{get_test_queue_status, start_test_queue, test_model};
 /// 几个不存在的变体行。`-tiered-*` 是独立模型（不在折叠范围内），不参与后缀剥离。
 ///
 /// 后缀长度含连字符：low=4、medium=7、high=5、xhigh=6。
-pub(crate) const TRAFFIC_CTE: &str = "traffic AS ( \
-    SELECT u.id, u.account_id, u.timestamp, u.success, u.latency_ms, u.error_message, \
-           CASE \
-             WHEN a.provider_id = 'gemini-pro' AND u.model NOT LIKE '%-tiered-%' AND u.model LIKE '%-low' \
-               THEN substr(u.model, 1, length(u.model) - 4) \
-             WHEN a.provider_id = 'gemini-pro' AND u.model NOT LIKE '%-tiered-%' AND u.model LIKE '%-medium' \
-               THEN substr(u.model, 1, length(u.model) - 7) \
-             WHEN a.provider_id = 'gemini-pro' AND u.model NOT LIKE '%-tiered-%' AND u.model LIKE '%-high' \
-               THEN substr(u.model, 1, length(u.model) - 5) \
-             WHEN a.provider_id = 'gemini-pro' AND u.model NOT LIKE '%-tiered-%' AND u.model LIKE '%-xhigh' \
-               THEN substr(u.model, 1, length(u.model) - 6) \
-             ELSE u.model \
-           END AS model \
-    FROM usage_logs u JOIN accounts a ON a.id = u.account_id \
-  )";
-
 /// 每个 `(account_id, 展示模型名)` 最新一条真实流量的轻量 CTE，供
 /// `models/health` 与 `models/summary` 共用。
 ///
@@ -130,7 +114,7 @@ pub(crate) const LATEST_TRAFFIC_CTE: &str = "raw_latest AS ( \
 
 #[cfg(test)]
 mod traffic_cte_tests {
-    use super::TRAFFIC_CTE;
+    use super::LATEST_TRAFFIC_CTE;
 
     /// 只对 gemini-pro 账户的 effort 变体折回家族名；`-tiered-*`、`sonar` 和非
     /// gemini-pro 账户的模型保持原样（它们本来就不在折叠范围内）。
@@ -169,25 +153,16 @@ mod traffic_cte_tests {
                 .await
                 .unwrap();
         }
-        let rows: Vec<(i64, String)> =
-            sqlx::query_as(&format!("WITH {TRAFFIC_CTE} SELECT account_id, model FROM traffic ORDER BY id"))
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        let got: Vec<(i64, &str)> = rows.iter().map(|(a, m)| (*a, m.as_str())).collect();
-        assert_eq!(
-            got,
-            vec![
-                (1, "gemini-4-hydrogen"),
-                (1, "gemini-4-hydrogen"),
-                (1, "gemini-4-hydrogen"),
-                (1, "gemini-4-hydrogen"),
-                (1, "gemini-4-hydrogen-tiered-high"),
-                (1, "gemini-4-hydrogen-sonar"),
-                (1, "gpt-oss-120b"),
-                (2, "gpt-oss-120b-medium"),
-            ]
-        );
+        let rows: Vec<(i64, String, i64)> =
+            sqlx::query_as(&format!("WITH {LATEST_TRAFFIC_CTE} SELECT account_id, model, id FROM latest_traffic ORDER BY id"))
+                .fetch_all(&pool).await.unwrap();
+        assert_eq!(rows, vec![
+            (1, "gemini-4-hydrogen".into(), 4),
+            (1, "gemini-4-hydrogen-tiered-high".into(), 5),
+            (1, "gemini-4-hydrogen-sonar".into(), 6),
+            (1, "gpt-oss-120b".into(), 7),
+            (2, "gpt-oss-120b-medium".into(), 8),
+        ]);
     }
 }
 

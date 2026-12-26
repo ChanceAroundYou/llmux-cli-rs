@@ -15,11 +15,7 @@ pub async fn get_models_health(Extension(state): Extension<AppState>) -> Respons
     }
 }
 
-pub(super) async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
-    // Match Bun backend: for each (account_id, model) group, return the LATEST
-    // usage_log row's success, latency_ms as latency, error_message as error,
-    // timestamp as last_checked. Also include limits_cache (JSON-parsed),
-    // limits_cache_updated_at, and account alias/provider from accounts table.
+pub(crate) async fn health_rows(state: &AppState) -> sqlx::Result<Vec<SqliteRow>> {
     // 键集合 = 真实流量 ∪ 拨测结果。必须取并集：只拨测过、没被真实调用过的
     // (账户, 模型) 在旧写法（FROM usage_logs）下会整个消失。流量侧的模型名
     // 经 `LATEST_TRAFFIC_CTE` 折回模型页展示的名字（gemini-pro 的 effort
@@ -41,7 +37,11 @@ pub(super) async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
          ORDER BY k.account_id, k.model",
         LATEST_TRAFFIC_CTE = super::LATEST_TRAFFIC_CTE,
     );
-    let rows = sqlx::query(&query).fetch_all(&state.pool).await?;
+    sqlx::query(&query).fetch_all(&state.pool).await
+}
+
+pub(super) async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
+    let rows = health_rows(state).await?;
     let tests = llmux_core::probe::load_test_results(&state.pool).await;
     // 连续失败暂停状态（方案 A）。UI 据此把卡片打灰并显示还剩多久，
     // 而不是让一堆已下架的模型永远挂着红点。
