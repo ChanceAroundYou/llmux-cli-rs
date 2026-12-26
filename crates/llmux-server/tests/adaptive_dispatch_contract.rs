@@ -1767,6 +1767,10 @@ async fn first_frame_escape_three_ingresses_and_cold_prefix_grace() {
     ] {
         let d = decision(alias).unwrap_or_else(|| panic!("{alias} decision"));
         assert_eq!(d.reason, RouteDecisionReason::FirstTokenEscape, "{alias}");
+        assert!(!d.reason_text.contains("切换到"));
+        let wire = serde_json::to_value(&d).unwrap();
+        assert_eq!(wire["dispatch_status"], "failed");
+        assert_eq!(wire["actual_index"], 0);
         assert!(
             d.reason_text.contains("流式首帧超时"),
             "{alias}: {}",
@@ -1918,6 +1922,12 @@ async fn adaptive_quota_moves_only_the_exhausted_model_and_keeps_it_as_fallback(
         let (status, raw) = response_text(resp).await;
         assert_eq!(status, StatusCode::OK, "{raw}");
         assert!(raw.contains(expected), "{alias}: {raw}");
+        if alias == "quota-retry" {
+            let d = serde_json::to_value(decision(alias).unwrap()).unwrap();
+            assert_eq!(d["planned_index"], 1);
+            assert_eq!(d["actual_index"], 0);
+            assert_eq!(d["dispatch_status"], "response");
+        }
         if alias == "quota-low" {
             assert_eq!(ctx.mock.hits("primary"), 0);
             let d = serde_json::to_value(decision(alias).unwrap()).unwrap();

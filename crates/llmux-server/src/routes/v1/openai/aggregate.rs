@@ -84,6 +84,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     let mut failed_candidates = 0usize;
     let mut stale_skips = 0usize;
     let mut unavailable_skips = 0usize;
+    use llmux_core::smart_route::DispatchStatus;
     let mut last_attempt = None;
     // 推进 3-confirm 的唯一证据形态：这一轮**真的尝试了锚点**（active）且它真的失败了。
     // 被跳过不算证据 —— 冷却 / 装不下 / max_tokens 不合规都是「没试过」，不是「坏了」。
@@ -314,7 +315,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                     }
                     drop(in_flight_guard);
                     let gate = gate.expect("gated timeout must carry gate runtime");
-                    let next_candidate = order.get(pos + 1).copied();
                     handle_stream_escape_timeout(
                         &state,
                         &alias,
@@ -327,7 +327,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                         &mut anchor_attempted,
                         &mut last_error,
                         &mut failed_candidates,
-                        next_candidate,
+                        &smart_plan.decision,
                     );
                     break 'candidate;
                 }
@@ -478,7 +478,6 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                         }
                         FirstFrameRead::Timeout => {
                             drop(in_flight_guard);
-                            let next_candidate = order.get(pos + 1).copied();
                             handle_stream_escape_timeout(
                                 &state,
                                 &alias,
@@ -491,7 +490,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                                 &mut anchor_attempted,
                                 &mut last_error,
                                 &mut failed_candidates,
-                                next_candidate,
+                                &smart_plan.decision,
                             );
                             break 'candidate;
                         }
@@ -529,6 +528,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
                         uncached_est_tokens, first_frame_excess_ms, active, account.id, cand.model.clone());
                 }
                 send_tui_request(&state.tui_tx, normalized_uri.path(), 200, start, &cand.model);
+                smart_plan.decision.record_dispatch(DispatchStatus::StreamStarted, Some(i));
                 return stream_reply(stream_resp, StreamReply {
                     back, messages: is_anthropic, model: &cand.model, account: &account,
                     pool: state.pool.clone(), start, body: &body,
@@ -575,12 +575,15 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             if let Some(tokens) = prompt_estimate.filter(|_| state.usage_estimate_enabled(account.id)) {
                 crate::routes::v1::anthropic::apply_estimated_usage(&mut data, tokens);
             }
+            smart_plan.decision.record_dispatch(DispatchStatus::Response, Some(i));
             return Json(data).into_response();
         }
         failed_candidates += 1;
         last_error.get_or_insert_with(|| "No compatible upstream protocol".to_owned());
     }
     release_unused_trial(&state, active_cand.account_id, &active_cand.model, &mut unconsumed_trial);
+    smart_plan.decision.record_dispatch(
+        if last_attempt.is_some() { DispatchStatus::Failed } else { DispatchStatus::NotSent }, last_attempt);
     if let (None, Some(reason)) = (last_attempt, attempts.incompatible) {
         return middleware::send_error(reason, "invalid_request_error", StatusCode::BAD_REQUEST, is_anthropic);
     }

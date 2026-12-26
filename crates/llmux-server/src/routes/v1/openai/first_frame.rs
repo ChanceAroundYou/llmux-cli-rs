@@ -206,7 +206,7 @@ pub(super) fn handle_stream_escape_timeout(
     anchor_attempted: &mut bool,
     last_error: &mut Option<String>,
     failed_candidates: &mut usize,
-    next_candidate: Option<usize>,
+    decision: &llmux_core::smart_route::RouteDecision,
 ) {
     let now = Instant::now();
     let elapsed_ms = gate.started.elapsed().as_secs_f64() * 1000.0;
@@ -242,10 +242,8 @@ pub(super) fn handle_stream_escape_timeout(
         }
         *anchor_attempted = false;
     }
-    llmux_core::smart_route::note_first_token_escape(
-        alias,
+    decision.first_frame_timeout(
         i,
-        next_candidate,
         elapsed_ms as u64,
         gate.escape.budget_ms as u64,
     );

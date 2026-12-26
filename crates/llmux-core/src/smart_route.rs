@@ -207,8 +207,25 @@ pub enum SwitchGate {
     Qualified,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchStatus {
+    #[default]
+    Pending,
+    Response,
+    StreamStarted,
+    Failed,
+    NotSent,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDecision {
+    #[serde(skip)]
+    generation: u64,
+    #[serde(default)]
+    pub dispatch_status: DispatchStatus,
+    #[serde(default)]
+    pub actual_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow_stats: Option<ShadowStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,6 +400,7 @@ struct InFlightKey {
 
 #[derive(Debug)]
 pub struct SmartRouteRegistry {
+    generation: u64,
     decisions: HashMap<String, RouteDecision>,
     in_flight: HashMap<InFlightKey, u32>,
 }
@@ -396,6 +414,7 @@ impl Default for SmartRouteRegistry {
 impl SmartRouteRegistry {
     pub fn new() -> Self {
         Self {
+            generation: 0,
             decisions: HashMap::new(),
             in_flight: HashMap::new(),
         }
@@ -472,30 +491,18 @@ impl SmartRouteRegistry {
             .clear();
     }
 
-    pub fn note_first_token_escape(
-        &mut self,
-        alias: &str,
-        failed_candidate: usize,
-        next_candidate: Option<usize>,
-        elapsed_ms: u64,
-        budget_ms: u64,
-    ) {
-        let Some(decision) = self.decisions.get_mut(alias) else {
-            return;
-        };
-        decision.reason = RouteDecisionReason::FirstTokenEscape;
-        decision.reason_text = match next_candidate {
-            Some(next) => format!(
-                "流式首帧超时：候选 #{failed_candidate} 等待 {:.1}s > 预算 {:.1}s，逃生切换到候选 #{next}",
-                elapsed_ms as f64 / 1000.0,
-                budget_ms as f64 / 1000.0
-            ),
-            None => format!(
-                "流式首帧超时：候选 #{failed_candidate} 等待 {:.1}s > 预算 {:.1}s，无后续候选",
-                elapsed_ms as f64 / 1000.0,
-                budget_ms as f64 / 1000.0
-            ),
-        };
+    // Two requests for one alias may start in the same millisecond and finish
+    // out of order. Invalidation must not let a late result recreate a row.
+    fn record_dispatch(&mut self, plan: &RouteDecision, status: DispatchStatus, index: Option<usize>, timeout: Option<(u64, u64)>) {
+        let Some(d) = self.decisions.get_mut(&plan.alias) else { return };
+        if d.generation != plan.generation || d.dispatch_status != DispatchStatus::Pending { return; }
+        d.dispatch_status = status;
+        d.actual_index = index;
+        if let (Some(i), Some((elapsed, budget))) = (index, timeout) {
+            d.reason = RouteDecisionReason::FirstTokenEscape;
+            d.reason_text = format!("流式首帧超时：候选 #{} 等待 {:.1}s，预算 {:.1}s，已停止重放",
+                i + 1, elapsed as f64 / 1000.0, budget as f64 / 1000.0);
+        }
     }
 
     fn store_decision(&mut self, alias: &str, decision: RouteDecision) {
@@ -736,7 +743,11 @@ impl SmartRouteRegistry {
             None => (None, Vec::new()),
         };
 
+        self.generation = self.generation.wrapping_add(1);
         let decision = RouteDecision {
+            generation: self.generation,
+            dispatch_status: DispatchStatus::Pending,
+            actual_index: None,
             shadow_stats: None,
             gate: None,
             original_index: original_plan_target,
@@ -846,7 +857,7 @@ fn reason_text(
             "主节点冷却结束：本流式请求作为单并发试水，验证恢复"
         }
         RouteDecisionReason::FirstTokenEscape => {
-            "流式首帧超时：已在首 token 前逃生切换下一候选"
+            "流式首帧超时：已停止重放"
         }
         RouteDecisionReason::Failover => "靠前候选不可用，计划故障转移到后续合格候选",
         RouteDecisionReason::Recovery => "主候选已恢复，按主候选计划",
@@ -891,23 +902,15 @@ pub fn snapshot_decisions() -> Vec<RouteDecision> {
     out
 }
 
-/// Record a first-frame escape on the latest route decision so the dashboard
-/// can surface `first_token_escape` immediately.
-pub fn note_first_token_escape(
-    alias: &str,
-    failed_candidate: usize,
-    next_candidate: Option<usize>,
-    elapsed_ms: u64,
-    budget_ms: u64,
-) {
-    let mut registry = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-    registry.note_first_token_escape(
-        alias,
-        failed_candidate,
-        next_candidate,
-        elapsed_ms,
-        budget_ms,
-    );
+impl RouteDecision {
+    pub fn record_dispatch(&self, status: DispatchStatus, index: Option<usize>) {
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).record_dispatch(self, status, index, None);
+    }
+
+    pub fn first_frame_timeout(&self, index: usize, elapsed_ms: u64, budget_ms: u64) {
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).record_dispatch(
+            self, DispatchStatus::Failed, Some(index), Some((elapsed_ms, budget_ms)));
+    }
 }
 
 pub fn invalidate_alias(alias: &str) {
@@ -1300,7 +1303,7 @@ mod tests {
         let now = Instant::now();
         let mut circuit = PrimaryCircuit::new(now);
         let mut registry = SmartRouteRegistry::new();
-        let _ = plan(
+        let old = plan(
             &mut registry,
             &mut circuit,
             0,
@@ -1310,10 +1313,13 @@ mod tests {
             None,
             true,
         );
-        registry.note_first_token_escape("G", 0, Some(1), 15_100, 15_000);
+        let latest = plan(&mut registry, &mut circuit, 0, SmartRouteMode::Live, true, now, None, true);
+        registry.record_dispatch(&old.decision, DispatchStatus::Failed, Some(1), Some((15100, 15000)));
+        assert_eq!(registry.decision_for("G").unwrap().dispatch_status, DispatchStatus::Pending);
+        registry.record_dispatch(&latest.decision, DispatchStatus::Failed, Some(0), Some((15100, 15000)));
         let d = registry.decision_for("G").unwrap();
         assert_eq!(d.reason, RouteDecisionReason::FirstTokenEscape);
-        assert!(d.reason_text.contains("候选 #0"));
+        assert!(d.reason_text.contains("候选 #1"));
         registry.invalidate_alias("G");
         assert!(registry.decision_for("G").is_none());
     }
