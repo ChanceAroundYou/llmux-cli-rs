@@ -150,6 +150,8 @@ impl QuotaSignal {
             let exhausted = match w["quota_scope"].as_str() {
                 Some("account") => Self::AccountExhausted,
                 Some("model") if w["quota_model"].as_str() == Some(model) => Self::ModelExhausted,
+                Some("group") if w["quota_models"].as_array().is_some_and(|ids|
+                    ids.iter().any(|id| id.as_str() == Some(model))) => Self::ModelExhausted,
                 _ => continue,
             };
             if pct == 0.0 {

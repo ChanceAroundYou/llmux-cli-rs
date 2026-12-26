@@ -387,6 +387,21 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_explicit_members_only() {
+        use crate::smart_route::QuotaSignal;
+        let data = super::parse_antigravity_quota(&serde_json::json!({"groups":[
+            {"displayName":"Gemini Models","buckets":[{"remainingFraction":0}]},
+            {"modelIds":["one","two"],"buckets":[{"remainingFraction":0}]},
+            {"buckets":[{"modelId":"three","remainingFraction":0.0001}]}
+        ]})).unwrap();
+        for name in ["one", "two"] {
+            assert_eq!(QuotaSignal::from_windows(&data,name,0), QuotaSignal::ModelExhausted);
+        }
+        assert_eq!(QuotaSignal::from_windows(&data,"three",0), QuotaSignal::Remaining);
+        assert_eq!(QuotaSignal::from_windows(&data,"gemini-pro",0), QuotaSignal::Unknown);
+    }
+
+    #[test]
     fn antigravity_unknown_period_is_not_five_hours() {
         let bucket = serde_json::json!({"window":"15h", "displayName":"15小时"});
         assert_eq!(super::antigravity_window_label(&bucket), "15小时");
@@ -560,11 +575,8 @@ fn parse_antigravity_quota(v: &Value) -> Result<Value> {
             .into_iter()
             .flatten()
         {
-            let frac = bucket
-                .get("remainingFraction")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
+            let Some(frac) = bucket["remainingFraction"].as_f64()
+                .filter(|f| (0.0..=1.0).contains(f)) else { continue };
             let pct = (frac * 1000.0).round() / 10.0;
             let window_label = antigravity_window_label(bucket);
             let label = format!("{group_name} · {window_label}");
@@ -573,7 +585,22 @@ fn parse_antigravity_quota(v: &Value) -> Result<Value> {
                 "percent": pct,
                 "exceeded": frac <= 0.0,
             });
-            if let Some(ms) = bucket.get("resetTime").and_then(parse_time_val) {
+            // Never infer membership from a display name or rounded percentage.
+            w["remaining_percent"] = json!(frac * 100.0);
+            let reset = bucket.get("resetTime").and_then(parse_time_val);
+            if bucket.get("resetTime").is_none() || reset.is_some() {
+                if let Some(id) = bucket.get("modelId") {
+                    if id.as_str().is_some_and(|s| !s.is_empty()) {
+                        w["quota_scope"] = json!("model");
+                        w["quota_model"] = id.clone();
+                    }
+                } else if let Some(ids) = bucket.get("modelIds").or_else(|| group.get("modelIds"))
+                    .and_then(Value::as_array).filter(|ids| !ids.is_empty() && ids.iter().all(|id| id.as_str().is_some_and(|s| !s.is_empty()))) {
+                    w["quota_scope"] = json!("group");
+                    w["quota_models"] = json!(ids);
+                }
+            }
+            if let Some(ms) = reset {
                 w["resets_at"] = json!(ms);
             }
             windows.push(w);
