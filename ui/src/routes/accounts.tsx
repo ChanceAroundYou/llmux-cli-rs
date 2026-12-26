@@ -730,34 +730,32 @@ export default function Accounts() {
         <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-3">
           {filteredAccounts.map((acc) => (
             <div key={acc.id} className="p-3 rounded-xl border border-border bg-card hover:bg-muted/30 transition-all group flex flex-col min-w-0">
-              <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <h3 className="font-semibold text-sm truncate">{acc.alias}</h3>
-                  <span className="rounded px-1.5 py-0.5 text-[10px] uppercase tracking-wide bg-muted text-muted-foreground">
-                    {t(`accounts.categoryOptions.${acc.category || 'custom'}`, acc.category || 'Custom')}
-                  </span>
+                  <h3 className="font-semibold text-sm min-w-0 [overflow-wrap:anywhere]">{acc.alias}</h3>
                   <StatusDot status={acc.is_active === 1 ? 'online' : 'offline'} />
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {(acc.category === 'codex') && (
-                    <span className={acc.codex_configured ? "text-success text-xs" : "text-warning text-xs"}>
-                      {acc.codex_configured ? t('accounts.codexConfigured') : t('accounts.codexNotConfigured')}
-                    </span>
-                  )}
-                  {acc.category === 'gemini-pro' && (
-                    <span className={acc.gemini_configured ? "text-success text-xs" : "text-warning text-xs"}>
-                      {acc.gemini_configured ? t('accounts.geminiConfigured') : t('accounts.geminiNotConfigured')}
-                    </span>
-                  )}
+                <div className="flex shrink-0 [&>button]:h-8 [&>button]:w-8">
                   <Button variant="ghost" size="icon" onClick={() => openEdit(acc)} className="text-warning hover:text-warning hover:bg-warning/10" title={t('accounts.editAccount')}><Pencil size={16} /></Button>
                   <Button variant="ghost" size="icon" onClick={() => toggleActive(acc.id, acc.is_active)} className={acc.is_active === 1 ? "text-success hover:text-success hover:bg-success/10" : "text-muted-foreground/40 hover:text-muted-foreground hover:bg-muted"} title={acc.is_active === 1 ? t('common.online') : t('accounts.offline')}><Power size={16} /></Button>
-                  <Button variant="ghost" size="icon" onClick={() => setAccountToDelete({ id: acc.id, name: acc.alias })} className="text-destructive hover:text-destructive hover:bg-destructive/10"><Trash2 size={16} /></Button>
+                  <Button variant="ghost" size="icon" title={t('common.delete')} onClick={() => setAccountToDelete({ id: acc.id, name: acc.alias })} className="text-destructive hover:text-destructive hover:bg-destructive/10"><Trash2 size={16} /></Button>
                 </div>
               </div>
-              <div className="text-xs text-muted-foreground mt-2 flex items-start gap-1.5 uppercase tracking-tight">
-                <Key size={10} className="mt-0.5 shrink-0" /> {t('accounts.apiKey')}: {visibleKeyId === acc.id ? (revealing === acc.id ? <span className="font-mono normal-case lowercase text-muted-foreground/50">…</span> : ((revealedKeys[acc.id] ?? keys[acc.id]) ? <span className="font-mono normal-case lowercase break-all min-w-0">{revealedKeys[acc.id] ?? keys[acc.id]}</span> : <span className="text-muted-foreground/50">—</span>)) : '****'}
-                <button type="button" aria-label={visibleKeyId === acc.id ? t('accounts.hideKey') : t('accounts.showKey')} onClick={() => toggleReveal(acc.id)} disabled={revealing === acc.id} className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0 disabled:opacity-50">{visibleKeyId === acc.id ? <EyeOff size={12} /> : <Eye size={12} />}</button>
+              <div className="mt-1 flex items-start justify-between gap-2 text-xs text-muted-foreground uppercase tracking-tight">
+                <div className="flex min-w-0 items-start gap-1.5">
+                  <Key size={10} className="mt-0.5 shrink-0" /> {t('accounts.apiKey')}: {visibleKeyId === acc.id ? (revealing === acc.id ? <span className="font-mono normal-case lowercase text-muted-foreground/50">…</span> : ((revealedKeys[acc.id] ?? keys[acc.id]) ? <span className="font-mono normal-case lowercase break-all min-w-0">{revealedKeys[acc.id] ?? keys[acc.id]}</span> : <span className="text-muted-foreground/50">—</span>)) : '****'}
+                  <button type="button" aria-label={visibleKeyId === acc.id ? t('accounts.hideKey') : t('accounts.showKey')} onClick={() => toggleReveal(acc.id)} disabled={revealing === acc.id} className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0 disabled:opacity-50">{visibleKeyId === acc.id ? <EyeOff size={12} /> : <Eye size={12} />}</button>
+                </div>
+                <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] uppercase tracking-wide bg-muted text-muted-foreground">
+                  {t(`accounts.categoryOptions.${acc.category || 'custom'}`, acc.category || 'Custom')}
+                </span>
               </div>
+              {acc.category === 'codex' && !acc.codex_configured && (
+                <span className="text-warning text-xs">{t('accounts.codexNotConfigured')}</span>
+              )}
+              {acc.category === 'gemini-pro' && !acc.gemini_configured && (
+                <span className="text-warning text-xs">{t('accounts.geminiNotConfigured')}</span>
+              )}
               <div className="text-xs text-muted-foreground">
                 {balanceStatusLabel(acc.balance_status, i18n.language, balances[acc.id])}
               </div>
