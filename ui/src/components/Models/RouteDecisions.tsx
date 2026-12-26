@@ -35,6 +35,7 @@ export interface RouteDecisionCandidate {
   /** Considered only in shadow evaluation. */
   shadow?: boolean;
   selected?: boolean;
+  blocked_by?: 'stale_source' | 'account_or_protocol' | 'cooldown' | 'unavailable';
   metrics?: RouteDecisionMetrics | null;
   /** Metric keys with no fresh samples; empty means complete. */
   missing_samples?: string[];
@@ -444,6 +445,13 @@ function MetricCell({
   );
 }
 
+const blockLabels = {
+  stale_source: ['引用来源已失效', 'Stale reference'],
+  account_or_protocol: ['账户或协议不可用', 'Account or protocol unavailable'],
+  cooldown: ['请求冷却中', 'Request cooldown'],
+  unavailable: ['不可用', 'Unavailable'],
+} as const;
+
 export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
   const { i18n } = useTranslation();
   const lang = (i18n.resolvedLanguage || i18n.language || '').toLowerCase();
@@ -733,6 +741,7 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
                             const candidateActive =
                               activeIndex !== null && candidate.index === activeIndex;
                             const candidateShadow = candidate.shadow === true;
+                            const blocked = candidate.blocked_by && blockLabels[candidate.blocked_by]?.[lang.startsWith('zh') ? 0 : 1];
 
                             const missingKeys = new Set<string>(declaredMissing);
                             for (const key of METRIC_KEYS) {
@@ -816,6 +825,7 @@ export function RouteDecisions({ decisions }: { decisions: RouteDecision[] }) {
                                     )}
                                   </div>
                                   <div className="flex flex-wrap items-center gap-1">
+                                    {blocked && <SignalBadge>{blocked}</SignalBadge>}
                                     {candidateActive && (
                                       <SignalBadge>
                                         <Activity size={11} aria-hidden="true" />

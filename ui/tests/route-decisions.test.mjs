@@ -440,3 +440,14 @@ test('gate labels cover low gain and insufficient samples in English and Chinese
     await i18n.changeLanguage('en');
   }
 });
+
+test('candidate details distinguish cooldown from an unavailable account or protocol', async () => {
+  await i18n.changeLanguage('zh');
+  const html = render([baseDecision({ candidates: [
+    { index: 0, model: 'a', blocked_by: 'cooldown' },
+    { index: 1, model: 'b' },
+    { index: 2, model: 'c', blocked_by: 'account_or_protocol' },
+  ] })]);
+  assert.match(html, /请求冷却中/);
+  assert.match(html, /账户或协议不可用/);
+});

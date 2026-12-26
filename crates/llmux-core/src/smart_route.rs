@@ -122,6 +122,10 @@ pub struct RouteCandidateMetrics {
     pub samples: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateBlock { StaleSource, AccountOrProtocol, Cooldown, Unavailable }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDecisionCandidate {
     pub index: usize,
@@ -133,6 +137,8 @@ pub struct RouteDecisionCandidate {
     pub shadow: Option<bool>,
     /// Planned target of this dispatch plan. NOT an upstream success claim.
     pub selected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<CandidateBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<RouteCandidateMetrics>,
     /// Metric keys without fresh enough data; `[]` means complete.
@@ -466,11 +472,15 @@ impl SmartRouteRegistry {
         self.decisions.insert(alias.to_string(), decision);
     }
 
-    fn usable_signals(signals: &CandidateSignals, stale_source: bool) -> bool {
-        !stale_source
-            && signals.availability.protocol_ok
-            && !signals.availability.cooling_down
-            && signals.history.last_status != Some(false)
+    fn blocked_by(candidate: &RouteCandidate<'_>, signals: CandidateSignals) -> Option<CandidateBlock> {
+        if candidate.stale_source { return Some(CandidateBlock::StaleSource); }
+        match (signals.availability.protocol_ok, signals.availability.cooling_down) {
+            (true, false) => None,
+            (true, true) => Some(CandidateBlock::Cooldown),
+            (false, false) => Some(CandidateBlock::AccountOrProtocol),
+            // Failed availability reads also set both flags. Don't infer a specific cause.
+            (false, true) => Some(CandidateBlock::Unavailable),
+        }
     }
 
     /// Compute and record the bounded route decision.
@@ -626,9 +636,7 @@ impl SmartRouteRegistry {
             .enumerate()
             .map(|(i, c)| {
                 let signals = input.signals.get(i).copied().unwrap_or_default();
-                !c.stale_source
-                    && signals.availability.protocol_ok
-                    && !signals.availability.cooling_down
+                Self::blocked_by(c, signals).is_none()
             })
             .collect();
 
@@ -662,6 +670,7 @@ impl SmartRouteRegistry {
                 shadow: (input.mode == SmartRouteMode::Shadow && shadow_target == Some(i))
                     .then_some(true),
                 selected: selected_index == Some(i),
+                blocked_by: Self::blocked_by(candidate, signals),
                 metrics: Some(RouteCandidateMetrics {
                     ttft_ms: signals.performance.ttft_ms.or(signals.health.fast_ttft),
                     tokens_per_sec: signals
@@ -736,16 +745,8 @@ fn first_eligible(order: &[usize], input: &RoutePlanInput<'_>) -> Option<usize> 
             return false;
         };
         let signals = input.signals.get(i).copied().unwrap_or_default();
-        SmartRouteRegistry::usable_for_plan(candidate, signals)
+        SmartRouteRegistry::blocked_by(candidate, signals).is_none()
     })
-}
-
-impl SmartRouteRegistry {
-    fn usable_for_plan(candidate: &RouteCandidate<'_>, signals: CandidateSignals) -> bool {
-        !candidate.stale_source
-            && signals.availability.protocol_ok
-            && !signals.availability.cooling_down
-    }
 }
 
 fn reason_text(
@@ -1114,6 +1115,7 @@ mod tests {
         let mut registry = SmartRouteRegistry::new();
         let c = candidates();
         let mut s = signals(3);
+        s[0].availability.protocol_ok = false;
         s[1].availability.cooling_down = true;
         let lp = registry.plan(RoutePlanInput {
             alias: "G",
@@ -1135,6 +1137,10 @@ mod tests {
             now,
             circuit: &mut circuit,
         });
+        let rows = serde_json::to_value(&lp.decision.candidates).unwrap();
+        assert_eq!(rows[0]["blocked_by"], "account_or_protocol");
+        assert_eq!(rows[1]["blocked_by"], "cooldown");
+        assert!(rows[2].get("blocked_by").is_none());
         assert_eq!(lp.decision.reason, RouteDecisionReason::Failover);
         assert_eq!(lp.planned_target, Some(2));
         assert_eq!(lp.order, vec![1, 2]);
