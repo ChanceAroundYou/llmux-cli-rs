@@ -12,6 +12,7 @@ printf 'Validation artifacts: %s\n' "$out"
   VITE_BASE_PATH=llmux npm run build -- --outDir "$out/dist" | tee "$out/build.log"
 )
 python3 -P scripts/check-account-page.py "$out/dist"
+python3 -P scripts/check-responsive.py "$out/dist"
 if [[ $mode != ui ]]; then
   cargo=${CARGO:-$HOME/.cargo/bin/cargo}
   if [[ $mode == full ]]; then
