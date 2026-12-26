@@ -474,10 +474,10 @@ export default function Accounts() {
     mounted.current = true;
     return () => { mounted.current = false; queue.clear(); };
   }, [queue]);
-  useEffect(() => { queue.sync(accounts); }, [accounts, queue]);
+
 
   function reloadBalance(id: number) {
-    if (mounted.current) queue.sync(useAccountsStore.getState().accounts, id);
+    if (mounted.current) queue.sync(useAccountsStore.getState().accounts, id, visibleIds);
   }
 
   function signedIn(account: { id: number } | null) {
@@ -496,6 +496,14 @@ export default function Accounts() {
       return true;
     });
   }, [accounts, accountSearch, accountFilter]);
+
+  const visibleIds = useMemo(() => new Set(filteredAccounts.map(a => a.id)), [filteredAccounts]);
+  useEffect(() => {
+    const sync = () => queue.sync(accounts, undefined, document.hidden ? new Set() : visibleIds);
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => document.removeEventListener('visibilitychange', sync);
+  }, [accounts, queue, visibleIds]);
 
   const toggleReveal = async (id: number) => {
     if (visibleKeyId === id) { setVisibleKeyId(null); return; }

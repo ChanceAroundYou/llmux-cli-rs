@@ -1,7 +1,9 @@
+import { parseBalanceResponse } from '@/lib/balance';
 import { create } from 'zustand';
 import { apiFetch } from "@/lib/api";
 
 export interface Account {
+  balance_snapshot?: import('@/lib/balance-queue').BalanceSnapshot;
   balance_status?: import('@/lib/balance').BalanceStatus;
   id: number;
   alias: string;
@@ -48,6 +50,7 @@ interface AccountsState {
 }
 
 let _fetchedAt = 0;
+let currentRead: AbortController | undefined;
 let _inflight: Promise<void> | null = null;
 
 export const useAccountsStore = create<AccountsState>((set, get) => ({
@@ -59,19 +62,33 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   fetchAccounts: async (force = false) => {
     const now = Date.now();
     if (!force && now - _fetchedAt < 60_000 && get().accounts.length > 0) return;
-    if (_inflight) return _inflight;
+    if (!force && _inflight) return _inflight;
+    currentRead?.abort();
+    const read = new AbortController();
+    currentRead = read;
+    _fetchedAt = 0;
     _inflight = (async () => {
       set({ isLoading: true, error: null });
       try {
-        const res = await apiFetch('/api/accounts');
+        const res = await apiFetch('/api/accounts?include_balance=true', { signal: read.signal });
         if (!res.ok) throw new Error('Failed to fetch accounts');
         const data = await res.json();
+        if (read.signal.aborted) return;
+        for (const account of data) {
+          const snapshot = account.balance_snapshot;
+          if (snapshot) account.balance_snapshot = {
+            valid_until_ms: snapshot.valid_until_ms, balance: parseBalanceResponse(snapshot),
+          };
+        }
         set({ accounts: data, isLoading: false });
         _fetchedAt = Date.now();
       } catch (err: any) {
-        set({ error: err.message, isLoading: false });
+        if (!read.signal.aborted) set({ error: err.message, isLoading: false });
       } finally {
-        _inflight = null;
+        if (currentRead === read) {
+          _inflight = null;
+          currentRead = undefined;
+        }
       }
     })();
     return _inflight;
@@ -102,8 +119,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
         throw new Error(data.error || 'Failed to add account');
       }
       const data = await res.json();
-      _fetchedAt = 0;
-      await get().fetchAccounts();
+      await get().fetchAccounts(true);
       return data.id as number;
     } catch (err: any) {
       set({ error: err.message });
@@ -122,7 +138,6 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
         const data = await res.json();
         throw new Error(data.error || 'Failed to update account');
       }
-      _fetchedAt = 0;
       if (account.api_key) {
         set(s => {
           const next = { ...s.keys };
@@ -130,7 +145,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
           return { keys: next };
         });
       }
-      await get().fetchAccounts();
+      await get().fetchAccounts(true);
     } catch (err: any) {
       set({ error: err.message });
       throw err;
@@ -141,8 +156,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     try {
       const res = await apiFetch(`/api/accounts/${id}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Failed to delete account');
-      _fetchedAt = 0;
-      await get().fetchAccounts();
+      await get().fetchAccounts(true);
     } catch (err: any) {
       set({ error: err.message });
       throw err;
@@ -157,8 +171,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
         body: JSON.stringify({ is_active: currentStatus === 1 ? 0 : 1 }),
       });
       if (!res.ok) throw new Error('Failed to update account');
-      _fetchedAt = 0;
-      await get().fetchAccounts();
+      await get().fetchAccounts(true);
     } catch (err: any) {
       set({ error: err.message });
       throw err;

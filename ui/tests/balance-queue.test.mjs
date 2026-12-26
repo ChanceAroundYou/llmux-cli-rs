@@ -95,3 +95,34 @@ test('remount waits for cancelled slots and ignores aborted failures', async () 
   assert.deepEqual(calls.map(c => c.id), [1,2,1]);
   assert.ok(events.every(e => e.loading && !e.balance));
 });
+
+test('12 warm snapshots need zero requests; expired snapshots fall back and manual work wins', async () => {
+  const {queue,calls,events} = setup();
+  const warm = Array.from({length:12}, (_,i) => ({...account(i), balance_snapshot:{
+    balance:{ok:true,provider:'codex',summary:'warm'},valid_until_ms:Date.now()+60000,
+  }}));
+  queue.sync(warm);
+  assert.equal(calls.length,0);
+  assert.equal(events.length,12);
+  assert.equal(events[0].balance.summary,'warm');
+  queue.refresh(0);
+  calls[0].resolve({ok:true,summary:'manual'});
+  await tick();
+  queue.sync(warm);
+  assert.equal(events.at(-1).balance.summary,'manual');
+  queue.clear();
+  warm[2].balance_snapshot.valid_until_ms = Date.now();
+  queue.sync(warm);
+  assert.deepEqual(calls.map(c=>[c.id,c.force]),[[0,true],[2,false]]);
+});
+
+test('filtering defers hidden automatic work without losing completed results', async () => {
+  const {queue,calls} = setup();
+  const accounts = [1,2,3,4].map(account);
+  queue.sync(accounts, undefined, new Set([3]));
+  assert.deepEqual(calls.map(c => c.id), [3]);
+  calls[0].resolve({ok:true});
+  await tick();
+  queue.sync(accounts, undefined, new Set([2,3,4]));
+  assert.deepEqual(calls.map(c => c.id), [3,2,4]);
+});

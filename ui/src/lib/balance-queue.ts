@@ -1,6 +1,7 @@
 import type { BalanceResult } from './balance';
 
-type Account = { id: number; balance_provider: string | null };
+export type BalanceSnapshot = { balance: BalanceResult; valid_until_ms: number };
+type Account = { id: number; balance_provider: string | null; balance_snapshot?: BalanceSnapshot };
 export type BalanceState = { balance?: BalanceResult; loading?: boolean; unsupported?: boolean };
 type Entry = { provider: string | null; controller?: AbortController; balance?: BalanceResult };
 
@@ -11,6 +12,7 @@ export function balanceQueue(
   const entries = new Map<number, Entry>();
   const automatic = new Set<number>();
   const priority = new Set<number>();
+  let visible: ReadonlySet<number> | undefined;
   let running = 0;
 
   async function run(id: number, entry: Entry, force: boolean) {
@@ -36,17 +38,22 @@ export function balanceQueue(
     }
   }
 
+  function nextAutomatic() {
+    for (const id of automatic) if (!visible || visible.has(id)) return id;
+  }
+
   function drain() {
     while (running < 2) {
       const pending = priority.size ? priority : automatic;
-      const id = pending.values().next().value;
+      const id = pending === automatic ? nextAutomatic() : priority.values().next().value;
       if (id === undefined) return;
       pending.delete(id);
       void run(id, entries.get(id)!, pending === priority);
     }
   }
 
-  function sync(accounts: Account[], invalidatedId?: number) {
+  function sync(accounts: Account[], invalidatedId?: number, visibleIds?: ReadonlySet<number>) {
+    visible = visibleIds;
     const ids = new Set(accounts.map(a => a.id));
     for (const [id, entry] of entries) {
       if (ids.has(id)) continue;
@@ -56,7 +63,7 @@ export function balanceQueue(
       priority.delete(id);
       publish(id, {});
     }
-    for (const { id, balance_provider: provider } of accounts) {
+    for (const { id, balance_provider: provider, balance_snapshot: snapshot } of accounts) {
       const old = entries.get(id);
       if (old && old.provider === provider && id !== invalidatedId) continue;
       old?.controller?.abort();
@@ -64,7 +71,11 @@ export function balanceQueue(
       automatic.delete(id);
       priority.delete(id);
       if (provider === 'none') publish(id, { unsupported: true });
-      else {
+      else if (!old && id !== invalidatedId && snapshot && snapshot.valid_until_ms > Date.now()
+          && typeof snapshot.balance.ok === 'boolean') {
+        entries.set(id, { provider, balance: snapshot.balance });
+        publish(id, { balance: snapshot.balance });
+      } else {
         if (old) publish(id, {});
         // Credentials may change without changing the provider or account ID.
         (id === invalidatedId ? priority : automatic).add(id);
