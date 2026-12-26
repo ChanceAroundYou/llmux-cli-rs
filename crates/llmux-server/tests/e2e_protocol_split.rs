@@ -2557,12 +2557,9 @@ async fn contract_complex_chat_to_responses_and_structured_preflight() {
         "alias":"complex-account", "provider_id":"openai", "api_key":"sk-mock",
         "responses_endpoint":format!("http://{addr}"), "default_protocol":"responses", "skip_validation":true
     })).await;
-    let (status, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({
-        "alias":"complex-contract", "target_model":"gpt-4o", "account_ids":[account], "provider_id":"openai"
-    })).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    // Alias validation may probe the mock; count only the following ingress requests.
-    seen.lock().unwrap().clear();
+    // Saving via the API schedules an asynchronous probe that can race the dispatch count.
+    sqlx::query("INSERT INTO model_aliases (alias,target_model,provider_id,account_ids) VALUES ('complex-contract','gpt-4o','openai',?)")
+        .bind(json!([account]).to_string()).execute(&state.pool).await.unwrap();
 
     let request = json!({
         "model":"complex-contract",
