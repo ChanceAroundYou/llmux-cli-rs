@@ -1128,3 +1128,12 @@ fn explicit_subscription_limits_only_drive_account_quota() {
     assert_eq!(monthly["windows"].as_array().unwrap().len(), 1);
     assert_eq!(signal(monthly), Remaining);
 }
+
+#[test]
+fn opencode_overflowing_reset_is_omitted_for_both_subscription_modes() {
+    let go = oc_parse_subscription_goat(r#"{"weekly":{"usagePercent":25,"resetInSec":18446744073709551615}}"#).unwrap();
+    assert_eq!(go["windows"][0]["percent"], 75.0);
+    assert!(go["windows"][0].get("resets_at").is_none());
+    let ordinary = oc_parse_subscription(r#"{"rolling":{"usagePercent":25,"resetInSec":18446744073709551615},"weekly":{"usagePercent":50}}"#).unwrap();
+    assert!(ordinary["windows"][0].get("resets_at").is_none());
+}
