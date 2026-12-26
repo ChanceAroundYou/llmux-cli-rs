@@ -148,7 +148,25 @@ pub fn detect_kind(provider_id: &str, endpoints: &[&str], balance_provider: &str
 //   "rows": [ {"label":"Used","value":"$12.00"} ]
 // }
 
-fn ok_result(kind: &str, summary: String, detail: String, windows: Value, rows: Value) -> Value {
+fn ok_result(kind: &str, summary: String, detail: String, mut windows: Value, rows: Value) -> Value {
+    if let Some(items) = windows.as_array_mut() {
+        for item in items {
+            let label = item["label"].as_str().unwrap_or("").to_string();
+            let (group, phase) = label.split_once(" · ").map_or((None, label.as_str()), |(g, p)| (Some(g), p));
+            let period = if phase == "5小时" { "five_hour" }
+                else if phase.contains("周") { "weekly" }
+                else if phase.contains("月") { "monthly" }
+                else if phase.contains("日") || phase.contains("天") { "daily" }
+                else if phase.contains("滚动") { "rolling" } else { "custom" };
+            if item.get("period").is_none() { item["period"] = json!(period); }
+            if item.get("group").is_none() { item["group"] = json!(group); }
+            if item.get("remaining_percent").is_none() && !(kind == "openai" && phase == "近30天") {
+                if let Some(p) = item["percent"].as_f64() {
+                    item["remaining_percent"] = json!(if kind == "opencode" { 100.0 - p } else { p });
+                }
+            }
+        }
+    }
     json!({
         "provider": kind,
         "ok": true,
@@ -622,18 +640,12 @@ async fn fetch_deepseek(key: &str) -> Result<Value> {
     struct Bal {
         currency: String,
         total: f64,
-        granted: f64,
-        topped: f64,
     }
     let parse = |item: &Value| -> Option<Bal> {
         let num = |s: Option<&str>| s.and_then(|s| s.trim().parse::<f64>().ok());
         Some(Bal {
             currency: item.get("currency")?.as_str()?.to_string(),
             total: num(item.get("total_balance").and_then(Value::as_str))?,
-            granted: num(item.get("granted_balance").and_then(Value::as_str))
-                .unwrap_or(0.0),
-            topped: num(item.get("topped_up_balance").and_then(Value::as_str))
-                .unwrap_or(0.0),
         })
     };
     let parsed: Vec<Bal> = infos.iter().filter_map(parse).collect();
@@ -649,23 +661,12 @@ async fn fetch_deepseek(key: &str) -> Result<Value> {
     };
     let symbol = if b.currency == "CNY" { "¥" } else { "$" };
     let summary = format!("{}{:.2}", symbol, b.total);
-    let cum_used = (b.topped + b.granted - b.total).max(0.0);
     let detail = if !is_available {
         "余额不可用于 API 调用".to_string()
     } else {
-        format!("累计已用 {}{:.2} · 日/月明细仅控制台可见（platform.deepseek.com/usage）", symbol, cum_used)
+        "用量明细仅控制台可见（platform.deepseek.com/usage）".to_string()
     };
-    Ok(ok_result(
-        "deepseek",
-        summary,
-        detail,
-        json!([]),
-        json!([
-            {"label": "本日已用", "value": format!("{symbol}0.00")},
-            {"label": "本月已用", "value": format!("{symbol}0.00")},
-            {"label": "累计已用", "value": format!("{symbol}{:.2}", cum_used)},
-        ]),
-    ))
+    Ok(ok_result("deepseek", summary, detail, json!([]), json!([])))
 }
 
 async fn fetch_deepseek_platform(token: &str) -> Result<Value> {
@@ -915,11 +916,8 @@ async fn fetch_openrouter(key: &str, endpoints: &[String]) -> Result<Value> {
         .ok_or_else(|| anyhow!("缺少 total_usage"))?;
     let balance = (total_credits - total_usage).max(0.0);
 
-    // 对齐 DeepSeek：折叠剩余（$），展开 本日/本月/累计 三行
-    // OpenRouter 官方仅返回 total_credits/total_usage（累计），无日/月细分；日月取 0 占位
+    // 官方仅提供累计使用量。
     let rows = vec![
-        json!({"label": "本日已用", "value": format!("${:.2}", 0.0)}),
-        json!({"label": "本月已用", "value": format!("${:.2}", 0.0)}),
         json!({"label": "累计已用", "value": format!("${total_usage:.2}")}),
     ];
 
@@ -2152,16 +2150,12 @@ pub fn oc_parse_subscription_goat(text: &str) -> Option<Value> {
 
 fn oc_parse_subscription_inner(text: &str, goat: bool) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(text) {
-        let mut rolling = None;
-        let mut weekly = None;
-        let mut monthly = None;
-        oc_find_windows(&v, &mut rolling, &mut weekly, &mut monthly, 0, !goat);
-        let renewal_ms = oc_find_renewal_ms(&v);
-        if goat && rolling.is_none() && weekly.is_none() && monthly.is_none() {
-            weekly = v.get("usage").and_then(|u| oc_parse_window(u, false));
+        let mut found = oc_find_windows(&v, 0, !goat).unwrap_or_default();
+        if goat && found.is_empty() {
+            found.weekly = v.get("usage").and_then(|u| oc_parse_window(u, false));
         }
-        if goat || (rolling.is_some() && weekly.is_some()) {
-            return oc_build_windows_value(goat, rolling, weekly, monthly, renewal_ms);
+        if goat || !found.is_empty() {
+            return oc_build_windows_value(goat, found, oc_find_renewal_ms(&v));
         }
     }
 
@@ -2169,17 +2163,16 @@ fn oc_parse_subscription_inner(text: &str, goat: bool) -> Option<Value> {
     let rolling = oc_scan_window_full(text, "rollingUsage").or_else(|| oc_scan_window_full(text, "rolling"));
     let weekly = oc_scan_window_full(text, "weeklyUsage").or_else(|| oc_scan_window_full(text, "weekly"));
     let monthly = oc_scan_window_full(text, "monthlyUsage").or_else(|| oc_scan_window_full(text, "monthly"));
-    oc_build_windows_value(goat, rolling, weekly, monthly, oc_scan_renewal_ms(text))
+    oc_build_windows_value(goat, OcWindows { rolling, weekly, monthly, ..Default::default() }, oc_scan_renewal_ms(text))
 }
 
 /// Go 按实际存在的周期显示剩余；普通 OpenCode 保持双窗口已用比例。
 fn oc_build_windows_value(
     goat: bool,
-    rolling: Option<Value>,
-    weekly: Option<Value>,
-    monthly: Option<Value>,
+    found: OcWindows,
     renewal_ms: Option<u64>,
 ) -> Option<Value> {
+    let OcWindows { rolling, weekly, monthly, hours } = found;
     let now_ms = now_ms_u64() as u64;
     if goat {
         let mk = |obj: &Value, label: &str| -> Value {
@@ -2203,9 +2196,15 @@ fn oc_build_windows_value(
             j
         };
         let mut wins = Vec::new();
-        for (window, label) in [(rolling, "5小时"), (weekly, "本周"), (monthly, "本月")] {
-            if let Some(w) = window { wins.push(mk(&w, label)); }
-        }
+        let mut push = |w: &Value, label: &str, period: &str| {
+            let mut item = mk(w, label);
+            item["period"] = json!(period);
+            wins.push(item);
+        };
+        if let Some(w) = rolling { push(&w, "5小时", "five_hour"); }
+        for (n, w) in hours { push(&w, &format!("{n}小时"), "custom"); }
+        if let Some(w) = weekly { push(&w, "本周", "weekly"); }
+        if let Some(w) = monthly { push(&w, "本月", "monthly"); }
         if wins.is_empty() { return None; }
         let win_json = json!(wins);
 
@@ -2275,65 +2274,59 @@ fn oc_build_windows_value(
     }
 }
 
-/// `scale_fractions` — 把 ≤1 的 percent 当小数放大 100 倍。只有非 goat（opencode）
-/// 载荷会出现小数形态；Go usage API 是 0-100 百分数刻度，`usagePercent: 1` 表示
-/// 1% 已用 —— 放大成 100 会把轻用量账号显示成「剩余 0%、已耗尽」。
-fn oc_find_windows(
-    v: &Value,
-    rolling: &mut Option<Value>,
-    weekly: &mut Option<Value>,
-    monthly: &mut Option<Value>,
-    depth: usize,
-    scale_fractions: bool,
-) {
-    if depth > 6 || rolling.is_some() || weekly.is_some() || monthly.is_some() {
-        return;
+#[derive(Default)]
+struct OcWindows {
+    rolling: Option<Value>,
+    weekly: Option<Value>,
+    monthly: Option<Value>,
+    hours: std::collections::BTreeMap<u32, Value>,
+}
+
+impl OcWindows {
+    fn is_empty(&self) -> bool {
+        self.rolling.is_none() && self.weekly.is_none() && self.monthly.is_none() && self.hours.is_empty()
     }
+}
+
+fn oc_hours(key: &str) -> Option<u32> {
+    let key = key.strip_suffix("usage").unwrap_or(key).trim_end_matches('_');
+    let digits = key.strip_suffix("hours").or_else(|| key.strip_suffix("hour"))
+        .or_else(|| key.strip_suffix('h'))?;
+    digits.trim_end_matches('_').parse().ok().filter(|n| *n > 0)
+}
+
+/// 只取同一对象中的周期，不把不同订阅拼在一起。普通 OpenCode 支持小数比例，Go 始终是百分数。
+fn oc_find_windows(v: &Value, depth: usize, scale_fractions: bool) -> Option<OcWindows> {
+    if depth > 6 { return None; }
+    let descend = |child: &Value| oc_find_windows(child, depth + 1, scale_fractions);
     match v {
         Value::Object(map) => {
-            let mut r_here = None;
-            let mut w_here = None;
-            let mut m_here = None;
-            for (k, val) in map {
-                let kl = k.to_lowercase();
-                if (kl.contains("rolling") || kl.contains("hour") || kl.contains("5h")) && val.is_object()
-                {
-                    r_here = Some(val);
-                } else if (kl.contains("weekly") || kl.contains("week")) && val.is_object() {
-                    w_here = Some(val);
-                } else if (kl.contains("monthly") || kl.contains("month")) && val.is_object() {
-                    m_here = Some(val);
+            let mut found = OcWindows::default();
+            for (key, val) in map {
+                if !val.is_object() { continue; }
+                let key = key.to_ascii_lowercase();
+                let hours = oc_hours(&key);
+                let parse = || oc_parse_window(val, scale_fractions);
+                if key.contains("rolling") || hours == Some(5) || key == "hourly" {
+                    found.rolling = found.rolling.or_else(parse);
+                } else if key.contains("week") {
+                    found.weekly = found.weekly.or_else(parse);
+                } else if key.contains("month") {
+                    found.monthly = found.monthly.or_else(parse);
+                } else if !scale_fractions {
+                    if let Some(n) = hours {
+                        if let Some(w) = parse() { found.hours.insert(n, w); }
+                    }
                 }
             }
-            if !scale_fractions {
-                // 只取同一对象中的周期，不把不同订阅的配额拼在一起。
-                let r = r_here.and_then(|w| oc_parse_window(w, false));
-                let w = w_here.and_then(|w| oc_parse_window(w, false));
-                let m = m_here.and_then(|w| oc_parse_window(w, false));
-                if r.is_some() || w.is_some() || m.is_some() {
-                    (*rolling, *weekly, *monthly) = (r, w, m);
-                    return;
-                }
-            } else if let (Some(r), Some(w)) = (r_here, w_here) {
-                if let (Some(rp), Some(wp)) = (oc_parse_window(r, true), oc_parse_window(w, true)) {
-                    *rolling = Some(rp);
-                    *weekly = Some(wp);
-                    return;
-                }
+            if (scale_fractions && found.rolling.is_some() && found.weekly.is_some())
+                || (!scale_fractions && !found.is_empty()) {
+                return Some(found);
             }
-            for val in map.values() {
-                oc_find_windows(val, rolling, weekly, monthly, depth + 1, scale_fractions);
-                if rolling.is_some() && weekly.is_some() && monthly.is_some() {
-                    break;
-                }
-            }
+            map.values().find_map(descend)
         }
-        Value::Array(items) => {
-            for item in items {
-                oc_find_windows(item, rolling, weekly, monthly, depth + 1, scale_fractions);
-            }
-        }
-        _ => {}
+        Value::Array(items) => items.iter().find_map(descend),
+        _ => None,
     }
 }
 
@@ -2357,6 +2350,7 @@ fn oc_parse_window(obj: &Value, scale_fractions: bool) -> Option<Value> {
     ];
 
     let mut percent = PERCENT_KEYS.iter().find_map(|k| obj.get(*k)?.as_f64());
+    let direct_percent = percent.is_some();
     if percent.is_none() {
         let used = ["used", "consumed", "count"]
             .iter()
@@ -2373,7 +2367,7 @@ fn oc_parse_window(obj: &Value, scale_fractions: bool) -> Option<Value> {
     let mut p = percent?;
     // Direct percents may arrive as fractions (opencode payloads only — see
     // oc_find_windows; goat/Go payloads are percent-scale and must not be scaled).
-    if scale_fractions && p <= 1.0 && p >= 0.0 {
+    if scale_fractions && direct_percent && p <= 1.0 && p >= 0.0 {
         p *= 100.0;
     }
     // Prefer absolute wall-clock time if present; fall back to relative seconds.
@@ -2391,7 +2385,11 @@ fn oc_parse_window(obj: &Value, scale_fractions: bool) -> Option<Value> {
 /// within a bounded char window. Returns a parsed window object.
 fn oc_scan_window_full(text: &str, marker: &str) -> Option<Value> {
     let pos = text.find(marker)?;
-    let window = &text[pos..(pos + marker.len() + 240).min(text.len())];
+    let rest = &text[pos + marker.len()..];
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\"' || c == '\'' || c == ':');
+    if !rest.starts_with('{') { return None; }
+    let end = rest.find('}')?;
+    let window = &rest[..end];
     let ppos = window.find("usagePercent")?;
     let tail = &window[ppos + "usagePercent".len()..];
     let tail = tail.trim_start_matches([' ', ':']);

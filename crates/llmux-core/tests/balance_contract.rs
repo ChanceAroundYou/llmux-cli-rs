@@ -1074,3 +1074,39 @@ fn openai_amount_missing_defaults_zero() {
     let v = openai_result(&costs, None, 0, 1_759_172_800_000u64);
     assert_eq!(v["rows"][0]["value"], "$1.00");
 }
+
+#[test]
+fn balance_window_metadata_and_loose_boundaries() {
+    let go = oc_parse_subscription_goat("rollingUsage:null,weeklyUsage:{usagePercent:35,resetInSec:900}").unwrap();
+    assert_eq!(go["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(go["windows"][0]["period"], "weekly");
+    assert_eq!(go["windows"][0]["remaining_percent"], 65.0);
+    let go = oc_parse_subscription_goat(r#"{"15h":{"usagePercent":20}}"#).unwrap();
+    assert_ne!(go["windows"][0]["period"], "five_hour");
+    assert_ne!(go["windows"][0]["label"], "5小时");
+    let regular = oc_parse_subscription(r#"{"rolling":{"usagePercent":20},"weekly":{"usagePercent":30}}"#).unwrap();
+    assert_eq!(regular["windows"][0]["remaining_percent"], 80.0);
+    assert_eq!(regular["windows"][0]["period"], "rolling");
+}
+
+#[test]
+fn balance_window_metadata_handles_custom_duration_and_small_ratio() {
+    let value = chatgpt_result(&serde_json::json!({"plan_type":"plus", "rate_limit":{"primary_window":{"used_percent":20,"limit_window_seconds":54000}}}));
+    assert_eq!(value["windows"][0]["period"], "custom");
+    assert_eq!(value["windows"][0]["remaining_percent"], 80.0);
+    let value = oc_parse_subscription(r#"{"rolling":{"used":1,"limit":1000},"weekly":{"used":2,"limit":1000}}"#).unwrap();
+    assert!((value["windows"][0]["remaining_percent"].as_f64().unwrap() - 99.9).abs() < 1e-8);
+}
+
+#[test]
+fn go_preserves_distinct_hour_windows() {
+    let result = oc_parse_subscription_goat(r#"{"usage":{"5h":{"usagePercent":10},"25h":{"usagePercent":30},"115h":{"usagePercent":40},"12hours":{"usagePercent":20},"weekly":{"usagePercent":50}}}"#).unwrap();
+    let windows = result["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 5, "{result}");
+    for (label, period, left) in [("5小时", "five_hour", 90.), ("12小时", "custom", 80.),
+        ("25小时", "custom", 70.), ("115小时", "custom", 60.), ("本周", "weekly", 50.)] {
+        let w = windows.iter().find(|w| w["label"] == label).unwrap();
+        assert_eq!(w["period"], period);
+        assert_eq!(w["remaining_percent"], left);
+    }
+}
