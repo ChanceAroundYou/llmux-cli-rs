@@ -92,3 +92,21 @@ export function parseBalanceResponse(payload: any): BalanceResult {
 export function windowTime(time: string, kind?: BalanceWindow['time_kind']) {
   return time ? `${kind === 'expiry' ? '过期于' : '重置于'} ${time}` : '—';
 }
+
+export type BalanceStatus = 'fresh' | 'stale' | 'failed' | 'refresh_failed' | 'disabled' | 'unknown';
+
+const statusLabels = {
+  fresh: ['余额已更新', 'Balance updated'],
+  stale: ['余额缓存已过期', 'Balance cache expired'],
+  failed: ['余额查询失败', 'Balance query failed'],
+  refresh_failed: ['余额刷新失败，显示缓存', 'Balance refresh failed, showing cache'],
+  disabled: ['未启用余额查询', 'Balance checks disabled'],
+  unknown: ['', ''],
+} satisfies Record<BalanceStatus, [string, string]>;
+
+export function balanceStatusLabel(status: BalanceStatus | undefined, language: string, live?: BalanceResult) {
+  if (live) {
+    status = !live.ok ? 'failed' : live.refresh_failed ? 'refresh_failed' : live.stale ? 'stale' : 'fresh';
+  }
+  return statusLabels[status ?? 'unknown']?.[language?.toLowerCase().startsWith('zh') ? 0 : 1] ?? '';
+}

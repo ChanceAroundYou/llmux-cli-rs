@@ -1,3 +1,4 @@
+import { balanceStatusLabel } from '@/lib/balance';
 import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronUp, Save, Trash2 } from 'lucide-react';
@@ -205,6 +206,10 @@ export function RouteEditor(props: RouteEditorProps) {
   } = props;
   const { t, i18n } = useTranslation();
   const lang = resolveRouteLanguage(i18n?.language);
+  const accountLabel = (account: RouteEditorProps['accounts'][number]) => {
+    const status = balanceStatusLabel(account.balance_status, lang);
+    return `[${account.provider_id}] ${account.alias}${status ? ` · ${status}` : ''}`;
+  };
   const tr = (key: RouteTextKey, vars?: Record<string, unknown>) => routeText(lang, key, vars);
 
   const [strategy, setStrategy] = useState<Strategy>(() => editorInitialStrategy(seed));
@@ -646,7 +651,7 @@ export function RouteEditor(props: RouteEditorProps) {
                                 setOrdinary({ ...ordinary, selectedAccountIds: nextSelected, preferredAccountId: nextPreferred });
                               }}
                             />
-                            <span className="truncate">[{acc.provider_id}] {acc.alias}</span>
+                            <span className="truncate">{accountLabel(acc)}</span>
                           </label>
                         );
                       })}
@@ -667,7 +672,7 @@ export function RouteEditor(props: RouteEditorProps) {
                           {filteredBindings
                             .filter(a => ordinary.selectedAccountIds.includes(a.id))
                             .map(a => (
-                              <option key={a.id} value={a.id}>[{a.provider_id}] {a.alias}</option>
+                              <option key={a.id} value={a.id}>{accountLabel(a)}</option>
                             ))}
                         </select>
                       </div>
@@ -812,7 +817,7 @@ export function RouteEditor(props: RouteEditorProps) {
                                     >
                                       <option value="">{tr('selectAccount')}</option>
                                       {activeAccounts.map(a => (
-                                        <option key={a.id} value={a.id}>[{a.provider_id}] {a.alias}</option>
+                                        <option key={a.id} value={a.id}>{accountLabel(a)}</option>
                                       ))}
                                     </select>
                                     <select

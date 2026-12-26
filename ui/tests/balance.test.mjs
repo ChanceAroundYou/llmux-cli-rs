@@ -77,3 +77,15 @@ test('cached OpenCode usage is converted once to remaining quota', () => {
   ] } });
   assert.deepEqual(result.windows.map(remainingPercent), [80, 0]);
 });
+
+
+test('account and alias labels describe cache freshness, not quota availability', async () => {
+  const { balanceStatusLabel } = await import('../src/lib/balance.ts');
+  assert.equal(balanceStatusLabel('fresh', 'zh'), '余额已更新');
+  assert.equal(balanceStatusLabel('refresh_failed', 'zh'), '余额刷新失败，显示缓存');
+  assert.equal(balanceStatusLabel('stale', 'en'), 'Balance cache expired');
+  assert.equal(balanceStatusLabel('unknown', 'en'), '');
+  assert.equal(balanceStatusLabel(undefined, 'zh'), '');
+  assert.equal(balanceStatusLabel('fresh', 'zh', { ok: false }), '余额查询失败');
+  assert.equal(balanceStatusLabel('failed', 'zh', { ok: true, windows: [{ exceeded: true }] }), '余额已更新');
+});

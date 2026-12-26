@@ -1,4 +1,4 @@
-import { balanceUrl, groupWindows, parseBalanceResponse, remainingPercent, type BalanceResult } from '@/lib/balance';
+import { balanceStatusLabel, balanceUrl, groupWindows, parseBalanceResponse, remainingPercent, type BalanceResult } from '@/lib/balance';
 import { BalanceDetails } from '@/components/shared/BalanceDisplay';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useAccountsStore } from '../stores/accounts';
@@ -445,7 +445,7 @@ function EndpointRow({ label, enabled, url, urls, onToggle, onChange }: { label:
 }
 
 export default function Accounts() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { accounts, isLoading, keys, fetchAccounts, fetchAccountKey, addAccount, updateAccount, deleteAccount, toggleActive } = useAccountsStore();
   const { fetchModels, startTestQueue, availableModels } = useModelsStore();
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -785,6 +785,9 @@ export default function Accounts() {
               <div className="text-xs text-muted-foreground mt-2 flex items-start gap-1.5 uppercase tracking-tight">
                 <Key size={10} className="mt-0.5 shrink-0" /> {t('accounts.apiKey')}: {visibleKeyId === acc.id ? (revealing === acc.id ? <span className="font-mono normal-case lowercase text-muted-foreground/50">…</span> : ((revealedKeys[acc.id] ?? keys[acc.id]) ? <span className="font-mono normal-case lowercase break-all min-w-0">{revealedKeys[acc.id] ?? keys[acc.id]}</span> : <span className="text-muted-foreground/50">—</span>)) : '****'}
                 <button type="button" aria-label={visibleKeyId === acc.id ? 'Hide API key' : 'Show API key'} onClick={() => toggleReveal(acc.id)} disabled={revealing === acc.id} className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors shrink-0 disabled:opacity-50">{visibleKeyId === acc.id ? <EyeOff size={12} /> : <Eye size={12} />}</button>
+              </div>
+              <div className="text-xs text-muted-foreground">
+                {balanceStatusLabel(acc.balance_status, i18n.language, balances[acc.id])}
               </div>
               <BalanceLine balance={balances[acc.id]} loading={balanceLoading[acc.id] ?? false} unsupported={unsupportedBalances.has(acc.id)} onRefresh={() => refreshBalance(acc.id, true)} />
             </div>

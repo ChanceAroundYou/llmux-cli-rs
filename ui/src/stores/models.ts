@@ -27,6 +27,7 @@ export interface ModelAlias {
 }
 
 export interface Account {
+  balance_status?: import('@/lib/balance').BalanceStatus;
   id: number;
   alias: string;
   provider_id: string;

@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { apiFetch } from "@/lib/api";
 
 export interface Account {
+  balance_status?: import('@/lib/balance').BalanceStatus;
   id: number;
   alias: string;
   provider_id: string;
