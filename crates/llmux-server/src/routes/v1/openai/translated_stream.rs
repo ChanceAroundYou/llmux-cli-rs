@@ -389,6 +389,11 @@ pub(super) async fn anthropic_to_responses_streaming(
         .into_response()
 }
 
+fn chat_frame(line: String) -> Bytes {
+    if line == "[DONE]" { return Bytes::from_static(b"data: [DONE]\n\n"); }
+    Bytes::from(format!("{line}\n\n"))
+}
+
 /// Stream an Anthropic `/v1/messages` SSE response, translating each event to
 /// OpenAI chat.completion.chunk SSE frames.
 pub(super) async fn messages_to_chat_streaming(
@@ -465,7 +470,7 @@ pub(super) async fn messages_to_chat_streaming(
                     Some("message_stop") => {
                         // End of the Anthropic stream.
                         for line in converter.finish(usage.as_ref()) {
-                            let sent = send_event(&tx, Bytes::from(format!("{line}\n\n")), &mut ttft_ms, start).await;
+                            let sent = send_event(&tx, chat_frame(line), &mut ttft_ms, start).await;
                             if !sent {
                                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                                 return;
@@ -510,7 +515,7 @@ pub(super) async fn messages_to_chat_streaming(
                     _ => {}
                 }
                 for line in converter.feed(&parsed) {
-                    let sent = send_event(&tx, Bytes::from(format!("{line}\n\n")), &mut ttft_ms, start).await;
+                    let sent = send_event(&tx, chat_frame(line), &mut ttft_ms, start).await;
                     if !sent {
                         report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                         return;
@@ -540,7 +545,7 @@ pub(super) async fn messages_to_chat_streaming(
                 }
                 if parsed.get("type").and_then(Value::as_str) == Some("message_stop") {
                     for line in converter.finish(usage.as_ref()) {
-                        if tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_err() {
+                        if tx.send(Ok(chat_frame(line))).await.is_err() {
                             report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                             return;
                         }
@@ -553,7 +558,7 @@ pub(super) async fn messages_to_chat_streaming(
                     return;
                 }
                 for line in converter.feed(&parsed) {
-                    let sent = send_event(&tx, Bytes::from(format!("{line}\n\n")), &mut ttft_ms, start).await;
+                    let sent = send_event(&tx, chat_frame(line), &mut ttft_ms, start).await;
                     if !sent {
                         report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                         return;
@@ -563,7 +568,7 @@ pub(super) async fn messages_to_chat_streaming(
         }
         for line in converter.finish(usage.as_ref()) {
             // terminal — not counted as TTFT
-            if tx.send(Ok(Bytes::from(format!("{line}\n\n")))).await.is_err() {
+            if tx.send(Ok(chat_frame(line))).await.is_err() {
                 report_stream_outcome(tracker.as_ref(), StreamOutcome::Cancelled).await;
                 return;
             }

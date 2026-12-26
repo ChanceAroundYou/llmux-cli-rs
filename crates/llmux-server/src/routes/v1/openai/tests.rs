@@ -262,3 +262,32 @@ async fn nonstreaming_sse_rejects_partial_error_and_unexpected_eof() {
         .await
         .is_ok());
 }
+
+
+#[tokio::test]
+async fn translated_stream_stops_at_first_terminal_even_with_pending_upstream() {
+    use super::{Back, StreamReply, UpstreamByteStream, stream_reply};
+    let state = crate::app::test_state().await;
+    let account = test_account("custom");
+    let stop = r#"{"type":"message_stop"}"#;
+    for (back, terminal, marker) in [
+        (Back::ResponsesFromChat, "[DONE]", "response.completed"),
+        (Back::ResponsesFromMessages, stop, "response.completed"),
+        (Back::ChatFromMessages, stop, "[DONE]"),
+        (Back::ChatFromResponses, r#"{"type":"response.completed","response":{"output":[]}}"#, "[DONE]"),
+    ] {
+        let input = UpstreamByteStream::from_parts(vec![
+            "data: ".into(), format!("{terminal}\r\n\r").into(),
+            format!("\ndata: {terminal}\n\n").into(),
+        ], Box::pin(super::stream::pending()));
+        let response = stream_reply(input, StreamReply {
+            back, messages: false, model: "test", account: &account, pool: state.pool.clone(),
+            start: std::time::Instant::now(), body: &Value::Null, usage_override: None,
+            gemini_model: None, custom_tools: &Default::default(), tracker: None,
+        }).await;
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(2),
+            axum::body::to_bytes(response.into_body(), 65536)).await.expect("waited for EOF").unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(text.lines().filter(|l| l.starts_with("data:") && l.contains(marker)).count(), 1, "{back:?}: {text}");
+    }
+}
