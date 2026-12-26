@@ -123,3 +123,25 @@ async fn attribution_columns_record_requested_model_aggregate_and_candidate_inde
         ]
     );
 }
+
+#[tokio::test]
+async fn protocol_path_snapshot_survives_spawn_and_exhausted_usage_is_recorded() {
+    use llmux_server::routes::v1::helpers::{set_protocol_path, record_exhausted_with_usage};
+    let state = llmux_server::test_state().await;
+    USAGE_ATTRIBUTION.scope(RefCell::new(UsageAttribution::default()), async {
+        set_protocol_path("Messages → Responses".into());
+        let snapshot = UsageAttribution::current();
+        assert_eq!(snapshot.protocol_path.as_deref(), Some("Messages → Responses"));
+        tokio::spawn(async move { assert_eq!(snapshot.protocol_path.as_deref(), Some("Messages → Responses")); }).await.unwrap();
+        record_exhausted_with_usage(&state.pool, 9911, "candidate-model", 30, true, "failed".into(), (11, 12, 13, 14));
+    }).await;
+    wait_for_rows(&state, 1).await;
+    let row: (Option<String>, i64, i64, i64, i64) = sqlx::query_as("SELECT protocol_path, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens FROM usage_logs WHERE account_id = 9911")
+        .fetch_one(&state.pool).await.unwrap();
+    assert_eq!(row, (Some("Messages → Responses".into()), 11, 12, 13, 14));
+    let logs = llmux_core::usage::UsageService::new(state.pool.clone()).get_recent_logs(10, None, None).await.unwrap();
+    assert_eq!(logs[0].protocol_path.as_deref(), Some("Messages → Responses"));
+    sqlx::query("UPDATE usage_logs SET protocol_path = NULL WHERE account_id = 9911").execute(&state.pool).await.unwrap();
+    let logs = llmux_core::usage::UsageService::new(state.pool.clone()).get_recent_logs(10, None, None).await.unwrap();
+    assert_eq!(logs[0].protocol_path, None);
+}

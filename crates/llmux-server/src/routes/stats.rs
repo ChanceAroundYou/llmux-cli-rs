@@ -210,6 +210,7 @@ pub async fn get_stats_logs(
                 "requestedModel": r.requested_model,
                 "aggregateAlias": r.aggregate_alias,
                 "candidateIdx": r.candidate_idx,
+                "protocolPath": r.protocol_path,
                 "inputTokens": r.input_tokens,
                 "outputTokens": r.output_tokens,
                 "cacheReadInputTokens": r.cache_read_input_tokens,

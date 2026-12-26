@@ -28,6 +28,8 @@ pub struct UsageAttribution {
     pub requested_model: Option<String>,
     pub aggregate_alias: Option<String>,
     pub candidate_idx: Option<i64>,
+    pub protocol_path: Option<String>,
+    pub protocol_attempt: Option<(llmux_core::protocol::Protocol, String, std::time::Instant)>,
     /// `(system_hash, first_user_hash)`，仅 Messages 入口计算；见 `cache_attr`。
     /// 只用于 P2 命中归因日志，不落库。
     pub prefix_hashes: Option<(u64, u64)>,
@@ -158,6 +160,9 @@ pub fn spawn_log_usage_ip(
     // 非流式下 ttft 等于总耗时，与流式不可比，不纳入基线。
     if success && is_stream {
         if let Some(ttft) = ttft_ms {
+            if let Some((target, upstream_model, started)) = &attribution.protocol_attempt {
+                llmux_core::protocol::observe_protocol(&account, upstream_model, *target, true, *started);
+            }
             let decode_ms = latency_ms.saturating_sub(ttft);
             let tps = (decode_ms >= 500 && output_tokens >= 8)
                 .then(|| output_tokens as f64 / (decode_ms as f64 / 1000.0));
@@ -227,7 +232,13 @@ pub fn spawn_log_usage_ip(
 
 pub(super) fn record_exhausted(pool: &sqlx::SqlitePool, account_id: i64, model: &str,
     latency_ms: i64, streaming: bool, error: String) {
-    persist_usage(pool.clone(), account_id, model.to_owned(), String::new(), 0, 0, 0, 0,
+    record_exhausted_with_usage(pool, account_id, model, latency_ms, streaming, error, (0, 0, 0, 0));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_exhausted_with_usage(pool: &sqlx::SqlitePool, account_id: i64, model: &str,
+    latency_ms: i64, streaming: bool, error: String, usage: (i64, i64, i64, i64)) {
+    persist_usage(pool.clone(), account_id, model.to_owned(), String::new(), usage.0, usage.1, usage.2, usage.3,
         latency_ms, false, Some(error), None, streaming, current_client_ip(), current_api_key_id(), UsageAttribution::current());
 }
 
@@ -257,7 +268,7 @@ fn persist_usage(
         if success {
             llmux_core::probe::clear_suspension(&pool, account_id, &model).await;
         }
-        let res = sqlx::query("INSERT INTO usage_logs (timestamp, account_id, provider_id, model, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success, error_message, request_body, response_body, ttft_ms, is_stream, client_ip, is_test, api_key_id, requested_model, aggregate_alias, candidate_idx) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)")
+        let res = sqlx::query("INSERT INTO usage_logs (timestamp, account_id, provider_id, model, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success, error_message, request_body, response_body, ttft_ms, is_stream, client_ip, is_test, api_key_id, requested_model, aggregate_alias, candidate_idx, protocol_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(timestamp).bind(account_id).bind(&provider_id).bind(&model)
             .bind(input_tokens).bind(output_tokens).bind(cache_read_input_tokens).bind(cache_creation_input_tokens)
             .bind(latency_ms).bind(if success {1} else {0}).bind(error_message.as_deref())
@@ -266,6 +277,7 @@ fn persist_usage(
             .bind(attribution.requested_model.as_deref())
             .bind(attribution.aggregate_alias.as_deref())
             .bind(attribution.candidate_idx)
+            .bind(attribution.protocol_path.as_deref())
             .execute(&pool).await;
         if let Err(e) = res { tracing::error!("📊 Failed to insert usage log: {e}"); }
         prune_old_bodies(&pool).await;

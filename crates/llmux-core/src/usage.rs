@@ -74,6 +74,7 @@ pub struct UsageLogRecord {
     pub requested_model: Option<String>,
     pub aggregate_alias: Option<String>,
     pub candidate_idx: Option<i64>,
+    pub protocol_path: Option<String>,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_input_tokens: i64,
@@ -1336,7 +1337,7 @@ fn price_expr(log_alias: &str) -> String {
 fn base_log_select(where_clause: &str) -> String {
     format!(
         "SELECT l.id, l.timestamp, l.account_id, l.provider_id, l.model,
-                l.requested_model, l.aggregate_alias, l.candidate_idx,
+                l.requested_model, l.aggregate_alias, l.candidate_idx, l.protocol_path,
                 l.input_tokens, l.output_tokens, l.cache_read_input_tokens,
                 l.cache_creation_input_tokens, l.latency_ms, l.success,
                 l.error_message, l.is_test, l.ttft_ms, l.is_stream,
@@ -1451,6 +1452,7 @@ fn rows_to_logs(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<UsageLogRecord
                 requested_model: row.try_get("requested_model")?,
                 aggregate_alias: row.try_get("aggregate_alias")?,
                 candidate_idx: row.try_get("candidate_idx")?,
+                protocol_path: row.try_get("protocol_path")?,
                 input_tokens: row.try_get("input_tokens")?,
                 output_tokens: row.try_get("output_tokens")?,
                 cache_read_input_tokens: row.try_get("cache_read_input_tokens")?,

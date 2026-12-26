@@ -1095,6 +1095,11 @@ fn extract_response_text(body: &str) -> Option<String> {
 
 pub use super::accounting::*;
 
+/// Set the final protocol path before capturing UsageAttribution for spawned work.
+pub fn set_protocol_path(path: String) {
+    USAGE_ATTRIBUTION.try_with(|cell| cell.borrow_mut().protocol_path = Some(path)).ok();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
