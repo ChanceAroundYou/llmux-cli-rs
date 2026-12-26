@@ -14,7 +14,7 @@ def check(browser, root, warm):
     pending, requests, errors = [], [], []
     page.on('pageerror', lambda error: errors.append(str(error)))
     accounts = [dict(id=i, alias=f'local-{i}', category='codex', provider_id='codex',
-                     is_active=1, codex_configured=True, balance_provider='codex') for i in range(12)]
+                     is_active=1, codex_configured=True, balance_status='fresh', balance_provider='codex') for i in range(12)]
     now = int(time.time() * 1000)
     for account in accounts[:warm]:
         account['balance_snapshot'] = dict(valid_until_ms=now + 60000, balance=dict(
@@ -44,6 +44,7 @@ def check(browser, root, warm):
     page.goto('http://localhost/llmux/accounts')
     page.get_by_text('local-0', exact=True).first.wait_for()
     page.wait_for_timeout(250)
+    assert not any(label in page.locator('main').inner_text() for label in ('余额已更新', 'Balance updated'))
     assert requests == ['include_balance=true'], requests
     assert page.get_by_text('cached', exact=True).count() == warm
     assert len(pending) <= min(2, 12 - warm), len(pending)

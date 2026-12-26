@@ -1,4 +1,3 @@
-import { balanceStatusLabel } from '@/lib/balance';
 import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronUp, Save, Trash2 } from 'lucide-react';
@@ -206,10 +205,8 @@ export function RouteEditor(props: RouteEditorProps) {
   } = props;
   const { t, i18n } = useTranslation();
   const lang = resolveRouteLanguage(i18n?.language);
-  const accountLabel = (account: RouteEditorProps['accounts'][number]) => {
-    const status = balanceStatusLabel(account.balance_status, lang);
-    return `[${account.provider_id}] ${account.alias}${status ? ` · ${status}` : ''}`;
-  };
+  const accountLabel = (account: RouteEditorProps['accounts'][number]) =>
+    `[${account.provider_id}] ${account.alias}`;
   const tr = (key: RouteTextKey, vars?: Record<string, unknown>) => routeText(lang, key, vars);
 
   const [strategy, setStrategy] = useState<Strategy>(() => editorInitialStrategy(seed));

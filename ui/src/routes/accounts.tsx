@@ -1,5 +1,5 @@
 import { balanceQueue, type BalanceState } from '@/lib/balance-queue';
-import { balanceStatusLabel, balanceUrl, groupWindows, parseBalanceResponse, remainingPercent, type BalanceResult } from '@/lib/balance';
+import { balanceUrl, groupWindows, parseBalanceResponse, remainingPercent, type BalanceResult } from '@/lib/balance';
 import { BalanceDetails } from '@/components/shared/BalanceDisplay';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useAccountsStore } from '../stores/accounts';
@@ -430,7 +430,7 @@ function EndpointRow({ label, enabled, url, urls, onToggle, onChange }: { label:
 }
 
 export default function Accounts() {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const { accounts, isLoading, keys, fetchAccounts, fetchAccountKey, addAccount, updateAccount, deleteAccount, toggleActive } = useAccountsStore();
   const { fetchModels, startTestQueue, availableModels } = useModelsStore();
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -808,9 +808,6 @@ export default function Accounts() {
               {acc.category === 'gemini-pro' && !acc.gemini_configured && (
                 <span className="text-warning text-xs">{t('accounts.geminiNotConfigured')}</span>
               )}
-              <div className="text-xs text-muted-foreground">
-                {balanceStatusLabel(acc.balance_status, i18n.language, balances[acc.id]?.balance)}
-              </div>
               <BalanceLine balance={balances[acc.id]?.balance} loading={balances[acc.id]?.loading ?? false} unsupported={balances[acc.id]?.unsupported ?? false} onRefresh={() => queue.refresh(acc.id)} />
             </div>
           ))}

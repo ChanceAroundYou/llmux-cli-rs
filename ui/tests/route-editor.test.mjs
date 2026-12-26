@@ -439,3 +439,8 @@ test('route editor does not expose or submit protocol forcing', async () => {
   assert.doesNotMatch(source, /upstream_api:/);
   assert.doesNotMatch(source, /protocolClashNotice/);
 });
+
+test('account selectors do not append balance cache status', async () => {
+  const source = await readFile(new URL('../src/components/Models/RouteEditor.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /balanceStatusLabel|account\.balance_status/);
+});
