@@ -40,13 +40,13 @@ fn mixed_images_are_not_serialized_text() {
 #[test]
 fn codex_exec_guidance_and_validation_follow_the_request() {
     let mut req = json!({"tools":[
-        {"type":"custom","name":"exec","description":"Run JavaScript code using tools.exec_command",
+        {"type":"custom","name":"exec","description":"Run JavaScript code using tools.exec_command and text(...)",
          "format":{"type":"grammar","syntax":"lark","definition":"start: source"}},
         {"type":"function","name":"wait","parameters":{"type":"object"}}
     ]});
     let chat = responses_req_to_chat_req(&req);
     let desc = chat["tools"][0]["function"]["description"].as_str().unwrap();
-    for expected in ["await tools.exec_command", "start: source", "Run JavaScript code"] {
+    for expected in ["await tools.exec_command", "text(result.output)", "start: source", "Run JavaScript code"] {
         assert!(desc.contains(expected), "{desc}");
     }
     let reply = |name: &str, input: &str| json!({"choices":[{"message":{"tool_calls":[{

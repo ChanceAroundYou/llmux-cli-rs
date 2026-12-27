@@ -693,7 +693,8 @@ struct FlattenedTools {
 #[derive(Clone, Default)]
 pub struct ChatToolContract {
     pub custom_names: HashSet<String>,
-    declared: HashSet<String>,
+    // Chat calls tools by bare name. Codex dispatches non-default namespaces explicitly.
+    declared: HashMap<String, Option<String>>,
     js_exec: bool,
 }
 
@@ -702,7 +703,16 @@ const JS_INPUT: &str = "exec input must be JavaScript source, not a shell comman
 
 impl ChatToolContract {
     fn unknown(&self, name: &str) -> bool {
-        self.js_exec && !self.declared.contains(name)
+        self.js_exec && !self.declared.contains_key(name)
+    }
+
+    fn restore_namespace(&self, mut item: Value) -> Value {
+        if let Some(name) = item["name"].as_str() {
+            if let Some(Some(namespace)) = self.declared.get(name) {
+                item["namespace"] = json!(namespace);
+            }
+        }
+        item
     }
 
     fn check_custom(&self, name: &str, id: &str, arguments: &str) -> Result<(), &'static str> {
@@ -739,6 +749,9 @@ fn js_exec_description(tool: &Value, description: &str) -> String {
     let mut hint = JS_INPUT.to_owned();
     if description.contains("tools.exec_command") {
         hint.push_str(r#". Example input: const result = await tools.exec_command({cmd: "pwd"});"#);
+        if description.contains("text(") {
+            hint.push_str(" text(result.output);");
+        }
     }
     if let Some(grammar) = tool.pointer("/format/definition").and_then(Value::as_str)
         .filter(|g| tool.pointer("/format/type").and_then(Value::as_str) == Some("grammar") && g.len() <= 4096) {
@@ -753,22 +766,24 @@ fn js_exec_description(tool: &Value, description: &str) -> String {
 ///
 /// Codex wraps its tools in `additional_tools` items shaped
 /// `{"type":"namespace","name":"functions","tools":[...]}`; the model sees and
-/// calls them by bare name (`exec`, `wait`, …), so namespaces are dropped.
+/// calls them by bare name (`exec`, `wait`, …). Retain the namespace for the reply.
 /// `type:"custom"` tools (raw-text tools such as `exec`) become functions that
 /// take a single `input` string — the closest chat representation.
-fn push_chat_tool(tool: &Value, out: &mut FlattenedTools, chat: bool) {
+fn push_chat_tool(tool: &Value, namespace: Option<&str>, out: &mut FlattenedTools, chat: bool) {
     if tool.get("type").and_then(Value::as_str) == Some("namespace") {
+        let namespace = tool["name"].as_str().filter(|n| !n.is_empty() && *n != "functions");
         for child in tool.get("tools").and_then(Value::as_array).into_iter().flatten() {
-            push_chat_tool(child, out, chat);
+            push_chat_tool(child, namespace, out, chat);
         }
         return;
     }
     let Some(name) = tool.get("name").and_then(Value::as_str) else { return; };
-    if name.is_empty() || !out.contract.declared.insert(name.to_string()) {
+    if name.is_empty() || out.contract.declared.contains_key(name) {
         return;
     }
+    out.contract.declared.insert(name.to_string(), namespace.map(str::to_owned));
     let is_custom = tool.get("type").and_then(Value::as_str) == Some("custom");
-    let parameters = if is_custom {
+    let mut parameters = if is_custom {
         json!({
             "type": "object",
             "properties": {"input": {"type": "string", "description": "Raw tool input as described by the tool. Use only this input field, never cmd or commands."}},
@@ -788,6 +803,7 @@ fn push_chat_tool(tool: &Value, out: &mut FlattenedTools, chat: bool) {
             .iter().any(|prefix| first_line.starts_with(prefix));
         if chat && out.contract.js_exec {
             function.insert("description".into(), json!(js_exec_description(tool, description)));
+            parameters["properties"]["input"]["description"] = json!(JS_INPUT);
         }
     }
     function.insert("parameters".into(), parameters);
@@ -805,14 +821,14 @@ fn push_chat_tool(tool: &Value, out: &mut FlattenedTools, chat: bool) {
 fn collect_tools(v: &Value, chat: bool) -> FlattenedTools {
     let mut out = FlattenedTools { tools: Vec::new(), contract: ChatToolContract::default() };
     for tool in v.get("tools").and_then(Value::as_array).into_iter().flatten() {
-        push_chat_tool(tool, &mut out, chat);
+        push_chat_tool(tool, None, &mut out, chat);
     }
     for item in v.get("input").and_then(Value::as_array).into_iter().flatten() {
         if item.get("type").and_then(Value::as_str) != Some("additional_tools") {
             continue;
         }
         for tool in item.get("tools").and_then(Value::as_array).into_iter().flatten() {
-            push_chat_tool(tool, &mut out, chat);
+            push_chat_tool(tool, None, &mut out, chat);
         }
     }
     out
@@ -1065,20 +1081,22 @@ pub fn chat_reply_with_contract(chat: &Value, model: &str, contract: &ChatToolCo
                 return json!({"object":"response","status":"failed","model":model,"output":[],
                     "error":{"code":"invalid_tool_arguments","message":reason}});
             }
-            output.push(json!({
+            let item = json!({
                 "type": "custom_tool_call",
                 "id": format!("ctc_{}", uuid_simple()),
                 "call_id": call_id,
                 "name": name,
                 "input": custom_input_from_arguments(arguments),
                 "status": "completed",
-            }));
+            });
+            output.push(contract.restore_namespace(item));
         } else {
-            output.push(function_call_item(
+            let item = function_call_item(
                 call_id,
                 name,
                 serde_json::from_str(arguments).unwrap_or(json!({})),
-            ));
+            );
+            output.push(contract.restore_namespace(item));
         }
     }
     let incomplete = chat["choices"][0]["finish_reason"] == "length";
@@ -2072,7 +2090,7 @@ impl ChatToResponsesConverter {
             args_emitted: false,
             closed: false,
         };
-        let added = item.added();
+        let added = self.contract.restore_namespace(item.added());
         self.items.push(item);
         out.push(sse_event(
             "response.output_item.added",
@@ -2199,7 +2217,7 @@ impl ChatToResponsesConverter {
         }
         item.closed = true;
         let output_index = item.output_index;
-        let done = item.done();
+        let done = self.contract.restore_namespace(item.done());
         match item.kind {
             OutputItemKind::Message => {
                 let item_id = item.id.clone();
@@ -2336,7 +2354,7 @@ impl ChatToResponsesConverter {
             .items
             .iter()
             .filter(|item| !(matches!(item.kind, OutputItemKind::FunctionCall | OutputItemKind::CustomToolCall) && (item.call_id.is_empty() || item.name.is_empty())))
-            .map(OutputItem::done)
+            .map(|item| self.contract.restore_namespace(item.done()))
             .collect();
         let status = if incomplete { "incomplete" } else { "completed" };
         let response = json!({
@@ -3777,6 +3795,36 @@ mod tests {
         assert_eq!(exec["function"]["parameters"]["required"], json!(["input"]));
         let wait = tools.iter().find(|t| t["function"]["name"] == json!("wait")).expect("wait");
         assert_eq!(wait["function"]["parameters"]["properties"]["ms"]["type"], json!("integer"));
+    }
+
+    #[test]
+    fn codex_tool_namespaces_survive_chat_round_trip() {
+        let request = json!({"input":[{"type":"additional_tools","tools":[
+            {"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"wait_agent"}]},
+            {"type":"namespace","name":"functions","tools":[{"type":"function","name":"wait"}]}
+        ]}]});
+        let contract = chat_tool_contract(&request);
+        let calls = json!([
+            {"index":0,"id":"a","function":{"name":"wait_agent","arguments":"{}"}},
+            {"index":1,"id":"b","function":{"name":"wait","arguments":"{}"}}
+        ]);
+        let chat = json!({"choices":[{"message":{"tool_calls":calls}}]});
+        let result = chat_reply_with_contract(&chat, "m", &contract);
+        assert_eq!(result["output"][0]["namespace"], "collaboration");
+        assert!(result["output"][1].get("namespace").is_none());
+
+        let mut converter = ChatToResponsesConverter::new("m");
+        converter.set_tool_contract(contract);
+        let mut events = converter.feed(&json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]}));
+        events.extend(converter.finish());
+        let frames = event_payloads(&events);
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            let frame = frames.iter().find(|e| e["type"] == kind && e["output_index"] == 0).unwrap();
+            assert_eq!(frame["item"]["namespace"], "collaboration");
+        }
+        let output = &frames.last().unwrap()["response"]["output"];
+        assert_eq!(output[0]["namespace"], "collaboration");
+        assert!(output[1].get("namespace").is_none());
     }
 
     #[test]
