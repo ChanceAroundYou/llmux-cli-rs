@@ -167,8 +167,12 @@ pub(super) fn translated_stream(
         }
         report_stream_outcome(tracker.as_ref(), outcome).await;
         let error = if complete { None } else if result.failed {
-            Some(if messages_to_chat { "Upstream Anthropic SSE reported an error event" }
-                else { "Upstream SSE reported a failure event" }.to_owned())
+            let reason = match &converter {
+                Translation::Responses(c) => c.failure_reason(),
+                Translation::MessagesToChat { .. } => Some("Upstream Anthropic SSE reported an error event"),
+                _ => None,
+            };
+            Some(reason.unwrap_or("Upstream SSE reported a failure event").to_owned())
         } else {
             Some(format!("{} upstream ended without terminal event after {chunks} chunks", result.source))
         };

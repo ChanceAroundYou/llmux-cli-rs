@@ -2101,6 +2101,19 @@ async fn codex_custom_exec_via_default_qwen_aggregate() {
             else { assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}"); }
         }
     }
+    let mut errors = Vec::new();
+    for _ in 0..100 {
+        errors = sqlx::query_scalar::<_, String>(
+            "SELECT error_message FROM usage_logs WHERE is_test=0 AND is_stream=1 AND success=0"
+        ).fetch_all(&state.pool).await.unwrap();
+        if errors.len() >= 4 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    for reason in ["JavaScript", "undeclared tool", "Invalid custom tool call"] {
+        assert!(errors.iter().any(|e| e.contains(reason)), "{errors:?}");
+    }
+    assert!(errors.iter().all(|e| !e.contains("git status") && !e.contains("workdir")));
 }
 
 #[tokio::test]

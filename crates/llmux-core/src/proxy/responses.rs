@@ -1839,7 +1839,7 @@ pub struct ChatToResponsesConverter {
     finish_reason: Option<String>,
     terminal: bool,
     finished: bool,
-    failed: bool,
+    failure_reason: Option<&'static str>,
 }
 
 impl ChatToResponsesConverter {
@@ -1860,7 +1860,7 @@ impl ChatToResponsesConverter {
             finish_reason: None,
             terminal: false,
             finished: false,
-            failed: false,
+            failure_reason: None,
         }
     }
 
@@ -2039,7 +2039,7 @@ impl ChatToResponsesConverter {
             .remove(&chat_index)
             .unwrap_or_default();
         if self.contract.unknown(&name) {
-            self.fail(UNKNOWN_TOOL, out);
+            self.fail(UNKNOWN_TOOL, None, out);
             return;
         }
         let index = self.push_tool_item(&call_id, &name, out);
@@ -2104,7 +2104,12 @@ impl ChatToResponsesConverter {
     }
 
     pub fn is_failed(&self) -> bool {
-        self.failed
+        self.failure_reason.is_some()
+    }
+
+    /// Safe for usage logs. Upstream error messages may contain request data.
+    pub fn failure_reason(&self) -> Option<&'static str> {
+        self.failure_reason
     }
 
     pub fn produced_output(&self) -> bool {
@@ -2150,7 +2155,7 @@ impl ChatToResponsesConverter {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Chat upstream reported an error");
-            self.fail(message, &mut out);
+            self.fail("Chat upstream reported an error event", Some(message), &mut out);
             return out;
         }
         if let Some(usage) = chunk.get("usage") {
@@ -2175,7 +2180,7 @@ impl ChatToResponsesConverter {
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
                     self.emit_tool_delta(call, &mut out);
-                    if self.failed { return out; }
+                    if self.is_failed() { return out; }
                 }
             }
         }
@@ -2187,9 +2192,10 @@ impl ChatToResponsesConverter {
         out
     }
 
-    fn fail(&mut self, message: &str, out: &mut Vec<String>) {
+    fn fail(&mut self, reason: &'static str, upstream_message: Option<&str>, out: &mut Vec<String>) {
+        let message = upstream_message.unwrap_or(reason);
         self.start(out);
-        self.failed = true;
+        self.failure_reason = Some(reason);
         self.terminal = true;
         self.finished = true;
         out.push(sse_event(
@@ -2315,12 +2321,12 @@ impl ChatToResponsesConverter {
         // Validate the entire batch before any custom input delta or done item.
         for item in self.items.iter().filter(|i| i.kind == OutputItemKind::CustomToolCall) {
             if let Err(reason) = self.contract.check_custom(&item.name, &item.call_id, &item.arguments) {
-                self.fail(reason, &mut out);
+                self.fail(reason, None, &mut out);
                 return out;
             }
         }
         if self.pending_calls.values().any(|(_, name, _)| self.contract.custom_names.contains(name)) {
-            self.fail(INVALID_CUSTOM_ARGS, &mut out);
+            self.fail(INVALID_CUSTOM_ARGS, None, &mut out);
             return out;
         }
         // Drop incomplete tool identities: a function_call without id/name is
@@ -4030,6 +4036,7 @@ mod tests {
         let payloads = event_payloads(&events);
         let failed = payloads.iter().find(|e| e["type"] == json!("response.failed")).expect("failed event");
         assert_eq!(failed["response"]["error"]["message"], json!("boom"));
+        assert_eq!(converter.failure_reason(), Some("Chat upstream reported an error event"));
         assert!(events.last().is_some_and(|e| e == "data: [DONE]\n\n"));
         assert!(converter.is_done());
         assert!(converter.is_failed());
