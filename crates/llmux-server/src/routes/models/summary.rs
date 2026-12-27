@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::{extract::Query, Extension, Json};
 use serde_json::{json, Value};
 use sqlx::Row;
 
@@ -10,12 +10,12 @@ pub async fn route_history() -> impl IntoResponse {
     Json(llmux_core::smart_route::snapshot_history())
 }
 
-pub async fn get_models_summary(Extension(state): Extension<AppState>) -> Response {
+pub async fn get_models_summary(Extension(state): Extension<AppState>, Query(query): Query<super::health::CompactQuery>) -> Response {
     let (aliases_r, agg_r, accounts_r, health_r, queue_r) = tokio::join!(
         fetch_aliases(&state),
         fetch_aggregate_aliases(&state),
         fetch_accounts_light(&state),
-        super::health::fetch_health(&state),
+        super::health::fetch_health_with_limits(&state, !query.compact),
         fetch_queue(&state),
     );
 
@@ -31,7 +31,7 @@ pub async fn get_models_summary(Extension(state): Extension<AppState>) -> Respon
         Ok(v) => v,
         Err(e) => return crate::error::simple_error(format!("summary: accounts: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     };
-    let health = match health_r {
+    let (health, account_limits) = match health_r {
         Ok(v) => v,
         Err(e) => return crate::error::simple_error(format!("summary: health: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     };
@@ -40,15 +40,16 @@ pub async fn get_models_summary(Extension(state): Extension<AppState>) -> Respon
         Err(e) => return crate::error::simple_error(format!("summary: queue: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     };
 
-    Json(json!({
+    let mut response = json!({
         "aliases": aliases,
         "aggregateAliases": aggregate_aliases,
         "accounts": accounts,
         "health": health,
         "queue": queue,
         "route_decisions": llmux_core::smart_route::snapshot_decisions(),
-    }))
-    .into_response()
+    });
+    if query.compact { response["accountLimits"] = account_limits; }
+    Json(response).into_response()
 }
 
 async fn fetch_aliases(state: &AppState) -> anyhow::Result<Value> {

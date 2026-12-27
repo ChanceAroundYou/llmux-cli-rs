@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::{extract::Query, Extension, Json};
 use serde_json::{json, Value};
 use sqlx::Row;
 
@@ -10,7 +10,7 @@ use crate::app::AppState;
 /// previously done from the UI (accounts / aliases / aggregate-aliases / health /
 /// models/health + deferred activity/keys). Keeps legacy endpoints intact; this
 /// is a pure additive read-only aggregation.
-pub async fn get_dashboard(Extension(state): Extension<AppState>) -> Response {
+pub async fn get_dashboard(Extension(state): Extension<AppState>, Query(query): Query<super::models::health::CompactQuery>) -> Response {
     // Run all 7 reads concurrently. Each future maps its DB rows/errors into a
     // local Result; the outer join collects them so we can fail fast with 500.
     let (accounts_r, aliases_r, agg_r, health_r, model_health_r, activity_r, keys_r) = tokio::join!(
@@ -18,7 +18,7 @@ pub async fn get_dashboard(Extension(state): Extension<AppState>) -> Response {
         fetch_aliases(&state),
         fetch_aggregate_aliases(&state),
         fetch_health(&state),
-        fetch_model_health(&state),
+        fetch_model_health(&state, !query.compact),
         fetch_activity(&state),
         fetch_keys_count(&state),
     );
@@ -123,14 +123,12 @@ async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
     Ok(Value::Array(out))
 }
 
-async fn fetch_model_health(state: &AppState) -> anyhow::Result<Value> {
+async fn fetch_model_health(state: &AppState, include_limits: bool) -> anyhow::Result<Vec<Value>> {
     let rows = crate::routes::models::health::health_rows(state).await?;
     let tests = llmux_core::probe::load_test_results(&state.pool).await;
-    let out: Vec<Value> = rows
+    let mut out: Vec<Value> = rows
         .iter()
         .map(|r| {
-            let limits_cache_str: Option<String> = r.try_get("limits_cache").unwrap_or_default();
-            let limits_cache: Value = limits_cache_str.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
             let account_id = r.try_get::<i64, _>("account_id").unwrap_or_default();
             let model = r.try_get::<String, _>("model").unwrap_or_default();
             let test = tests.get(&(account_id, model.clone()));
@@ -153,13 +151,15 @@ async fn fetch_model_health(state: &AppState) -> anyhow::Result<Value> {
                 "success": success,
                 "latency": latency,
                 "error": error,
-                "limits_cache": limits_cache,
-                "limits_cache_updated_at": r.try_get::<Option<String>, _>("limits_cache_updated_at").unwrap_or_default(),
                 "account_name": r.try_get::<String, _>("account_name").unwrap_or_default(),
             })
         })
         .collect();
-    Ok(Value::Array(out))
+    if include_limits {
+        let limits = super::models::health::account_limits(state, &rows).await?;
+        super::models::health::legacy_limits(&mut out, &limits);
+    }
+    Ok(out)
 }
 
 async fn fetch_activity(state: &AppState) -> anyhow::Result<Value> {

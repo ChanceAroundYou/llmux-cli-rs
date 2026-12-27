@@ -1,6 +1,7 @@
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
+    extract::Query,
     Extension, Json,
 };
 use serde_json::{json, Value};
@@ -8,10 +9,50 @@ use sqlx::{sqlite::SqliteRow, Row};
 
 use crate::app::AppState;
 
-pub async fn get_models_health(Extension(state): Extension<AppState>) -> Response {
-    match fetch_health(&state).await {
-        Ok(rows) => Json(rows).into_response(),
+pub async fn get_models_health(Extension(state): Extension<AppState>, Query(query): Query<CompactQuery>) -> Response {
+    match fetch_health_with_limits(&state, !query.compact).await {
+        Ok((rows, account_limits)) if query.compact => {
+            Json(json!({"rows": rows, "accountLimits": account_limits})).into_response()
+        }
+        Ok((rows, _)) => Json(rows).into_response(),
         Err(e) => crate::error::simple_error(format!("Failed to get model health: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct CompactQuery {
+    #[serde(default)]
+    pub compact: bool,
+}
+
+// Load only accounts represented by health rows, never repeat their JSON in the model query.
+pub(crate) async fn account_limits(state: &AppState, rows: &[SqliteRow]) -> sqlx::Result<Value> {
+    let mut ids: Vec<i64> = rows.iter().map(|r| r.get("account_id")).collect();
+    ids.dedup(); // health_rows orders by account, then model
+    let mut limits = serde_json::Map::new();
+    for chunk in ids.chunks(400) {
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT id, limits_cache, limits_cache_updated_at FROM accounts WHERE id IN (");
+        let mut ids = query.separated(",");
+        for id in chunk { ids.push_bind(*id); }
+        query.push(")");
+        for row in query.build().fetch_all(&state.pool).await? {
+            let cache: Option<&str> = row.try_get("limits_cache")?;
+            let cache: Value = cache.and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+            let updated: Option<String> = row.try_get("limits_cache_updated_at")?;
+            limits.insert(row.get::<i64, _>("id").to_string(), json!({
+                "limits_cache": cache, "limits_cache_updated_at": updated,
+            }));
+        }
+    }
+    Ok(Value::Object(limits))
+}
+
+pub(crate) fn legacy_limits(rows: &mut [Value], limits: &Value) {
+    for row in rows {
+        let entry = &limits[row["account_id"].to_string()];
+        row["limits_cache"] = entry["limits_cache"].clone();
+        row["limits_cache_updated_at"] = entry["limits_cache_updated_at"].clone();
     }
 }
 
@@ -22,7 +63,7 @@ pub(crate) async fn health_rows(state: &AppState) -> sqlx::Result<Vec<SqliteRow>
     // 变体 → 家族名）；最新 id 直接从聚合结果连回，不物化全历史、不用相关子查询。
     let query = format!(
         "WITH {LATEST_TRAFFIC_CTE} \
-         SELECT k.account_id, k.model, a.provider_id, a.limits_cache, a.limits_cache_updated_at, \
+         SELECT k.account_id, k.model, a.provider_id, \
                 a.alias AS account_name, \
                 t.timestamp AS traffic_at, t.success AS traffic_ok, \
                 t.latency_ms AS traffic_latency, t.error_message AS traffic_err \
@@ -40,7 +81,7 @@ pub(crate) async fn health_rows(state: &AppState) -> sqlx::Result<Vec<SqliteRow>
     sqlx::query(&query).fetch_all(&state.pool).await
 }
 
-pub(super) async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
+pub(super) async fn fetch_health_with_limits(state: &AppState, include_limits: bool) -> anyhow::Result<(Vec<Value>, Value)> {
     let rows = health_rows(state).await?;
     let tests = llmux_core::probe::load_test_results(&state.pool).await;
     // 连续失败暂停状态（方案 A）。UI 据此把卡片打灰并显示还剩多久，
@@ -51,15 +92,10 @@ pub(super) async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
         .unwrap_or_default()
         .as_millis() as i64;
 
-    let health: Vec<Value> = rows
+    let limits = account_limits(state, &rows).await?;
+    let mut health: Vec<Value> = rows
         .iter()
         .map(|row: &SqliteRow| {
-            let limits_cache_str: Option<String> =
-                row.try_get("limits_cache").unwrap_or_default();
-            let limits_cache: Value = limits_cache_str
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null);
             let account_id = row.try_get::<i64, _>("account_id").unwrap_or_default();
             let model = row.try_get::<String, _>("model").unwrap_or_default();
             let traffic_at = row.try_get::<Option<i64>, _>("traffic_at").ok().flatten().unwrap_or(0);
@@ -92,8 +128,6 @@ pub(super) async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
                 "success": success,
                 "latency": latency,
                 "error": error,
-                "limits_cache": limits_cache,
-                "limits_cache_updated_at": row.try_get::<Option<String>, _>("limits_cache_updated_at").unwrap_or_default(),
                 "account_name": row.try_get::<String, _>("account_name").unwrap_or_default(),
                 "supported": view.supported,
                 "protocol_sources": view.sources,
@@ -117,5 +151,6 @@ pub(super) async fn fetch_health(state: &AppState) -> anyhow::Result<Value> {
         })
         .collect();
 
-    Ok(Value::Array(health))
+    if include_limits { legacy_limits(&mut health, &limits); }
+    Ok((health, limits))
 }

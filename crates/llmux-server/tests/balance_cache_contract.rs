@@ -1,5 +1,5 @@
-use axum::{routing::get, Extension, Router, body::{Body, to_bytes}, http::Request};
-use llmux_server::{app::test_state, routes::accounts::get_account_balance};
+use axum::{extract::Query, routing::get, Extension, Router, body::{Body, to_bytes}, http::Request};
+use llmux_server::{app::test_state, routes::{accounts::get_account_balance, models::health::CompactQuery}};
 use tower::ServiceExt;
 use serde_json::{Value, json};
 
@@ -121,7 +121,7 @@ async fn alias_and_account_views_share_cache_state_without_exposing_balance_data
         sqlx::query("INSERT INTO accounts(alias,provider_id,api_key,balance_provider,limits_cache,limits_cache_updated_at,is_active) VALUES(?,'custom','',?,?,datetime('now', ?),1)")
             .bind(name).bind(kind).bind(cache.to_string()).bind(format!("{age} seconds")).execute(&state.pool).await.unwrap();
     }
-    for response in [list_accounts(Extension(state.clone())).await, get_models_summary(Extension(state)).await] {
+    for response in [list_accounts(Extension(state.clone())).await, get_models_summary(Extension(state), Query(CompactQuery::default())).await] {
         assert_eq!(response.status(), 200);
         let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
         let rows = body.as_array().or_else(|| body["accounts"].as_array()).unwrap();

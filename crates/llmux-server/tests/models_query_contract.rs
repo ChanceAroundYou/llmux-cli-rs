@@ -7,7 +7,7 @@
 //! 最新记录按 id（不是 timestamp）选、拨测键并集与「只有 manual 且更新才覆盖
 //! 真实流量」、summary 账户补上 category。
 
-use axum::Extension;
+use axum::{Extension, extract::Query};
 use serde_json::{json, Value};
 
 use llmux_server::app::AppState;
@@ -182,9 +182,10 @@ async fn summary_and_health_keep_latest_gemini_normalization_and_test_semantics(
     insert_usage(&state, 70, 999, "ghost", 9000, 1, 1, None).await;
 
     let health = response_json(
-        get_models_health(Extension(state.clone())).await,
+        get_models_health(Extension(state.clone()), Query(Default::default())).await,
     )
     .await;
+
     let health_rows = health.as_array().expect("health array");
     assert_eq!(
         find_row(health_rows, 1, "gemini-4-hydrogen")["last_checked"],
@@ -260,7 +261,7 @@ async fn summary_and_health_keep_latest_gemini_normalization_and_test_semantics(
 
     // summary 与 health 共用同一份查询语义，且 accounts 补上 category。
     let summary = response_json(
-        get_models_summary(Extension(state.clone())).await,
+        get_models_summary(Extension(state.clone()), Query(Default::default())).await,
     )
     .await;
     assert_eq!(summary["health"], health, "summary 必须保留拨测详情");
@@ -271,4 +272,14 @@ async fn summary_and_health_keep_latest_gemini_normalization_and_test_semantics(
     assert_eq!(gem["category"], json!("gemini-pro"));
     let plain = accounts.iter().find(|a| a["id"] == json!(2)).unwrap();
     assert_eq!(plain["category"], json!("custom"));
+
+    assert_eq!(find_row(health_rows, 1, "gemini-4-hydrogen")["limits_cache"], json!({"rpm":60}));
+    let compact_health = response_json(get_models_health(Extension(state.clone()), Query(llmux_server::routes::models::health::CompactQuery { compact: true })).await).await;
+    assert!(compact_health["rows"].is_array());
+    assert_eq!(compact_health["accountLimits"]["1"]["limits_cache"], json!({"rpm":60}));
+    assert!(compact_health["rows"][0].get("limits_cache").is_none());
+
+    let compact_summary = response_json(get_models_summary(Extension(state.clone()), Query(llmux_server::routes::models::health::CompactQuery { compact: true })).await).await;
+    assert!(compact_summary["accountLimits"]["1"]["limits_cache"].is_object());
+    assert!(compact_summary["health"][0].get("limits_cache").is_none());
 }
