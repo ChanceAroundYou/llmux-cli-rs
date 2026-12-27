@@ -46,7 +46,7 @@ def activity():
 
 def check(browser, root, route, marker):
     page = browser.new_page(locale='zh-CN', service_workers='block', viewport={'width':320,'height':900})
-    errors, assets = [], set()
+    errors, assets = [], []
     page.on('pageerror', lambda error: errors.append(str(error)))
     def respond(req):
         url = urlparse(req.request.url)
@@ -60,7 +60,7 @@ def check(browser, root, route, marker):
         file = (root / ('index.html' if path == route else path)).resolve()
         if not file.is_relative_to(root) or not file.is_file():
             return req.abort()
-        assets.add(file)
+        assets.append(file)
         return req.fulfill(path=file)
     page.route('**/*', respond)
     page.goto('http://localhost/llmux/'+route)
@@ -75,7 +75,12 @@ def check(browser, root, route, marker):
                 nodes, overflow = page.evaluate("() => [document.querySelectorAll('*').length, document.documentElement.scrollWidth-innerWidth]")
                 print(route,label,width,nodes,overflow,flush=True)
                 assert not errors and overflow <= 1, errors
-            print('unique gzip bytes',sum(len(gzip.compress(f.read_bytes())) for f in assets))
+            payloads = [file.read_bytes() for file in assets]
+            duplicates = len(payloads) - len(set(payloads))
+            print('assets', len(assets), 'raw bytes', sum(map(len, payloads)),
+                  'gzip bytes', sum(len(gzip.compress(data)) for data in payloads),
+                  'duplicate payloads', duplicates)
+            assert not duplicates, (route, label, assets)
     except Exception:
         print(errors,page.locator('body').inner_text()[:500]);raise
     finally:
