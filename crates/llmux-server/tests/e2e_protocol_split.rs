@@ -1587,31 +1587,41 @@ async fn spawn_hanging_upstreams() -> (String, String) {
     (format!("http://{addr_a}"), format!("http://{addr_b}"))
 }
 
-/// Strict-streaming proof for the full 3×3 aggregate matrix: the upstream sends
-/// exactly one frame and then never closes. A gateway that buffers the whole
-/// upstream response would never deliver a downstream frame, so every combo
-/// here must produce its marker within the deadline.
-#[tokio::test]
-async fn e2e_cross_protocol_streams_before_upstream_finishes() {
+/// Shared strict-streaming proof for the 3×3 ingress/protocol matrix. The
+/// upstream sends one frame and then never closes, so every combo must deliver
+/// its marker before EOF. `ordinary` selects the alias-creation route; all
+/// account protocols, ingresses, markers, and checks are shared.
+async fn assert_streams_before_upstream_finishes(ordinary: bool) {
     let (upstream_a, upstream_b) = spawn_hanging_upstreams().await;
 
     let state = llmux_server::test_state().await;
     let app = llmux_server::app(state.clone());
 
+    let (key_name, key, prefix) = if ordinary {
+        ("e2e-live-ordinary", "sk-live-ord", "lv2")
+    } else {
+        ("e2e-live", "sk-live", "lv")
+    };
     sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
-        .bind("e2e-live")
-        .bind("sk-live")
+        .bind(key_name)
+        .bind(key)
         .bind("*")
         .execute(&state.pool)
         .await
         .unwrap();
     let cookie = login(app.clone()).await;
 
-    for (alias, protocol) in [("lv-chat", "chat"), ("lv-msg", "messages"), ("lv-resp", "responses")] {
+    for (suffix, protocol) in [("chat", "chat"), ("msg", "messages"), ("resp", "responses")] {
+        let alias = format!("{prefix}-{suffix}");
         let mut account = json!({"alias": format!("account-{alias}"), "provider_id": "openai", "api_key": "sk-mock", "default_protocol": protocol, "skip_validation": true});
         account[format!("{protocol}_endpoint")] = if protocol == "responses" { json!(upstream_b) } else { json!(upstream_a) };
         let acct_id = create_test_account(app.clone(), &cookie, account).await;
-        let (st, body) = api_post(app.clone(), &cookie, "/api/aggregate-aliases", json!({"alias": alias, "candidates": [{"account_id": acct_id, "model": "gpt-4o"}]})).await;
+        let (path, body) = if ordinary {
+            ("/api/models/aliases", json!({"alias": alias.clone(), "target_model": "gpt-4o", "account_ids": [acct_id], "provider_id": "openai"}))
+        } else {
+            ("/api/aggregate-aliases", json!({"alias": alias.clone(), "candidates": [{"account_id": acct_id, "model": "gpt-4o"}]}))
+        };
+        let (st, body) = api_post(app.clone(), &cookie, path, body).await;
         assert_eq!(st, StatusCode::OK, "{alias}: {body:?}");
     }
 
@@ -1620,13 +1630,10 @@ async fn e2e_cross_protocol_streams_before_upstream_finishes() {
         ("/v1/responses", "responses", json!({"input": "hi"})),
         ("/v1/messages", "messages", json!({"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]})),
     ];
-    let modes = [
-        ("lv-chat", "hang-chat"),
-        ("lv-msg", "hang-msg"),
-        ("lv-resp", "hang-resp"),
-    ];
+    let aliases = [("chat", "hang-chat"), ("msg", "hang-msg"), ("resp", "hang-resp")];
 
-    for (alias, marker) in modes {
+    for (suffix, marker) in aliases {
+        let alias = format!("{prefix}-{suffix}");
         for (path, ingress, body) in &ingresses {
             let mut body = body.clone();
             body["model"] = json!(alias);
@@ -1635,7 +1642,7 @@ async fn e2e_cross_protocol_streams_before_upstream_finishes() {
                 .method(Method::POST)
                 .uri(*path)
                 .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer sk-live")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
                 .body(Body::from(body.to_string()))
                 .unwrap();
             let resp = llmux_server::test_request(app.clone(), req).await;
@@ -1681,98 +1688,16 @@ async fn e2e_cross_protocol_streams_before_upstream_finishes() {
     }
 }
 
-/// Same strict-streaming proof as the aggregate test, but through the ordinary
-/// alias dispatcher (`dispatch_with_conversion`). Covers all six cross-protocol
-/// pairs plus the three passthroughs: the upstream never closes, so any
-/// buffering implementation would time out.
+/// Aggregate route: every ingress × candidate-protocol pair must stream early.
+#[tokio::test]
+async fn e2e_cross_protocol_streams_before_upstream_finishes() {
+    assert_streams_before_upstream_finishes(false).await;
+}
+
+/// Ordinary alias route: six cross-protocol pairs and three passthroughs.
 #[tokio::test]
 async fn e2e_ordinary_cross_protocol_streams_before_upstream_finishes() {
-    let (upstream_a, upstream_b) = spawn_hanging_upstreams().await;
-
-    let state = llmux_server::test_state().await;
-    let app = llmux_server::app(state.clone());
-
-    sqlx::query("INSERT INTO api_keys (name, key, allowed_models) VALUES (?, ?, ?)")
-        .bind("e2e-live-ordinary")
-        .bind("sk-live-ord")
-        .bind("*")
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    let cookie = login(app.clone()).await;
-
-    for (alias, protocol) in [("lv2-chat", "chat"), ("lv2-msg", "messages"), ("lv2-resp", "responses")] {
-        let mut account = json!({"alias": format!("account-{alias}"), "provider_id": "openai", "api_key": "sk-mock", "default_protocol": protocol, "skip_validation": true});
-        account[format!("{protocol}_endpoint")] = if protocol == "responses" { json!(upstream_b) } else { json!(upstream_a) };
-        let acct_id = create_test_account(app.clone(), &cookie, account).await;
-        let (st, body) = api_post(app.clone(), &cookie, "/api/models/aliases", json!({"alias": alias, "target_model": "gpt-4o", "account_ids": [acct_id], "provider_id": "openai"})).await;
-        assert_eq!(st, StatusCode::OK, "{alias}: {body:?}");
-    }
-
-    let ingresses = [
-        ("/v1/chat/completions", "chat", json!({"messages": [{"role": "user", "content": "hi"}]})),
-        ("/v1/responses", "responses", json!({"input": "hi"})),
-        ("/v1/messages", "messages", json!({"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]})),
-    ];
-    let aliases = [
-        ("lv2-chat", "hang-chat"),
-        ("lv2-msg", "hang-msg"),
-        ("lv2-resp", "hang-resp"),
-    ];
-
-    for (alias, marker) in aliases {
-        for (path, ingress, body) in &ingresses {
-            let mut body = body.clone();
-            body["model"] = json!(alias);
-            body["stream"] = json!(true);
-            let req = Request::builder()
-                .method(Method::POST)
-                .uri(*path)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer sk-live-ord")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            let resp = llmux_server::test_request(app.clone(), req).await;
-            let status = resp.status();
-            assert_eq!(status, StatusCode::OK, "{alias}/{ingress}: {status:?}");
-            let ct = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_string();
-            assert!(ct.contains("text/event-stream"), "{alias}/{ingress}: content-type={ct}");
-
-            let mut frames = resp.into_body().into_data_stream();
-            let mut collected = String::new();
-            let saw_marker = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while let Some(Ok(chunk)) = frames.next().await {
-                    collected.push_str(&String::from_utf8_lossy(&chunk));
-                    if collected.contains(marker) {
-                        return true;
-                    }
-                }
-                false
-            })
-            .await
-            .unwrap_or(false);
-            assert!(
-                saw_marker,
-                "{alias}/{ingress}: no downstream frame before the upstream finished (buffered?): {collected}"
-            );
-            match *ingress {
-                "chat" => assert!(collected.contains("\"choices\""), "{alias}/{ingress}: expected chat SSE, got {collected}"),
-                "responses" => assert!(
-                    collected.contains("response.output_text.delta"),
-                    "{alias}/{ingress}: expected responses SSE, got {collected}"
-                ),
-                _ => assert!(
-                    collected.contains("event: message_start"),
-                    "{alias}/{ingress}: expected anthropic SSE, got {collected}"
-                ),
-            }
-        }
-    }
+    assert_streams_before_upstream_finishes(true).await;
 }
 
 // ---------------------------------------------------------------------------

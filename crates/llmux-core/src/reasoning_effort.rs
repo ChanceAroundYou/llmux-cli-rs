@@ -1027,20 +1027,21 @@ mod tests {
 
     // ── 决策 ───────────────────────────────────────────────────────
 
+    fn assert_pass_through(requested: &str, applied: &str) {
+        let _serial = serial();
+        let decision = decide("openai", "gpt-5", requested);
+        assert_eq!(decision.applied, applied);
+        assert!(!decision.adjusted);
+    }
+
     #[test]
     fn an_absent_effort_leaves_the_request_untouched() {
-        let _serial = serial();
-        let d = decide("openai", "gpt-5", "");
-        assert_eq!(d.applied, "");
-        assert!(!d.adjusted);
+        assert_pass_through("", "");
     }
 
     #[test]
     fn a_supported_request_is_passed_through_verbatim() {
-        let _serial = serial();
-        let d = decide("openai", "gpt-5", "high");
-        assert_eq!(d.applied, "high");
-        assert!(!d.adjusted);
+        assert_pass_through("high", "high");
     }
 
     #[test]

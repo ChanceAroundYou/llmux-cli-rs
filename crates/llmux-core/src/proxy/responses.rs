@@ -3523,13 +3523,29 @@ mod tests {
         assert!(converter.is_failed(), "response.failed 必须判为失败");
     }
 
+    macro_rules! assert_converter_failed_on_event {
+        ($converter:expr, $frame:expr) => {{
+            let mut converter = $converter;
+            let _ = converter.feed($frame);
+            assert!(converter.is_done());
+            assert!(converter.is_failed());
+        }};
+    }
+
     #[test]
     fn chat_converter_marks_error_event_as_failed() {
-        let mut converter = ResponsesToChatConverter::new("muse");
-        let _ = converter.feed("event: error\ndata: {\"type\":\"error\",\"message\":\"boom\"}\n\n");
+        assert_converter_failed_on_event!(
+            ResponsesToChatConverter::new("muse"),
+            "event: error\ndata: {\"type\":\"error\",\"message\":\"boom\"}\n\n"
+        );
+    }
 
-        assert!(converter.is_done());
-        assert!(converter.is_failed());
+    #[test]
+    fn anthropic_converter_marks_error_event_as_failed() {
+        assert_converter_failed_on_event!(
+            ResponsesToAnthropicConverter::new("muse"),
+            "event: error\ndata: {\"type\":\"error\",\"message\":\"boom\"}\n\n"
+        );
     }
 
     #[test]
@@ -3537,15 +3553,6 @@ mod tests {
         let mut converter = ResponsesToAnthropicConverter::new("muse");
         let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n";
         let _ = converter.feed(failed);
-
-        assert!(converter.is_done());
-        assert!(converter.is_failed());
-    }
-
-    #[test]
-    fn anthropic_converter_marks_error_event_as_failed() {
-        let mut converter = ResponsesToAnthropicConverter::new("muse");
-        let _ = converter.feed("event: error\ndata: {\"type\":\"error\",\"message\":\"boom\"}\n\n");
 
         assert!(converter.is_done());
         assert!(converter.is_failed());

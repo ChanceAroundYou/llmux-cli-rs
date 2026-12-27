@@ -788,24 +788,24 @@ mod tests {
         assert!((n.severity(now) - 5.0).abs() < 1e-9);
     }
 
+    fn node_with_ttft_samples(fast: f64, fast_n: u64, anchor: f64, now: Instant) -> NodePerf {
+        let mut node = NodePerf::default();
+        node.fast_ttft = Some(ewma(fast, fast_n, now));
+        node.anchor_warm_ttft = Some(ewma(anchor, 50, now));
+        node.last_sample_at = Some(now);
+        node
+    }
+
     #[test]
     fn absolute_delta_guard_ignores_micro_noise() {
         let now = Instant::now();
-        let mut n = NodePerf::default();
-        n.fast_ttft = Some(ewma(70.0, 5, now));
-        n.anchor_warm_ttft = Some(ewma(40.0, 50, now));
-        n.last_sample_at = Some(now);
-        assert_eq!(n.severity(now), 1.0);
+        assert_eq!(node_with_ttft_samples(70.0, 5, 40.0, now).severity(now), 1.0);
     }
 
     #[test]
     fn insufficient_samples_is_one() {
         let now = Instant::now();
-        let mut n = NodePerf::default();
-        n.fast_ttft = Some(ewma(2000.0, 2, now));
-        n.anchor_warm_ttft = Some(ewma(500.0, 50, now));
-        n.last_sample_at = Some(now);
-        assert_eq!(n.severity(now), 1.0);
+        assert_eq!(node_with_ttft_samples(2000.0, 2, 500.0, now).severity(now), 1.0);
     }
 
     #[test]

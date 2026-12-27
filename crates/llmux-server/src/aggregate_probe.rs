@@ -669,6 +669,25 @@ mod tests {
         }
     }
 
+    async fn pool_with_fresh_traffic(success: bool) -> sqlx::SqlitePool {
+        let pool = llmux_core::db::connect_sqlite("sqlite::memory:").await.unwrap();
+        llmux_core::db::init_db(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO usage_logs (timestamp, account_id, provider_id, model, latency_ms, success, is_test) \
+             VALUES (?, 99, 'p', 'm', 100, ?, 0)",
+        )
+        .bind(now_ms())
+        .bind(if success { 1_i64 } else { 0_i64 })
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    fn probe_fixture_candidate() -> AggregateCandidate {
+        AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() }
+    }
+
     /// 采信规则的真值表 —— 降耗方案的核心判据。
     ///
     /// 只测 `usable_as_alive` 而不测 `probe_candidate` 本身：后者要连库 + 连
@@ -702,53 +721,22 @@ mod tests {
         assert_eq!(outcome.probed, 0);
     }
 
-    /// 回归：一次真实成功请求就该让后台探活对该候选静默。
-    ///
-    /// 真的跑一遍 `probe_candidate`，但让它在**构造 HTTP client 之前**就返回 ——
-    /// 若被动采信没生效，函数会继续往下走去 `get_account_by_id`（账户 99 不存在）
-    /// 然后连本地测试 socket，返回 Dead。断言 Alive 因此真的锁住了「0 请求」。
     #[tokio::test]
     async fn fresh_successful_traffic_makes_the_candidate_silent() {
-        let pool = llmux_core::db::connect_sqlite("sqlite::memory:").await.unwrap();
-        llmux_core::db::init_db(&pool).await.unwrap();
+        let pool = pool_with_fresh_traffic(true).await;
 
-        // 近 10 分钟内一条成功的真实流量。
-        sqlx::query(
-            "INSERT INTO usage_logs (timestamp, account_id, provider_id, model, latency_ms, success, is_test) \
-             VALUES (?, 99, 'p', 'm', 100, 1, 0)",
-        )
-        .bind(now_ms())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // 探针测试只关心 (账户, 模型)：其余字段取默认（无来源别名、无协议/超时覆盖）。
-        let cand = AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() };
-        // 账户 99 在库里不存在：若走到主动探测分支，get_account_by_id 会返回
-        // None → 函数返回 Dead。返回 AliveStale 证明确实在发请求之前就短路了，
-        // 而且这种「没发请求」的结论被单独标出来 —— 它不能拿来把候选往上抬。
-        assert_eq!(probe_candidate(&cand, &pool, "key", trust_ms(), false).await, Verdict::AliveStale);
+        // Account 99 is absent: AliveStale proves fresh success short-circuited before probing;
+        // as stale evidence, it cannot promote the candidate.
+        assert_eq!(probe_candidate(&probe_fixture_candidate(), &pool, "key", trust_ms(), false).await, Verdict::AliveStale);
     }
 
     /// 反向对照：只有**失败**的近期流量不足以判活，仍要发一次主动探测。
     #[tokio::test]
     async fn fresh_failed_traffic_still_triggers_an_active_probe() {
-        let pool = llmux_core::db::connect_sqlite("sqlite::memory:").await.unwrap();
-        llmux_core::db::init_db(&pool).await.unwrap();
+        let pool = pool_with_fresh_traffic(false).await;
 
-        sqlx::query(
-            "INSERT INTO usage_logs (timestamp, account_id, provider_id, model, latency_ms, success, is_test) \
-             VALUES (?, 99, 'p', 'm', 100, 0, 0)",
-        )
-        .bind(now_ms())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // 探针测试只关心 (账户, 模型)：其余字段取默认（无来源别名、无协议/超时覆盖）。
-        let cand = AggregateCandidate { account_id: 99, model: "m".into(), ..Default::default() };
-        // 落到主动探测 → 账户 99 不存在 → Dead。
-        assert_eq!(probe_candidate(&cand, &pool, "key", trust_ms(), false).await, Verdict::Dead);
+        // Falls through to the active probe; absent account 99 produces Dead.
+        assert_eq!(probe_candidate(&probe_fixture_candidate(), &pool, "key", trust_ms(), false).await, Verdict::Dead);
     }
 
     /// 冷却优先于被动采信：冷却中的候选连流量都不查，本轮直接跳过。

@@ -408,12 +408,15 @@ mod tests {
         )
     }
 
+    fn needs_refresh_for(category: &str, exp: i64) -> bool {
+        needs_refresh(&account_with(category, &auth_json_with_exp(exp)))
+    }
+
     /// 缺口回归：空闲 codex 账户的 access_token 过期后，加载模型 / 拨测那两条路径
     /// 必须先刷新。判据为假就等于缺口回来（401 → 暂停拨测 → 更没流量 → 没人刷新）。
     #[test]
     fn needs_refresh_true_for_expired_codex_creds() {
-        let account = account_with("codex", &auth_json_with_exp(0));
-        assert!(needs_refresh(&account));
+        assert!(needs_refresh_for("codex", 0));
     }
 
     #[test]
@@ -423,16 +426,14 @@ mod tests {
             .unwrap()
             .as_secs() as i64
             + 3600;
-        let account = account_with("codex", &auth_json_with_exp(future));
-        assert!(!needs_refresh(&account));
+        assert!(!needs_refresh_for("codex", future));
     }
 
     /// `provider_id=codex` 但 `category=custom` 时整条原生路径是关掉的（2026-11-06 的
     /// 生产根因）—— 这里也不该去刷新：那条路径用的是 api_key，不是 codex_auth_json。
     #[test]
     fn needs_refresh_false_when_category_is_not_codex() {
-        let account = account_with("custom", &auth_json_with_exp(0));
-        assert!(!needs_refresh(&account));
+        assert!(!needs_refresh_for("custom", 0));
     }
 
     /// 凭据缺失 / 脏 JSON：不刷新，让请求带空 Bearer 去上游拿真 401。
