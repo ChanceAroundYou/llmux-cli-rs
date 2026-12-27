@@ -29,6 +29,25 @@ test('models and accounts stores share a single account request and models omit 
   assert.equal(paths.length, 1);
 });
 
+test('compact summary expands account limits into health rows', async () => {
+  const paths = [];
+  globalThis.fetch = async path => {
+    paths.push(String(path));
+    return Response.json({
+      accounts: [{ id: 8, alias: 'acct', api_key: 'secret', balance_auth: 'private', balance_snapshot: { internal: true } }],
+      health: [{ account_id: 8, model: 'm', success: true, latency: 12 }],
+      accountLimits: { '8': { limits_cache: { monthly: 5 }, limits_cache_updated_at: '2026-01-01T00:00:00Z' } },
+    });
+  };
+  await store.getState().fetchSummary();
+  assert.deepEqual(paths, ['/api/models/summary?compact=true']);
+  assert.deepEqual(store.getState().healthCache[0].limits_cache, { monthly: 5 });
+  assert.equal(store.getState().healthCache[0].limits_cache_updated_at, '2026-01-01T00:00:00Z');
+  assert.equal(store.getState().accounts[0].api_key, undefined);
+  assert.equal(store.getState().accounts[0].balance_auth, undefined);
+  assert.equal(store.getState().accounts[0].balance_snapshot, undefined);
+});
+
 test('account store force reads bypass the shared snapshot cache', async () => {
   const paths = [];
   globalThis.fetch = async path => {
@@ -169,12 +188,12 @@ test('legacy fan-out cannot replace a newer successful summary', async () => {
   const paths = [];
   globalThis.fetch = async path => {
     paths.push(path);
-    if (path === '/api/models/summary') return new Response('', {status:404});
+    if (path === '/api/models/summary?compact=true') return new Response('', {status:404});
     return new Promise(resolve => releases.push(() => resolve(Response.json([{alias:'old'}]))));
   };
   const old = store.getState().fetchSummary();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(paths, ['/api/models/summary', '/api/models/aliases', '/api/aggregate-aliases', '/api/accounts']);
+  assert.deepEqual(paths, ['/api/models/summary?compact=true', '/api/models/aliases', '/api/aggregate-aliases', '/api/accounts']);
   globalThis.fetch = async () => Response.json({aliases:[{alias:'new'}]});
   await store.getState().fetchSummary();
   releases.forEach(finish => finish());

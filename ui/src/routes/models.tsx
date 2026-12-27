@@ -242,12 +242,12 @@ export default function Models() {
     healthRefreshRef.current = controller;
     setHealthLoading(true);
     try {
-      const res = await apiFetch('/api/models/health', { signal: controller.signal });
+      const res = await apiFetch('/api/models/health?compact=true', { signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`.trim());
       const data = await res.json();
       if (controller.signal.aborted) return;
       setHealthError(null);
-      setTestResults(prev => mergeHealthRows(prev, data));
+      setTestResults(prev => mergeHealthRows(prev, data.rows ?? data, data.accountLimits));
     } catch (e) {
       if (!controller.signal.aborted) setHealthError(e instanceof Error ? e.message : String(e));
     } finally {

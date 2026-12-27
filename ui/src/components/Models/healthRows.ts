@@ -12,9 +12,18 @@ type HealthRow = Pick<ModelHealthResult, 'latency' | 'error' | 'supported' | 'un
   protocol_sources?: ModelHealthResult['protocolSources'];
 };
 
-export function mergeHealthRows(previous: Record<string, ModelHealthResult>, rows: HealthRow[]) {
+export type AccountLimits = Record<string, { limits_cache: unknown; limits_cache_updated_at?: string | null }>;
+
+export function expandCompactHealthRows(rows: HealthRow[], accountLimits: AccountLimits = {}): HealthRow[] {
+  return rows.map(row => {
+    const limits = accountLimits[String(row.account_id)];
+    return limits ? { ...row, limits_cache: limits.limits_cache, limits_cache_updated_at: limits.limits_cache_updated_at ?? undefined } : row;
+  });
+}
+
+export function mergeHealthRows(previous: Record<string, ModelHealthResult>, rows: HealthRow[], accountLimits: AccountLimits = {}) {
   const next = { ...previous };
-  for (const row of rows) {
+  for (const row of expandCompactHealthRows(rows, accountLimits)) {
     const key = healthKey(row.account_id, row.model);
     if (next[key]?.loading) continue;
     const supported = Array.isArray(row.supported) ? row.supported : undefined;

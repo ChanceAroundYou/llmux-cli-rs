@@ -84,6 +84,23 @@ test('both health loads keep mixed evidence, historical flags and pending probes
   assert.equal(rows['3:m'], pending);
 });
 
+test('compact health account quota expands once per account without changing legacy rows', async () => {
+  const { mergeHealthRows, expandCompactHealthRows } = await server.ssrLoadModule('/src/components/Models/healthRows.ts');
+  const limits = { limits_cache: { rpm: 60 }, limits_cache_updated_at: '2026-12-01T00:00:00Z' };
+  const compact = [
+    { account_id: 1, model: 'm1', success: 1 },
+    { account_id: 1, model: 'm2', success: 0 },
+    { account_id: 2, model: 'm3', success: 1 },
+  ];
+  const expanded = expandCompactHealthRows(compact, { '1': limits });
+  assert.deepEqual(expanded[0].limits_cache, { rpm: 60 });
+  assert.deepEqual(expanded[1].limits_cache, { rpm: 60 });
+  assert.equal(expanded[2].limits_cache, undefined);
+  const merged = mergeHealthRows({}, compact, { '1': limits });
+  assert.deepEqual(merged['1:m1'].limitsCache, { rpm: 60 });
+  assert.equal(merged['1:m2'].limitsUpdatedAt, '2026-12-01T00:00:00Z');
+});
+
 test('health rows parse account keys and use the account index', () => {
   assert.deepEqual(parseHealthKey('12:org:model'), { accountId: 12, model: 'org:model' });
   assert.deepEqual(parseHealthKey('na:gpt-x'), { accountId: null, model: 'gpt-x' });

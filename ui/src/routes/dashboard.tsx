@@ -81,7 +81,7 @@ export default function Dashboard() {
       else if (Array.isArray(data.keys)) setKeyCount(data.keys.length);
     };
     try {
-      const dashRes = await apiFetch('/api/dashboard', { signal: sig });
+      const dashRes = await apiFetch('/api/dashboard?compact=true', { signal: sig });
       if (dashRes.ok) {
         const data = await dashRes.json();
         applyDashboard(data);

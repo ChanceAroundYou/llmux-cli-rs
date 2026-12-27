@@ -1,4 +1,5 @@
 import type { RouteDecision } from '@/components/Models/RouteDecisions';
+import { expandCompactHealthRows } from '@/components/Models/healthRows';
 import { getFreshAccounts } from './accounts';
 import { create } from 'zustand';
 import { apiFetch } from "@/lib/api";
@@ -331,16 +332,22 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
     const current = ++summarySequence;
     const stale = () => signal?.aborted || current !== summarySequence;
     try {
-      const res = await apiFetch('/api/models/summary', { signal } as any);
+      const res = await apiFetch('/api/models/summary?compact=true', { signal } as any);
       if (!res.ok) throw new Error(`summary ${res.status}`);
       const data = await res.json();
       if (stale()) return null;
+      const accounts = Array.isArray(data.accounts) ? data.accounts.map((account: Account) => {
+        const limits = data.accountLimits?.[String(account.id)];
+        const safe = modelAccount(account);
+        return limits ? { ...safe, limits_cache: limits.limits_cache, limits_cache_updated_at: limits.limits_cache_updated_at } : safe;
+      }) : [];
+      const health = Array.isArray(data.health) ? expandCompactHealthRows(data.health, data.accountLimits ?? {}) : [];
       set({
         routeDecisions: Array.isArray(data.route_decisions) ? data.route_decisions : [],
         aliases: Array.isArray(data.aliases) ? data.aliases : [],
         aggregateAliases: Array.isArray(data.aggregateAliases) ? data.aggregateAliases : [],
-        accounts: Array.isArray(data.accounts) ? data.accounts : [],
-        healthCache: Array.isArray(data.health) ? data.health : [],
+        accounts,
+        healthCache: health,
         queueCache: data.queue ?? null,
       });
       return data;
