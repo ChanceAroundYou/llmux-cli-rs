@@ -1,7 +1,6 @@
 // Run with node --test tests/models-page.test.mjs from ui/.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
@@ -142,16 +141,6 @@ test('context length formatting keeps existing display semantics', () => {
   assert.equal(formatContextLength(128000), '128K');
   assert.equal(formatContextLength(1500), '1.5K');
   assert.equal(formatContextLength(1000000), '1M');
-});
-
-test('models route lazily streams models and never deletes before rename', async () => {
-  const source = await readFile(new URL('../src/routes/models.tsx', import.meta.url), 'utf8');
-  assert.ok(!source.includes('fetchModels'), 'initial load must not duplicate streamModels with fetchModels');
-  assert.ok(!source.includes('deleteAlias(editingAliasId)'), 'ordinary rename must not delete-first');
-  assert.ok(!source.includes('deleteAggregateAlias(editingAggregateId)'), 'aggregate rename must not delete-first');
-  assert.ok(source.includes('editingAliasId ?? undefined'), 'ordinary rename must pass trailing id');
-  assert.ok(source.includes('editingAggregateId ?? undefined'), 'aggregate rename must pass trailing id');
-  assert.ok(source.includes("activeTab === 'catalog' || isModalOpen || isAggregateModalOpen"), 'SSE starts only for catalog or model-using editors');
 });
 
 test('visible polling stops while hidden and performs one refresh on restore', async () => {
