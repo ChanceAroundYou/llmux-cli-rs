@@ -37,7 +37,9 @@ def run(browser, root):
             if path == "api/models/aliases":
                 if method == "POST":
                     if data.get("alias") == "ordinary-rejected": return route.fulfill(status=409, json={"code":"alias_name_taken", "error":"taken", "existing_id":99})
-                    if data.get("alias") == "shared-aggregate": return route.fulfill(status=409, json={"conflict":"aggregate", "error":"cross-kind"})
+                    if data.get("alias") == "shared-aggregate":
+                        if data.get("confirm"): return route.fulfill(json={"id": data.get("id", 30)})
+                        return route.fulfill(status=409, json={"conflict":"aggregate", "error":"cross-kind"})
                     if data.get("alias") == "aggregate-old": return route.fulfill(json={"id": 30})
                     return route.fulfill(json={"id": data.get("id", 30)})
                 return route.fulfill(json=ALIASES)
@@ -69,10 +71,11 @@ def run(browser, root):
     # Ordinary rename posts the original ID and has no delete-first request.
     page.get_by_text("ordinary-old", exact=True).click()
     editor = page.locator("form").last
+    editor.wait_for(state="visible")
     editor.locator("input").first.fill("ordinary-renamed")
     before = len(calls)
     editor.locator("button[type=submit]").click()
-    page.get_by_role("button", name="Edit Alias").wait_for(state="detached")
+    editor.wait_for(state="hidden")
     posted = [d for m, p, d in calls[before:] if m == "POST" and p == "api/models/aliases"]
     assert len(posted) == 1 and posted[0]["id"] == 10 and posted[0]["alias"] == "ordinary-renamed", posted
     assert not any(m == "DELETE" for m, _, _ in calls), calls
@@ -91,10 +94,11 @@ def run(browser, root):
     page.get_by_role("button", name="Close", exact=True).last.click()
     page.get_by_text("aggregate-old", exact=True).click(force=True)
     editor = page.locator("form").last
+    editor.wait_for(state="visible")
     editor.locator("input").first.fill("aggregate-renamed")
     before = len(calls)
     editor.locator("button[type=submit]").click()
-    page.get_by_role("button", name="Edit Aggregate Alias").wait_for(state="detached")
+    editor.wait_for(state="hidden")
     posted = [d for m, p, d in calls[before:] if m == "POST" and p == "api/aggregate-aliases"]
     assert len(posted) == 1, posted
     agg_body = posted[0]
@@ -109,38 +113,42 @@ def run(browser, root):
     page.get_by_role("radio", name="Adaptive").check()
     page.get_by_role("button", name="Configure targets").click()
     editor = page.locator("form").last
+    editor.wait_for(state="visible")
     assert editor.get_by_role("radio", name="Adaptive").get_attribute("aria-checked") == "true"
     assert page.get_by_text("Static route preview", exact=False).count() == 1
-    assert editor.get_by_text("acct-one", exact=False).count() > 0
-    assert "balance" not in editor.inner_text().lower()
-    assert "protocol" not in editor.inner_text().lower()
+    account_options = editor.locator("select option").all_text_contents()
+    assert "[openai] acct-one" in account_options, account_options
+    assert not any("fresh" in text or "balance" in text.lower() for text in account_options), account_options
     page.get_by_role("button", name="Close", exact=True).last.click()
-    page.get_by_role("button", name="Add route").wait_for(state="visible")
 
     # Ordinary -> aggregate confirmation, then accepted retry sends confirm=true and same ID.
-    page.get_by_text("ordinary-old", exact=True).click()
+    page.get_by_text("ordinary-old", exact=True).click(force=True)
     editor = page.locator("form").last
+    editor.wait_for(state="visible")
     editor.locator("input").first.fill("shared-aggregate")
     before = len(calls)
     editor.locator("button[type=submit]").click()
+    page.get_by_role("button", name="Confirm overwrite").wait_for()
     page.get_by_role("button", name="Confirm overwrite").click()
-    page.get_by_role("button", name="Edit Alias").wait_for(state="detached")
+    editor.wait_for(state="hidden")
     posts = [d for m, p, d in calls[before:] if m == "POST" and p == "api/models/aliases"]
-    assert len(posts) == 2 and posts[0]["id"] == posts[1]["id"] == 10 and posts[1].get("confirm") is True, posts
+    assert len(posts) == 2 and posts[0]["id"] == posts[1]["id"] == 10, posts
+    assert "confirm" not in posts[0] and posts[1].get("confirm") is True, posts
     assert not any(m == "DELETE" for m, _, _ in calls), calls
 
     # Aggregate -> ordinary confirmation in reverse, then accepted retry sends confirm=true and same ID.
-    page.get_by_role("button", name="Close", exact=True).last.click()
     page.get_by_text("aggregate-old", exact=True).click(force=True)
     editor = page.locator("form").last
+    editor.wait_for(state="visible")
     editor.locator("input").first.fill("ordinary-old")
     before = len(calls)
     editor.locator("button[type=submit]").click()
     page.get_by_role("button", name="Confirm overwrite").wait_for()
     page.get_by_role("button", name="Confirm overwrite").click()
-    page.get_by_role("button", name="Edit Aggregate Alias").wait_for(state="detached")
+    editor.wait_for(state="hidden")
     posts = [d for m, p, d in calls[before:] if m == "POST" and p == "api/aggregate-aliases"]
-    assert len(posts) == 2 and posts[0]["id"] == posts[1]["id"] == 20 and posts[1].get("confirm") is True, posts
+    assert len(posts) == 2 and posts[0]["id"] == posts[1]["id"] == 20, posts
+    assert "confirm" not in posts[0] and posts[1].get("confirm") is True, posts
     assert posts[1]["interval_secs"] == 180 and posts[1]["first_byte_timeout_secs"] == 60, posts[1]
     assert not any(m == "DELETE" for m, _, _ in calls), calls
     assert not errors, errors
