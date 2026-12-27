@@ -685,7 +685,67 @@ fn responses_content_to_chat(content: &Value) -> Option<Value> {
 struct FlattenedTools {
     /// Chat-format `{"type":"function","function":{...}}` entries.
     tools: Vec<Value>,
-    custom_names: HashSet<String>,
+    contract: ChatToolContract,
+}
+
+/// Request-scoped metadata for the Chat return path. Only a JavaScript
+/// custom exec opts into the stricter checks, never an ordinary function.
+#[derive(Clone, Default)]
+pub struct ChatToolContract {
+    pub custom_names: HashSet<String>,
+    declared: HashSet<String>,
+    js_exec: bool,
+}
+
+const UNKNOWN_TOOL: &str = "Chat returned an undeclared tool; call only a declared tool by its exact name";
+const JS_INPUT: &str = "exec input must be JavaScript source, not a shell command or a JSON command object";
+
+impl ChatToolContract {
+    fn unknown(&self, name: &str) -> bool {
+        self.js_exec && !self.declared.contains(name)
+    }
+
+    fn check_custom(&self, name: &str, id: &str, arguments: &str) -> Result<(), &'static str> {
+        let args: Value = serde_json::from_str(arguments).map_err(|_| INVALID_CUSTOM_ARGS)?;
+        let input = args["input"].as_str().ok_or(INVALID_CUSTOM_ARGS)?;
+        if id.is_empty() || args.as_object().map(|o| o.len()) != Some(1) {
+            return Err(INVALID_CUSTOM_ARGS);
+        }
+        if self.js_exec && name == "exec" && obvious_non_js(input) {
+            return Err(JS_INPUT);
+        }
+        Ok(())
+    }
+}
+
+// Recognize observed mistakes, not arbitrary JS syntax. Never run or wrap input.
+fn obvious_non_js(input: &str) -> bool {
+    let mut source = input.trim();
+    while source.starts_with("//") {
+        source = source.split_once('\n').map_or("", |(_, rest)| rest.trim_start());
+    }
+    if source.starts_with('{') {
+        return serde_json::from_str::<Value>(source).is_ok_and(|v|
+            v.get("cmd").is_some() || v.get("commands").is_some());
+    }
+    source.is_empty() || source.starts_with("```") || source.starts_with("#!/bin/sh")
+        || ["cd /", "cd ~", "cd ./", "cd ../", "cat /", "cat ~", "cat ./", "git status", "git log", "git diff"]
+            .iter().any(|prefix| source.starts_with(prefix))
+}
+
+// Chat cannot enforce a Responses grammar. Carry small grammars as guidance,
+// without advertising inner tools that the client never provided.
+fn js_exec_description(tool: &Value, description: &str) -> String {
+    let mut hint = JS_INPUT.to_owned();
+    if description.contains("tools.exec_command") {
+        hint.push_str(r#". Example input: const result = await tools.exec_command({cmd: "pwd"});"#);
+    }
+    if let Some(grammar) = tool.pointer("/format/definition").and_then(Value::as_str)
+        .filter(|g| tool.pointer("/format/type").and_then(Value::as_str) == Some("grammar") && g.len() <= 4096) {
+        hint.push_str("\nInput grammar:\n");
+        hint.push_str(grammar);
+    }
+    format!("{hint}\n{description}")
 }
 
 /// Flatten one Responses tool entry (optionally inside a namespace) into the
@@ -696,15 +756,15 @@ struct FlattenedTools {
 /// calls them by bare name (`exec`, `wait`, …), so namespaces are dropped.
 /// `type:"custom"` tools (raw-text tools such as `exec`) become functions that
 /// take a single `input` string — the closest chat representation.
-fn push_chat_tool(tool: &Value, out: &mut FlattenedTools, seen: &mut HashSet<String>) {
+fn push_chat_tool(tool: &Value, out: &mut FlattenedTools, chat: bool) {
     if tool.get("type").and_then(Value::as_str) == Some("namespace") {
         for child in tool.get("tools").and_then(Value::as_array).into_iter().flatten() {
-            push_chat_tool(child, out, seen);
+            push_chat_tool(child, out, chat);
         }
         return;
     }
     let Some(name) = tool.get("name").and_then(Value::as_str) else { return; };
-    if name.is_empty() || !seen.insert(name.to_string()) {
+    if name.is_empty() || !out.contract.declared.insert(name.to_string()) {
         return;
     }
     let is_custom = tool.get("type").and_then(Value::as_str) == Some("custom");
@@ -721,30 +781,38 @@ fn push_chat_tool(tool: &Value, out: &mut FlattenedTools, seen: &mut HashSet<Str
     let mut function = Map::new();
     function.insert("name".into(), json!(name));
     function.insert("description".into(), tool.get("description").cloned().unwrap_or(Value::Null));
+    if is_custom && name == "exec" {
+        let description = tool.get("description").and_then(Value::as_str).unwrap_or_default();
+        let first_line = description.lines().next().unwrap_or_default().trim().to_ascii_lowercase();
+        out.contract.js_exec = ["run javascript", "execute javascript", "evaluate javascript"]
+            .iter().any(|prefix| first_line.starts_with(prefix));
+        if chat && out.contract.js_exec {
+            function.insert("description".into(), json!(js_exec_description(tool, description)));
+        }
+    }
     function.insert("parameters".into(), parameters);
     if let Some(strict) = tool.get("strict") {
         function.insert("strict".into(), strict.clone());
     }
     out.tools.push(json!({"type": "function", "function": Value::Object(function)}));
     if is_custom {
-        out.custom_names.insert(name.to_string());
+        out.contract.custom_names.insert(name.to_string());
     }
 }
 
 /// Collect tools from both the top-level `tools` array and the
 /// `additional_tools` input items Codex uses.
-fn collect_tools(v: &Value) -> FlattenedTools {
-    let mut out = FlattenedTools { tools: Vec::new(), custom_names: HashSet::new() };
-    let mut seen = HashSet::new();
+fn collect_tools(v: &Value, chat: bool) -> FlattenedTools {
+    let mut out = FlattenedTools { tools: Vec::new(), contract: ChatToolContract::default() };
     for tool in v.get("tools").and_then(Value::as_array).into_iter().flatten() {
-        push_chat_tool(tool, &mut out, &mut seen);
+        push_chat_tool(tool, &mut out, chat);
     }
     for item in v.get("input").and_then(Value::as_array).into_iter().flatten() {
         if item.get("type").and_then(Value::as_str) != Some("additional_tools") {
             continue;
         }
         for tool in item.get("tools").and_then(Value::as_array).into_iter().flatten() {
-            push_chat_tool(tool, &mut out, &mut seen);
+            push_chat_tool(tool, &mut out, chat);
         }
     }
     out
@@ -755,7 +823,11 @@ fn collect_tools(v: &Value) -> FlattenedTools {
 /// custom-tool handlers (e.g. `exec`) accept only raw-text input and error out
 /// on a function-call payload.
 pub fn responses_custom_tool_names(v: &Value) -> HashSet<String> {
-    collect_tools(v).custom_names
+    chat_tool_contract(v).custom_names
+}
+
+pub fn chat_tool_contract(v: &Value) -> ChatToolContract {
+    collect_tools(v, false).contract
 }
 
 /// Map Responses/Codex roles onto the chat role vocabulary. `developer` carries
@@ -907,7 +979,7 @@ pub fn responses_req_to_chat_req(v: &Value) -> Value {
     if let Some(x) = v.get("max_output_tokens") {
         out.insert("max_tokens".into(), x.clone());
     }
-    let collected = collect_tools(v);
+    let collected = collect_tools(v, true);
     if !collected.tools.is_empty() { out.insert("tools".into(), Value::Array(collected.tools)); }
     if let Some(tc) = v.get("tool_choice") {
         out.insert("tool_choice".into(), remap_tool_choice_to_chat(tc));
@@ -934,12 +1006,6 @@ fn stringify_output(v: Value) -> String {
 
 const INVALID_CUSTOM_ARGS: &str = "Invalid custom tool call: expected a call id and exactly one string field `input`";
 
-fn valid_custom_call(id: &str, arguments: &str) -> bool {
-    !id.is_empty() && serde_json::from_str::<Value>(arguments).is_ok_and(|args| {
-        args.as_object().is_some_and(|o| o.len() == 1 && args["input"].is_string())
-    })
-}
-
 /// Extract the raw input of a custom tool call from the chat-side arguments
 /// object (`{"input": "<raw text>"}`). Falls back to the raw arguments string
 /// when the upstream did not wrap it — Codex's handlers need the original text,
@@ -957,6 +1023,12 @@ fn custom_input_from_arguments(arguments: &str) -> String {
 /// client declared `type:"custom"` come back as `custom_tool_call` (raw input)
 /// — Codex rejects a function-call payload for those tools.
 pub fn chat_resp_to_responses_resp(chat: &Value, model: &str, custom_tools: &HashSet<String>) -> Value {
+    chat_reply_with_contract(chat, model, &ChatToolContract {
+        custom_names: custom_tools.clone(), ..Default::default()
+    })
+}
+
+pub fn chat_reply_with_contract(chat: &Value, model: &str, contract: &ChatToolContract) -> Value {
     let msg = &chat["choices"][0]["message"];
     let mut output: Vec<Value> = Vec::new();
     if let Some(text) = msg.get("content").and_then(Value::as_str) {
@@ -974,10 +1046,14 @@ pub fn chat_resp_to_responses_resp(chat: &Value, model: &str, custom_tools: &Has
         let call_id = c.get("id").and_then(Value::as_str).unwrap_or_default();
         let name = c["function"]["name"].as_str().unwrap_or_default();
         let arguments = c["function"]["arguments"].as_str().unwrap_or("{}");
-        if custom_tools.contains(name) {
-            if !valid_custom_call(call_id, arguments) {
+        if contract.unknown(name) {
+            return json!({"object":"response","status":"failed","model":model,"output":[],
+                "error":{"code":"undeclared_tool","message":UNKNOWN_TOOL}});
+        }
+        if contract.custom_names.contains(name) {
+            if let Err(reason) = contract.check_custom(name, call_id, arguments) {
                 return json!({"object":"response","status":"failed","model":model,"output":[],
-                    "error":{"code":"invalid_tool_arguments","message":INVALID_CUSTOM_ARGS}});
+                    "error":{"code":"invalid_tool_arguments","message":reason}});
             }
             output.push(json!({
                 "type": "custom_tool_call",
@@ -1087,7 +1163,7 @@ pub fn responses_req_to_anthropic_req(v: &Value, resolved_model: &str) -> Value 
         _ => {}
     }
     if !messages.is_empty() { out.insert("messages".into(), Value::Array(messages)); }
-    let collected = collect_tools(v);
+    let collected = collect_tools(v, false);
     if !collected.tools.is_empty() {
         let mapped: Vec<Value> = collected.tools.iter().filter_map(|t| {
             let f = t.get("function")?;
@@ -1730,7 +1806,7 @@ pub struct ChatToResponsesConverter {
     pending_calls: HashMap<u64, (String, String, String)>,
     /// Tool names the client declared `type:"custom"` (Codex `exec`, …).
     /// Their calls must come back as `custom_tool_call`, not `function_call`.
-    custom_tools: HashSet<String>,
+    contract: ChatToolContract,
     last_usage: Option<Value>,
     finish_reason: Option<String>,
     terminal: bool,
@@ -1751,7 +1827,7 @@ impl ChatToResponsesConverter {
             items: Vec::new(),
             tool_items: HashMap::new(),
             pending_calls: HashMap::new(),
-            custom_tools: HashSet::new(),
+            contract: ChatToolContract::default(),
             last_usage: None,
             finish_reason: None,
             terminal: false,
@@ -1764,7 +1840,11 @@ impl ChatToResponsesConverter {
     /// Must be called before feeding chunks; only affects how tool calls are
     /// shaped on the way back.
     pub fn set_custom_tools(&mut self, names: HashSet<String>) {
-        self.custom_tools = names;
+        self.contract = ChatToolContract { custom_names: names, ..Default::default() };
+    }
+
+    pub fn set_tool_contract(&mut self, contract: ChatToolContract) {
+        self.contract = contract;
     }
 
     fn start(&mut self, out: &mut Vec<String>) {
@@ -1930,6 +2010,10 @@ impl ChatToResponsesConverter {
             .pending_calls
             .remove(&chat_index)
             .unwrap_or_default();
+        if self.contract.unknown(&name) {
+            self.fail(UNKNOWN_TOOL, out);
+            return;
+        }
         let index = self.push_tool_item(&call_id, &name, out);
         self.tool_items.insert(chat_index, index);
         let item_id = self.items[index].id.clone();
@@ -1957,7 +2041,7 @@ impl ChatToResponsesConverter {
     fn push_tool_item(&mut self, call_id: &str, name: &str, out: &mut Vec<String>) -> usize {
         self.start(out);
         let output_index = self.items.len();
-        let kind = if self.custom_tools.contains(name) {
+        let kind = if self.contract.custom_names.contains(name) {
             OutputItemKind::CustomToolCall
         } else {
             OutputItemKind::FunctionCall
@@ -2063,6 +2147,7 @@ impl ChatToResponsesConverter {
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
                     self.emit_tool_delta(call, &mut out);
+                    if self.failed { return out; }
                 }
             }
         }
@@ -2200,9 +2285,13 @@ impl ChatToResponsesConverter {
         let mut out = Vec::new();
         self.start(&mut out);
         // Validate the entire batch before any custom input delta or done item.
-        if self.items.iter().any(|item| item.kind == OutputItemKind::CustomToolCall
-                && !valid_custom_call(&item.call_id, &item.arguments))
-            || self.pending_calls.values().any(|(_, name, _)| self.custom_tools.contains(name)) {
+        for item in self.items.iter().filter(|i| i.kind == OutputItemKind::CustomToolCall) {
+            if let Err(reason) = self.contract.check_custom(&item.name, &item.call_id, &item.arguments) {
+                self.fail(reason, &mut out);
+                return out;
+            }
+        }
+        if self.pending_calls.values().any(|(_, name, _)| self.contract.custom_names.contains(name)) {
             self.fail(INVALID_CUSTOM_ARGS, &mut out);
             return out;
         }

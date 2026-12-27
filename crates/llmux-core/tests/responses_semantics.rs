@@ -36,3 +36,28 @@ fn mixed_images_are_not_serialized_text() {
         assert_eq!(content[2], json!({"type":"input_image","image_url":"https://example.invalid/img"}));
     }
 }
+
+#[test]
+fn codex_exec_guidance_and_validation_follow_the_request() {
+    let mut req = json!({"tools":[
+        {"type":"custom","name":"exec","description":"Run JavaScript code using tools.exec_command",
+         "format":{"type":"grammar","syntax":"lark","definition":"start: source"}},
+        {"type":"function","name":"wait","parameters":{"type":"object"}}
+    ]});
+    let chat = responses_req_to_chat_req(&req);
+    let desc = chat["tools"][0]["function"]["description"].as_str().unwrap();
+    for expected in ["await tools.exec_command", "start: source", "Run JavaScript code"] {
+        assert!(desc.contains(expected), "{desc}");
+    }
+    let reply = |name: &str, input: &str| json!({"choices":[{"message":{"tool_calls":[{
+        "id":"c", "function":{"name":name,"arguments":json!({"input":input}).to_string()}
+    }]}}]});
+    let contract = chat_tool_contract(&req);
+    let js = r#"const result = await tools.exec_command({cmd: "git status"});"#;
+    assert_eq!(chat_reply_with_contract(&reply("exec", js), "m", &contract)["output"][0]["input"], js);
+    assert_eq!(chat_reply_with_contract(&reply("wait", "x"), "m", &contract)["output"][0]["type"], "function_call");
+    req["tools"][0]["description"] = json!("Run shell commands, not JavaScript");
+    let shell = chat_tool_contract(&req);
+    assert_eq!(chat_reply_with_contract(&reply("exec", "git status"), "m", &shell)["output"][0]["input"], "git status");
+    assert_eq!(responses_req_to_chat_req(&req)["tools"][0]["function"]["description"], req["tools"][0]["description"]);
+}

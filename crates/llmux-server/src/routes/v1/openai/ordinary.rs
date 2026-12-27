@@ -52,9 +52,9 @@ pub(crate) async fn dispatch_with_conversion(
     // `custom_tool_call`; a `function_call` payload makes Codex's handler reject
     // the call. Computed from the ingress body, which survives conversion.
     let custom_tools = if ingress == Protocol::Responses {
-        llmux_core::proxy::responses::responses_custom_tool_names(&patched)
+        llmux_core::proxy::responses::chat_tool_contract(&patched)
     } else {
-        HashSet::new()
+        ChatToolContract::default()
     };
 
     let start = Instant::now();
@@ -91,7 +91,7 @@ pub(crate) async fn dispatch_with_conversion(
             continue;
         }
         let candidate = attempt::Candidate::plan(&state, &mut attempts, ingress,
-            account, &model_name, &patched, &custom_tools);
+            account, &model_name, &patched, &custom_tools.custom_names);
         for &target in &candidate.targets {
             let observed_at = Instant::now();
             let (forward_body, back) = match candidate.convert(target, &mut attempts) {

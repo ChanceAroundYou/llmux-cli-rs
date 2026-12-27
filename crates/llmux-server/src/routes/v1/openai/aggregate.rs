@@ -73,9 +73,9 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     // See dispatch_with_conversion: custom tools live in the Responses ingress
     // body and must shape the back-converted calls.
     let custom_tools = if ingress == Protocol::Responses {
-        llmux_core::proxy::responses::responses_custom_tool_names(&body)
+        llmux_core::proxy::responses::chat_tool_contract(&body)
     } else {
-        HashSet::new()
+        ChatToolContract::default()
     };
     let mut last_error: Option<String> = None;
     let mut last_status: Option<u16> = None;
@@ -125,7 +125,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         recovered,
         ingress,
         &body,
-        !custom_tools.is_empty(),
+        !custom_tools.custom_names.is_empty(),
         streaming,
         agg.adaptive_split,
         analysis,
@@ -184,7 +184,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             Err(error) => { last_error = Some(error); unavailable_skips += 1; continue; }
         }
         let candidate = attempt::Candidate::plan(&state, &mut attempts, ingress,
-            &account, &cand.model, &body, &custom_tools);
+            &account, &cand.model, &body, &custom_tools.custom_names);
         for &target in &candidate.targets {
             let observed_at = Instant::now();
             let (forward_body, back) = match candidate.convert(target, &mut attempts) {

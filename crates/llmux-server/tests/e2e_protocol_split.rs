@@ -2029,10 +2029,15 @@ async fn codex_custom_exec_via_default_qwen_aggregate() {
             let f = &body["tools"][0]["function"];
             assert_eq!(f["name"], "exec");
             assert_eq!(f["parameters"]["required"], json!(["input"]));
-            let args = if body["messages"][0]["content"] == "bad" {
-                json!({"cmd":"not-js"})
-            } else { json!({"input":"const n = 1;"}) };
-            let call = json!({"index":0,"id":"call_test","type":"function","function":{"name":"exec","arguments":args.to_string()}});
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            let (name, args) = match text {
+                "bad" => ("exec", json!({"cmd":"not-js"})),
+                "shell" => ("exec", json!({"input":"cd /tmp && git status"})),
+                "json" => ("exec", json!({"input":r#"{"cmd":"pwd","workdir":"/tmp"}"#})),
+                "unknown" => ("list_agents", json!({})),
+                _ => ("exec", json!({"input":"const n = 1;"})),
+            };
+            let call = json!({"index":0,"id":"call_test","type":"function","function":{"name":name,"arguments":args.to_string()}});
             let msg = json!({"role":"assistant","tool_calls":[call]});
             if body["stream"] == true {
                 let chunk = json!({"choices":[{"delta":msg,"finish_reason":"tool_calls"}]});
@@ -2074,9 +2079,9 @@ async fn codex_custom_exec_via_default_qwen_aggregate() {
     })).await;
     assert_eq!(status, StatusCode::OK, "redirect alias: {body:?}");
 
-    for (stream, text) in [(false,"ok"),(true,"ok"),(true,"bad"),(false,"bad")] {
+    for (stream, text) in [true, false].into_iter().flat_map(|stream| ["ok", "shell", "json", "unknown", "bad"].map(move |text| (stream, text))) {
         let request = json!({"model":"to-agg","stream":stream,"input":[
-            {"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]},
+            {"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec","description":"Run JavaScript code using tools.exec_command"}]}]},
             {"role":"user","content":text}
         ]});
         let (status, _, raw) = v1_post(app.clone(), "sk-redir-agg", "/v1/responses", request).await;
@@ -2086,6 +2091,9 @@ async fn codex_custom_exec_via_default_qwen_aggregate() {
             if stream { assert!(raw.contains("response.completed")); }
         } else {
             assert!(!raw.contains("not-js") && !raw.contains("response.completed"), "{raw}");
+            assert!(!raw.contains("git status") && !raw.contains("workdir") && !raw.contains("list_agents"), "{raw}");
+            if text == "shell" || text == "json" { assert!(raw.contains("JavaScript"), "{raw}"); }
+            if text == "unknown" { assert!(raw.contains("undeclared"), "{raw}"); }
             if stream { assert!(raw.contains("response.failed"), "{raw}"); }
             else { assert_eq!(status, StatusCode::BAD_GATEWAY, "{raw}"); }
         }

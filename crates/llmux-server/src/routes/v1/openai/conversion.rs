@@ -25,7 +25,7 @@ pub(super) struct StreamReply<'a> {
     pub(super) body: &'a Value,
     pub(super) usage_override: Option<i64>,
     pub(super) gemini_model: Option<&'a str>,
-    pub(super) custom_tools: &'a HashSet<String>,
+    pub(super) custom_tools: &'a ChatToolContract,
     pub(super) tracker: Option<AggregateStreamTracker>,
 }
 
@@ -92,7 +92,7 @@ pub(super) fn forward_and_back<'a>(
 pub(super) async fn nonstream_reply(
     response: reqwest::Response, account: &adapters::Account, request: &Value,
     target: Protocol, observed_at: Instant, attempts: &mut Attempts,
-    back: Back, gemini: bool, model: &str, custom_tools: &HashSet<String>,
+    back: Back, gemini: bool, model: &str, custom_tools: &ChatToolContract,
 ) -> Result<(Value, i64, i64, i64, i64), String> {
     let bytes = response.bytes().await.map_err(|e| format!("Failed to read response: {e}"))?;
     let mut data = match serde_json::from_slice(&bytes) {
@@ -127,7 +127,7 @@ pub(super) async fn nonstream_reply(
 }
 
 /// Read usage before conversion: client shapes may omit upstream cache fields.
-pub(super) fn back_convert_non_streaming(back: Back, data: Value, model: &str, custom_tools: &HashSet<String>) -> (Value, i64, i64, i64, i64) {
+pub(super) fn back_convert_non_streaming(back: Back, data: Value, model: &str, custom_tools: &ChatToolContract) -> (Value, i64, i64, i64, i64) {
     let (p, c, r, k) = passthrough_usage(&data);
     let payload = match back {
         Back::Passthrough => data,
@@ -135,7 +135,7 @@ pub(super) fn back_convert_non_streaming(back: Back, data: Value, model: &str, c
         Back::ChatFromMessages => anthropic_to_openai_response(&data, model),
         Back::MessagesFromResponses => responses_to_anthropic(&data, model),
         Back::MessagesFromChat => openai_to_anthropic_response(&data, model),
-        Back::ResponsesFromChat => chat_resp_to_responses_resp(&data, model, custom_tools),
+        Back::ResponsesFromChat => chat_reply_with_contract(&data, model, custom_tools),
         Back::ResponsesFromMessages => anthropic_resp_to_responses_resp(&data, model),
     };
     (payload, p, c, r, k)

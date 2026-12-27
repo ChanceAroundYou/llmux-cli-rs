@@ -30,7 +30,7 @@ use llmux_core::proxy::openai_anthropic::{
 };
 use llmux_core::proxy::anthropic_openai::{cache_usage_from_openai, openai_to_anthropic_response, anthropic_to_openai_request_with};
 use llmux_core::proxy::responses::{
-    anthropic_to_responses, anthropic_resp_to_responses_resp, chat_resp_to_responses_resp,
+    anthropic_to_responses, anthropic_resp_to_responses_resp, chat_reply_with_contract, ChatToolContract,
     chat_to_responses, responses_to_anthropic, responses_to_chat, responses_req_to_anthropic_req,
     responses_req_to_chat_req,
 };

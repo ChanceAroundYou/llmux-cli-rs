@@ -34,9 +34,9 @@ impl Translation {
         Self::Chat(ResponsesToChatConverter::new(model))
     }
 
-    pub(super) fn chat_to_responses(model: &str, tools: HashSet<String>) -> Self {
+    pub(super) fn chat_to_responses(model: &str, tools: ChatToolContract) -> Self {
         let mut converter = ChatToResponsesConverter::new(model);
-        converter.set_custom_tools(tools);
+        converter.set_tool_contract(tools);
         Self::Responses(converter)
     }
 
