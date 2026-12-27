@@ -41,6 +41,7 @@ pub async fn gemini(
     let rest = trimmed.strip_prefix("models/").unwrap_or(trimmed);
     let requested_model = rest.split_once(':').map(|(m, _)| m).unwrap_or(rest).to_string();
     super::helpers::with_usage_attribution(
+        state.usage_writer.clone(), false,
         Some(&requested_model),
         None,
         gemini_inner(Extension(state), Extension(auth), OriginalUri(uri), headers, axum::extract::Path(path), Json(body)),

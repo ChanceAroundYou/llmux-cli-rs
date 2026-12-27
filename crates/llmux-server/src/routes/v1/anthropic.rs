@@ -66,6 +66,7 @@ pub async fn messages(
     let prefix_hashes = Some(super::cache_attr::hashes(&body));
     let requested_model = requested_model.map(str::to_owned);
     super::helpers::with_usage_attribution(
+        state.usage_writer.clone(), true,
         requested_model.as_deref(),
         prefix_hashes,
         messages_inner(Extension(state), Extension(auth), axum::extract::OriginalUri(uri), headers, raw_body, body),

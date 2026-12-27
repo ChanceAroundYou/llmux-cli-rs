@@ -25,6 +25,8 @@ pub fn current_api_key_id() -> Option<i64> {
 // aggregate_alias 只有经聚合别名路由时才有值，candidate_idx 是当时的候选下标。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsageAttribution {
+    #[doc(hidden)]
+    pub ticket: Option<UsageTicket>,
     pub requested_model: Option<String>,
     pub aggregate_alias: Option<String>,
     pub candidate_idx: Option<i64>,
@@ -91,16 +93,24 @@ task_local! {
 /// 协议入口的统一 scope 包装。requested_model 取客户端 body/path 里原始值，
 /// 下游 dispatch 再通过 note_aggregate_candidate 补上聚合别名与候选下标。
 /// prefix_hashes 只在 Messages 入口由 `cache_attr::hashes` 计算，其余入口传 None。
-pub async fn with_usage_attribution<F: std::future::Future>(
+pub async fn with_usage_attribution<F: std::future::Future<Output = axum::response::Response>>(
+    writer: UsageWriter,
+    anthropic: bool,
     requested_model: Option<&str>,
     prefix_hashes: Option<(u64, u64)>,
     fut: F,
 ) -> F::Output {
+    // Reserve before polling dispatch: a saturated writer must not cost an upstream call.
+    let Some(ticket) = writer.reserve() else {
+        return crate::middleware::send_error("Usage writer busy", "overloaded_error",
+            axum::http::StatusCode::SERVICE_UNAVAILABLE, anthropic);
+    };
     USAGE_ATTRIBUTION
         .scope(
             RefCell::new(UsageAttribution {
                 requested_model: requested_model.map(str::to_string),
                 prefix_hashes,
+                ticket: Some(ticket),
                 ..Default::default()
             }),
             fut,
@@ -261,25 +271,166 @@ fn persist_usage(
     api_key_id: Option<i64>,
     attribution: UsageAttribution,
 ) {
-    tokio::spawn(async move {
-        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-        // 真实调用成功 → 解除「连续失败暂停自动拨测」。模型恢复后不必等冷却
-        // 到期由自动探活去发现，用户跑通一次就恢复了。
-        if success {
-            llmux_core::probe::clear_suspension(&pool, account_id, &model).await;
+    let mut attribution = attribution;
+    let ticket = attribution.ticket.take();
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+    let row = UsageRow { pool, timestamp, account_id, model, provider_id, input_tokens, output_tokens,
+        cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success, error_message,
+        ttft_ms, is_stream, client_ip, api_key_id, attribution };
+    if let Some(ticket) = ticket {
+        if let Some(permit) = ticket.0.lock().unwrap().take() {
+            permit.send(Some(row));
+        } else {
+            tracing::error!("duplicate usage settlement suppressed");
         }
-        let res = sqlx::query("INSERT INTO usage_logs (timestamp, account_id, provider_id, model, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success, error_message, request_body, response_body, ttft_ms, is_stream, client_ip, is_test, api_key_id, requested_model, aggregate_alias, candidate_idx, protocol_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(timestamp).bind(account_id).bind(&provider_id).bind(&model)
+    } else {
+        // Direct helper callers outside the HTTP scope have no application writer.
+        tokio::spawn(async move { write_rows(&[row]).await; });
+    }
+}
+
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+struct UsageRow {
+    pool: sqlx::SqlitePool,
+    timestamp: i64,
+    account_id: i64,
+    model: String,
+    provider_id: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_input_tokens: i64,
+    cache_creation_input_tokens: i64,
+    latency_ms: i64,
+    success: bool,
+    error_message: Option<String>,
+    ttft_ms: Option<i64>,
+    is_stream: bool,
+    client_ip: Option<String>,
+    api_key_id: Option<i64>,
+    attribution: UsageAttribution,
+}
+
+// A stream takes an attribution snapshot before spawning. Clones share one permit.
+#[derive(Clone, Debug)]
+pub struct UsageTicket(Arc<Mutex<Option<mpsc::OwnedPermit<Option<UsageRow>>>>>);
+impl PartialEq for UsageTicket {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for UsageTicket {}
+
+#[derive(Clone)]
+pub struct UsageWriter {
+    tx: mpsc::Sender<Option<UsageRow>>,
+    done: tokio::sync::watch::Receiver<bool>,
+}
+impl Default for UsageWriter {
+    fn default() -> Self { Self::new(1024) }
+}
+impl UsageWriter {
+    fn new(capacity: usize) -> Self {
+        let (tx, mut rx) = mpsc::channel(capacity);
+        let (finished, done) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let mut rows = Vec::with_capacity(32);
+            while let Some(first) = rx.recv().await {
+                let Some(row) = first else { rx.close(); continue };
+                rows.push(row);
+                while rows.len() < 32 {
+                    match rx.try_recv() {
+                        Ok(Some(row)) => rows.push(row),
+                        Ok(None) => rx.close(),
+                        Err(_) => break,
+                    }
+                }
+                write_rows(&rows).await;
+                rows.clear();
+            }
+            finished.send_replace(true);
+        });
+        Self { tx, done }
+    }
+    fn reserve(&self) -> Option<UsageTicket> {
+        let permit = self.tx.clone().try_reserve_owned().ok()?;
+        Some(UsageTicket(Arc::new(Mutex::new(Some(permit)))))
+    }
+    pub async fn shutdown(mut self) {
+        let _ = self.tx.send(None).await;
+        if self.done.wait_for(|done| *done).await.is_err() {
+            tracing::error!("usage writer stopped unexpectedly");
+        }
+    }
+}
+
+async fn write_rows(rows: &[UsageRow]) {
+    let pool = &rows[0].pool;
+    for attempt in 0..=6 {
+        match insert_batch(pool, rows).await {
+            Ok(()) => break,
+            Err(e) if attempt < 6 && sqlite_busy(&e) => {
+                tokio::time::sleep(std::time::Duration::from_millis(20 << attempt)).await;
+            }
+            Err(e) => {
+                tracing::error!(count = rows.len(), "usage batch failed: {e}");
+                return;
+            }
+        }
+    }
+    prune_old_bodies(pool).await;
+}
+
+fn sqlite_busy(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(db) if db.code().and_then(|c| c.parse::<u32>().ok())
+        .is_some_and(|code| matches!(code & 255, 5 | 6)))
+}
+
+async fn insert_batch(pool: &sqlx::SqlitePool, rows: &[UsageRow]) -> sqlx::Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    for UsageRow { timestamp, account_id, model, provider_id, input_tokens, output_tokens,
+        cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success, error_message,
+        ttft_ms, is_stream, client_ip, api_key_id, attribution, .. } in rows {
+        if *success {
+            sqlx::query("DELETE FROM model_probe_suspensions WHERE account_id = ? AND model = ?")
+                .bind(account_id).bind(model).execute(&mut *tx).await?;
+        }
+        sqlx::query("INSERT INTO usage_logs (timestamp, account_id, provider_id, model, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, latency_ms, success, error_message, request_body, response_body, ttft_ms, is_stream, client_ip, is_test, api_key_id, requested_model, aggregate_alias, candidate_idx, protocol_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(timestamp).bind(account_id).bind(provider_id).bind(model)
             .bind(input_tokens).bind(output_tokens).bind(cache_read_input_tokens).bind(cache_creation_input_tokens)
-            .bind(latency_ms).bind(if success {1} else {0}).bind(error_message.as_deref())
-            .bind(ttft_ms).bind(if is_stream {1} else {0}).bind(client_ip.as_deref()).bind(0)
+            .bind(latency_ms).bind(if *success {1} else {0}).bind(error_message.as_deref())
+            .bind(ttft_ms).bind(if *is_stream {1} else {0}).bind(client_ip.as_deref()).bind(0)
             .bind(api_key_id)
             .bind(attribution.requested_model.as_deref())
             .bind(attribution.aggregate_alias.as_deref())
             .bind(attribution.candidate_idx)
             .bind(attribution.protocol_path.as_deref())
-            .execute(&pool).await;
-        if let Err(e) = res { tracing::error!("📊 Failed to insert usage log: {e}"); }
-        prune_old_bodies(&pool).await;
-    });
+            .execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn admission_precedes_dispatch_and_shutdown_waits_for_stream() {
+        let state = crate::test_state().await;
+        let writer = UsageWriter::new(1);
+        let ticket = writer.reserve().unwrap();
+        let response = with_usage_attribution(writer.clone(), false, None, None, async {
+            panic!("dispatched without accounting capacity")
+        }).await;
+        assert_eq!(response.status(), 503);
+        let drain = tokio::spawn(async move { writer.shutdown().await });
+        tokio::task::yield_now().await;
+        assert!(!drain.is_finished());
+        let attr = UsageAttribution { ticket: Some(ticket), ..Default::default() };
+        for _ in 0..2 {
+            persist_usage(state.pool.clone(), 9, "test".into(), "mock".into(), 42, 1, 0, 0,
+                10, true, None, None, true, None, None, attr.clone());
+        }
+        drain.await.unwrap();
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT input_tokens FROM usage_logs").fetch_all(&state.pool).await.unwrap();
+        assert_eq!(rows, [42]);
+    }
 }

@@ -192,6 +192,7 @@ async fn ingress(protocol: Protocol, state: AppState, auth: AuthContext, uri: ax
         return error;
     }
     super::helpers::with_usage_attribution(
+        state.usage_writer.clone(), false,
         requested_model.as_deref(),
         None,
         async move {

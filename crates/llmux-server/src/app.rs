@@ -116,6 +116,7 @@ pub struct AppState {
     /// [`llmux_core::usage_estimate`] 与 [`AppState::usage_estimate_enabled`]。
     pub usage_estimate_accounts: Arc<Mutex<HashSet<i64>>>,
     /// Shared cap for all actual account balance upstream requests.
+    pub usage_writer: crate::routes::v1::helpers::UsageWriter,
     pub balance_probe_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -581,6 +582,7 @@ pub async fn test_state() -> AppState {
         gemini_logins: Arc::new(Mutex::new(HashMap::new())),
         cache_breakpoint_unsupported: Arc::new(Mutex::new(HashSet::new())),
         usage_estimate_accounts: Arc::new(Mutex::new(HashSet::new())),
+        usage_writer: Default::default(),
         balance_probe_slots: Arc::new(tokio::sync::Semaphore::new(2)),
     }
 }

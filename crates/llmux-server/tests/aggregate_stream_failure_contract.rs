@@ -269,7 +269,7 @@ async fn stream_settles_once_after_write_lock_and_next_request_recovers() {
 
     let path = std::env::temp_dir().join(format!("llmux-{}.db", uuid::Uuid::new_v4()));
     let options = SqliteConnectOptions::new().filename(path).create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal).busy_timeout(Duration::from_secs(5));
+        .journal_mode(SqliteJournalMode::Wal).busy_timeout(Duration::from_millis(25));
     let mut state = llmux_server::test_state().await;
     state.pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
     llmux_core::db::init_db(&state.pool).await.unwrap();

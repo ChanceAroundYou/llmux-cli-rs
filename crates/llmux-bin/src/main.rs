@@ -175,6 +175,7 @@ async fn start(port_override: Option<u16>, use_tui: bool) -> anyhow::Result<()> 
         gemini_logins: Arc::new(Mutex::new(std::collections::HashMap::new())),
         cache_breakpoint_unsupported: Arc::new(Mutex::new(std::collections::HashSet::new())),
         usage_estimate_accounts: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        usage_writer: Default::default(),
         balance_probe_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         tui_tx,
     };
@@ -202,6 +203,7 @@ async fn start(port_override: Option<u16>, use_tui: bool) -> anyhow::Result<()> 
     llmux_core::reasoning_effort::spawn_capability_flush(pool.clone());
     // Codex 模型清单版本发现/探测/应用：首轮延迟 30s，不跑在启动路径上。
     llmux_server::codex_update::spawn_codex_update(state.clone());
+    let usage_writer = state.usage_writer.clone();
     let router = app(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], effective_port));
@@ -249,6 +251,9 @@ async fn start(port_override: Option<u16>, use_tui: bool) -> anyhow::Result<()> 
             .await?;
     }
 
+    if tokio::time::timeout(std::time::Duration::from_secs(8), usage_writer.shutdown()).await.is_err() {
+        tracing::error!("usage writer drain timed out");
+    }
     Ok(())
 }
 
