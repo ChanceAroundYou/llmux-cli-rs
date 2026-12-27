@@ -1,6 +1,5 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
@@ -386,61 +385,4 @@ test('RoutePreview renders in both English and Chinese through the independent r
   assert.ok(routeText('zh', 'viaAliasMissing', { via: 'x' }).includes('「x」'));
 });
 
-test('RouteEditor keeps save payloads faithful: ids, interval_secs, refs, and never delete-first', async () => {
-  const source = await readFile(new URL('../src/components/Models/RouteEditor.tsx', import.meta.url), 'utf8');
-  assert.ok(source.includes('ordinaryId ?? undefined'), 'ordinary save must keep editing id');
-  assert.ok(source.includes('aggregateId ?? undefined'), 'aggregate save must keep editing id');
-  assert.ok(!source.includes('deleteAlias('), 'ordinary edit must not delete');
-  assert.ok(!source.includes('deleteAggregateAlias('), 'aggregate edit must not delete');
-  // interval_secs must be carried unchanged on both save paths.
-  assert.ok(source.includes('aggregate.intervalSecs,'));
-  assert.ok(source.includes('pd.intervalSecs,'));
-  // Cross-type overwrite must call the matching saver with confirm=true,
-  // and same-type 409 name_taken must be surfaced without overwriting.
-  assert.ok(source.includes("err?.status === 409 && err?.conflict === 'ordinary'"));
-  assert.ok(source.includes("err?.status === 409 && err?.conflict === 'aggregate'"));
-  assert.ok(source.includes('code === \'alias_name_taken\''));
-  assert.ok(source.includes('onSaved({ kind: \'ordinary\' })'));
-  assert.ok(source.includes('onSaved({ kind: \'aggregate\', notes })'));
-});
-
-test('RouteEditor and AddMenu are wired into the models route without touching catalog', async () => {
-  const page = await readFile(new URL('../src/routes/models.tsx', import.meta.url), 'utf8');
-  assert.ok(page.includes('activeTab === \'catalog\' || isModalOpen || isAggregateModalOpen'));
-  assert.ok(page.includes('editingAliasId={editingAliasId ?? undefined}'));
-  assert.ok(page.includes('editingAggregateId={editingAggregateId ?? undefined}'));
-  assert.ok(page.includes('<RouteEditor'));
-  assert.ok(!page.includes('deleteAlias(editingAliasId)'));
-  assert.ok(!page.includes('deleteAggregateAlias(editingAggregateId)'));
-  assert.ok(!page.includes('fetchModels'));
-
-  const addMenu = await readFile(new URL('../src/components/Models/AddMenu.tsx', import.meta.url), 'utf8');
-  assert.ok(addMenu.includes('onCreate: (draft: RouteDraft) => void'));
-  assert.ok(addMenu.includes('onCreate(draft)'));
-});
-
-test('RouteEditor exposes strategy switching, live preview and preserves ordinary/aggregate fields', async () => {
-  const source = await readFile(new URL('../src/components/Models/RouteEditor.tsx', import.meta.url), 'utf8');
-  assert.ok(source.includes('strategies.map(s =>'));
-  assert.ok(source.includes("t(`models.addMenu.${s}`)"));
-  assert.ok(source.includes('onClick={() => chooseStrategy(s)}'));
-  assert.ok(source.includes('<RoutePreview data={preview} language={i18n?.language} />'));
-  assert.ok(source.includes('adaptiveMaxSpillPct'));
-  assert.ok(source.includes("adaptiveSplit: next === 'adaptive'"));
-  assert.ok(source.includes('firstByteTimeoutSecs'));
-  assert.ok(source.includes('preferredAccountId'));
-  assert.ok(source.includes('account_ids'));
-  assert.ok(source.includes('first_byte_timeout_secs'));
-});
-
-test('route editor does not expose or submit protocol forcing', async () => {
-  const source = await readFile(new URL('../src/components/Models/RouteEditor.tsx', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /models\.downstreamMode/);
-  assert.doesNotMatch(source, /upstream_api:/);
-  assert.doesNotMatch(source, /protocolClashNotice/);
-});
-
-test('account selectors do not append balance cache status', async () => {
-  const source = await readFile(new URL('../src/components/Models/RouteEditor.tsx', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /balanceStatusLabel|account\.balance_status/);
-});
+// RouteEditor integration contracts are exercised by scripts/check-route-editor.py in the UI gate.
