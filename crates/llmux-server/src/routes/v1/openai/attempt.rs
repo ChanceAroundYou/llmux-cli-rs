@@ -13,21 +13,23 @@ async fn refresh_gemini(state: &AppState, account: &adapters::Account) -> anyhow
 
 /// Resolve once per candidate. Every protocol converts the same original body,
 /// never a previous protocol's output. Native Gemini resolves its own variants.
-pub(super) struct Candidate {
+pub(super) struct Candidate<'a> {
     pub model: String,
     pub targets: Vec<Protocol>,
-    body: Value,
+    body: std::borrow::Cow<'a, Value>,
     ingress: Protocol,
     add_bp: bool,
 }
 
-impl Candidate {
+impl<'a> Candidate<'a> {
     pub fn plan(state: &AppState, attempts: &mut Attempts, ingress: Protocol,
-        account: &adapters::Account, model: &str, body: &Value, tools: &HashSet<String>,
+        account: &adapters::Account, model: &str, body: &'a Value, tools: &HashSet<String>,
     ) -> Self {
-        let mut body = body.clone();
-        let model = crate::routes::v1::compat::effective_model(&account.category, model, &body).into_owned();
-        body["model"] = Value::String(model.clone());
+        let model = crate::routes::v1::compat::effective_model(&account.category, model, body).into_owned();
+        let mut body = std::borrow::Cow::Borrowed(body);
+        if body.get("model").and_then(Value::as_str) != Some(model.as_str()) {
+            body.to_mut()["model"] = Value::String(model.clone());
+        }
         let targets = attempts.targets(ingress, account, &model, tools, &body);
         Self { model, targets, body, ingress, add_bp: state.cache_breakpoint_ok(&account.provider_id) }
     }

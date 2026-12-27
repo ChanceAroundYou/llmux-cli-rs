@@ -199,6 +199,14 @@ fn forward_and_back_converts_chat_into_anthropic_shape() {
 
 
 #[test]
+fn gemini_stream_line_decoder_preserves_complete_lines_and_partial_tail() {
+    let mut buffer = b"first\nsecond\npartial".to_vec();
+    let lines = drain_complete_utf8_lines(&mut buffer);
+    assert_eq!(lines, vec!["first\n", "second\n"]);
+    assert_eq!(buffer, b"partial");
+}
+
+#[test]
 fn gemini_stream_line_decoder_preserves_utf8_split_across_packets() {
     let input = "data: {\"text\":\"你好🙂\"}\n\ndata: [DONE]\n\n";
     let mut buffer = Vec::new();
@@ -299,5 +307,24 @@ async fn translated_stream_stops_at_first_terminal_even_with_pending_upstream() 
             axum::body::to_bytes(response.into_body(), 65536)).await.expect("waited for EOF").unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(text.lines().filter(|l| l.starts_with("data:") && l.contains(marker)).count(), 1, "{back:?}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn already_resolved_candidate_reuses_large_prompt() {
+    let state = crate::test_state().await;
+    let account = test_account("custom");
+    let body = serde_json::json!({"model":"m", "messages":[{"role":"user", "content":"x".repeat(1024*1024)}]});
+    let mut attempts = super::Attempts::new();
+    for model in ["m", "other"] {
+        let candidate = super::attempt::Candidate::plan(&state, &mut attempts, Protocol::Chat,
+            &account, model, &body, &Default::default());
+        let (forward, _) = candidate.convert(Protocol::Chat, &mut attempts).unwrap();
+        assert_eq!(forward["model"], model);
+        assert_eq!(body["model"], "m");
+        if model == "m" {
+            let prompt = |v: &serde_json::Value| v["messages"][0]["content"].as_str().unwrap().as_ptr();
+            assert!(prompt(&body) == prompt(&forward), "duplicated 1 MiB prompt");
+        }
     }
 }

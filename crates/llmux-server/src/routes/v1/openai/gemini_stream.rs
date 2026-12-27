@@ -6,9 +6,15 @@ use super::*;
 /// decoding per packet.
 pub(in crate::routes::v1::openai) fn drain_complete_utf8_lines(buffer: &mut Vec<u8>) -> Vec<String> {
     let mut lines = Vec::new();
-    while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
-        let line_bytes: Vec<u8> = buffer.drain(..=idx).collect();
-        lines.push(String::from_utf8_lossy(&line_bytes).into_owned());
+    let mut start = 0;
+    while let Some(rel) = buffer[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel + 1;
+        let line = &buffer[start..end];
+        lines.push(String::from_utf8_lossy(line).into_owned());
+        start = end;
+    }
+    if start > 0 {
+        buffer.drain(..start);
     }
     lines
 }
