@@ -61,3 +61,30 @@ fn codex_exec_guidance_and_validation_follow_the_request() {
     assert_eq!(chat_reply_with_contract(&reply("exec", "git status"), "m", &shell)["output"][0]["input"], "git status");
     assert_eq!(responses_req_to_chat_req(&req)["tools"][0]["function"]["description"], req["tools"][0]["description"]);
 }
+
+#[test]
+fn codex_agent_messages_keep_tasks_and_followups_in_order() {
+    let agent = |text: &str| json!({
+        "type":"agent_message", "author":"/root", "recipient":"/root/web",
+        "content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{"turn_id":"private"}
+    });
+    let req = json!({"input":[
+        {"role":"user","content":"workspace"},
+        agent("Message Type: NEW_TASK\nPayload: check the UI"),
+        {"type":"message","role":"assistant","content":"checking"},
+        agent("Message Type: MESSAGE\nPayload: include mobile"),
+        {"type":"reasoning","encrypted_content":"private"}
+    ]});
+    let chat = responses_req_to_chat_req(&req);
+    assert_eq!(chat["messages"], json!([
+        {"role":"user","content":"workspace"},
+        {"role":"user","content":"Message Type: NEW_TASK\nPayload: check the UI"},
+        {"role":"assistant","content":"checking"},
+        {"role":"user","content":"Message Type: MESSAGE\nPayload: include mobile"}
+    ]));
+    let messages = responses_req_to_anthropic_req(&req, "m");
+    assert_eq!(messages["messages"][0]["content"][1]["text"], "Message Type: NEW_TASK\nPayload: check the UI");
+    assert_eq!(messages["messages"][2]["content"][0]["text"], "Message Type: MESSAGE\nPayload: include mobile");
+    assert!(!messages.to_string().contains("private"));
+}

@@ -2029,7 +2029,9 @@ async fn codex_custom_exec_via_default_qwen_aggregate() {
             let f = &body["tools"][0]["function"];
             assert_eq!(f["name"], "exec");
             assert_eq!(f["parameters"]["required"], json!(["input"]));
-            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(body["messages"][0]["content"], "workspace");
+            assert_eq!(body["messages"][1]["role"], "user");
+            let text = body["messages"][1]["content"].as_str().unwrap();
             let (name, args) = match text {
                 "bad" => ("exec", json!({"cmd":"not-js"})),
                 "shell" => ("exec", json!({"input":"cd /tmp && git status"})),
@@ -2082,7 +2084,8 @@ async fn codex_custom_exec_via_default_qwen_aggregate() {
     for (stream, text) in [true, false].into_iter().flat_map(|stream| ["ok", "shell", "json", "unknown", "bad"].map(move |text| (stream, text))) {
         let request = json!({"model":"to-agg","stream":stream,"input":[
             {"type":"additional_tools","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec","description":"Run JavaScript code using tools.exec_command"}]}]},
-            {"role":"user","content":text}
+            {"role":"user","content":"workspace"},
+            {"type":"agent_message","author":"/root","recipient":"/root/test","content":[{"type":"input_text","text":text}]}
         ]});
         let (status, _, raw) = v1_post(app.clone(), "sk-redir-agg", "/v1/responses", request).await;
         if text == "ok" {

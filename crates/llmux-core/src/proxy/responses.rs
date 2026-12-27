@@ -830,6 +830,16 @@ pub fn chat_tool_contract(v: &Value) -> ChatToolContract {
     collect_tools(v, false).contract
 }
 
+// Codex sends assignments, follow-ups and peer replies without a role.
+// Forward their content as unprivileged input, never as system instructions.
+fn input_message_role(item: &Value) -> Option<&str> {
+    if item["type"] == "agent_message" {
+        Some("user")
+    } else {
+        item.get("role").and_then(Value::as_str)
+    }
+}
+
 /// Map Responses/Codex roles onto the chat role vocabulary. `developer` carries
 /// the same content as a system prompt; most OpenAI-compatible validators
 /// (sglang, DeepSeek behind New API) reject it or reject a null-content user
@@ -947,8 +957,8 @@ pub fn responses_req_to_chat_req(v: &Value) -> Value {
                         let output = tool_output_text(item.get("output").cloned().unwrap_or(Value::Null));
                         messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": output}));
                     }
-                    Some("message") | None => {
-                        let Some(role) = item.get("role").and_then(Value::as_str) else { continue; };
+                    Some("message" | "agent_message") | None => {
+                        let Some(role) = input_message_role(item) else { continue; };
                         let content = item.get("content").cloned().unwrap_or(Value::Null);
                         // Byte-carrying parts survive as content parts; a text-only
                         // turn keeps the plain string. `flatten_content` alone
@@ -1139,8 +1149,8 @@ pub fn responses_req_to_anthropic_req(v: &Value, resolved_model: &str) -> Value 
                         let block = json!({"type": "tool_result", "tool_use_id": call_id, "content": content});
                         push_anthropic_message(&mut messages, "user", vec![block]);
                     }
-                    Some("message") | None => {
-                        let Some(role) = item.get("role").and_then(Value::as_str) else { continue; };
+                    Some("message" | "agent_message") | None => {
+                        let Some(role) = input_message_role(item) else { continue; };
                         // `developer` is a user-visible instruction block; the
                         // Messages API only knows user/assistant.
                         let role = if role == "assistant" { "assistant" } else { "user" };
