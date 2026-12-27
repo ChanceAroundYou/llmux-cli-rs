@@ -5,10 +5,57 @@ import { createServer } from 'vite';
 
 const server = await createServer({ configFile: false, resolve: { alias: { '@': new URL('../src', import.meta.url).pathname } }, server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true } });
 const { useModelsStore: store } = await server.ssrLoadModule('/src/stores/models.ts');
+const { useAccountsStore: accountsStore } = await server.ssrLoadModule('/src/stores/accounts.ts');
 const original = globalThis.fetch;
 after(async () => { globalThis.fetch = original; await server.close(); });
 const snapshot = 'event: snapshot\ndata: {"data":[{"id":"cached"}]}\n\n';
 const done = 'event: done\ndata: {}\n\n';
+
+test('models and accounts stores share a single account request and models omit credentials', async () => {
+  const paths = [];
+  globalThis.fetch = async path => {
+    paths.push(String(path));
+    return Response.json([{ id: 9, alias: 'acct', api_key: 'secret', balance_auth: 'private', balance_snapshot: { valid_until_ms: 100, balance: 3 } }]);
+  };
+  accountsStore.setState({ accounts: [] });
+  store.setState({ accounts: [] });
+  await accountsStore.getState().fetchAccounts(true);
+  await store.getState().fetchAccounts();
+  assert.deepEqual(paths, ['/api/accounts?include_balance=true']);
+  assert.equal(store.getState().accounts[0].api_key, undefined);
+  assert.equal(store.getState().accounts[0].balance_snapshot, undefined);
+  assert.equal(accountsStore.getState().accounts[0].api_key, 'secret');
+  await store.getState().fetchAccounts();
+  assert.equal(paths.length, 1);
+});
+
+test('account store force reads bypass the shared snapshot cache', async () => {
+  const paths = [];
+  globalThis.fetch = async path => {
+    paths.push(String(path));
+    return Response.json([{ id: 4, alias: `v${paths.length}` }]);
+  };
+  accountsStore.setState({ accounts: [] });
+  await accountsStore.getState().fetchAccounts();
+  await accountsStore.getState().fetchAccounts();
+  await accountsStore.getState().fetchAccounts(true);
+  assert.equal(paths.length, 2);
+});
+
+
+test('targeted account model refresh updates only the requested owner', async () => {
+  const account = { id: 42, alias: 'target' };
+  store.setState({ accounts: [], availableModels: [
+    { id: 'old', owned_by: 'target' }, { id: 'keep', owned_by: 'other' },
+  ] });
+  const stream = 'event: snapshot\ndata: {"data":[{"id":"new","owned_by":"target"},{"id":"ignored","owned_by":"other"}]}\n\nevent: account\ndata: {"account_id":42,"alias":"target","models":[{"id":"newer","owned_by":"target"}]}\n\nevent: done\ndata: {}\n\n';
+  let path = '';
+  globalThis.fetch = async url => { path = String(url); return new Response(stream); };
+  await store.getState().refreshAccountModels(42, account.alias);
+  assert.equal(path, '/api/models/available/stream?accounts=42&force=true');
+  assert.deepEqual(store.getState().availableModels.map(model => [model.id, model.owned_by]), [['keep','other'],['newer','target']]);
+});
+
 
 test('server errors and premature EOF retain the snapshot without forcing another refresh', async () => {
   for (const tail of ['', 'event: error\ndata: {"error":"offline"}\n\n' + done]) {
@@ -109,13 +156,25 @@ test('summary refresh keeps only the newest routing decision and supports legacy
   assert.deepEqual(store.getState().routeDecisions, []);
 });
 
+test('failed scoped refresh never falls back to a global snapshot', async () => {
+  const paths = [];
+  globalThis.fetch = async path => { paths.push(path); return new Response('', {status:503}); };
+  await store.getState().refreshAccountModels(42, 'target');
+  assert.deepEqual(paths, ['/api/models/available/stream?accounts=42&force=true']);
+});
+
 test('legacy fan-out cannot replace a newer successful summary', async () => {
   const releases = [];
-  globalThis.fetch = async path => path.endsWith('/summary') ? new Response('', {status:404}) :
-    new Promise(resolve => releases.push(() => resolve(Response.json([{alias:'old'}]))));
+  accountsStore.setState({accounts: []});
+  const paths = [];
+  globalThis.fetch = async path => {
+    paths.push(path);
+    if (path === '/api/models/summary') return new Response('', {status:404});
+    return new Promise(resolve => releases.push(() => resolve(Response.json([{alias:'old'}]))));
+  };
   const old = store.getState().fetchSummary();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(releases.length, 3);
+  assert.deepEqual(paths, ['/api/models/summary', '/api/models/aliases', '/api/aggregate-aliases', '/api/accounts']);
   globalThis.fetch = async () => Response.json({aliases:[{alias:'new'}]});
   await store.getState().fetchSummary();
   releases.forEach(finish => finish());

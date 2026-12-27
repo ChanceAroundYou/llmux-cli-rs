@@ -79,6 +79,7 @@ def check_forms(browser, root):
                 dict(id=3, alias='codex-existing', category='codex', provider_id='codex',
                      is_active=1, balance_provider='none')]
     submitted = []
+    model_refreshes = []
     def respond(route):
         url = urlparse(route.request.url)
         if url.hostname != 'localhost' or not url.path.startswith('/llmux/'):
@@ -94,6 +95,10 @@ def check_forms(browser, root):
             return route.fulfill(json={})
         if path == 'api/system/codex-device' and route.request.method == 'POST':
             return route.fulfill(json={'session_id': 'test-session', 'status': 'completed', 'expires_at_ms': 2000000000000})
+        if path == 'api/models/available/stream' and route.request.method == 'GET':
+            model_refreshes.append(url.query)
+            return route.fulfill(status=200, headers={'content-type': 'text/event-stream'},
+                                 body='event: snapshot\ndata: {"data":[],"per_account":[]}\n\nevent: account\ndata: {"account_id":3,"alias":"codex-existing","models":[]}\n\nevent: done\ndata: {"total":1}\n\n')
         if path.endswith('/balance'):
             return route.fulfill(status=422, json={})
         if path.startswith('api/'):
@@ -127,9 +132,11 @@ def check_forms(browser, root):
     page.get_by_role('button', name='Codex sign-in').click()
     page.get_by_role('button', name='Start login').click()
     page.get_by_text('Signed in', exact=True).wait_for()
+    page.wait_for_timeout(250)
+    assert model_refreshes == ['accounts=3&force=true'], model_refreshes
     page.get_by_role('button', name='Close', exact=True).first.click()
     assert page.locator('form:visible').count() == 1
-    print('account create/edit payloads, disabled endpoint and login return verified')
+    print('account create/edit payloads, disabled endpoint and targeted login model refresh verified')
     page.close()
 
 

@@ -1,4 +1,5 @@
 import type { RouteDecision } from '@/components/Models/RouteDecisions';
+import { getFreshAccounts } from './accounts';
 import { create } from 'zustand';
 import { apiFetch } from "@/lib/api";
 
@@ -103,6 +104,7 @@ interface ModelsState {
   error: string | null;
   fetchModels: (force?: boolean) => Promise<void>;
   streamModels: (force?: boolean) => Promise<void>;
+  refreshAccountModels: (accountId: number, alias?: string) => Promise<void>;
   fetchAliases: () => Promise<void>;
   fetchAggregateAliases: () => Promise<void>;
   fetchAccounts: () => Promise<void>;
@@ -122,13 +124,26 @@ interface ModelsState {
 let summarySequence = 0;
 let streamAbort: AbortController | null = null;
 let modelRequest: Promise<void> | null = null;
+const accountModelRequests = new Map<number, Promise<void>>();
 
-async function loadCatalog(force: boolean, stream: boolean, set: import('zustand').StoreApi<ModelsState>['setState'], get: () => ModelsState): Promise<void> {
+// Only project the public model-routing fields, even for a full accounts response.
+function modelAccount(row: Account & { category?: string; anthropic_base_url?: string | null; default_protocol?: string }) {
+  const { id, alias, provider_id, category, base_url, anthropic_base_url, is_active,
+    chat_endpoint, responses_endpoint, messages_endpoint, balance_status, default_protocol } = row;
+  return { id, alias, provider_id, category, base_url, anthropic_base_url, is_active,
+    chat_endpoint, responses_endpoint, messages_endpoint, balance_status, default_protocol };
+}
+
+async function loadCatalog(force: boolean, stream: boolean, set: import('zustand').StoreApi<ModelsState>['setState'], get: () => ModelsState, scope?: { accountId: number; owner: string }): Promise<void> {
+  if (scope) {
+    const existing = accountModelRequests.get(scope.accountId);
+    if (existing) return existing;
+  }
   // A live stream also satisfies snapshot readers, but not vice versa.
-  if (modelRequest && !force && (!stream || get().streaming)) return modelRequest;
-  streamAbort?.abort();
+  if (!scope && modelRequest && !force && (!stream || get().streaming)) return modelRequest;
+  if (!scope) streamAbort?.abort();
   const ac = new AbortController();
-  streamAbort = ac;
+  if (!scope) streamAbort = ac;
   async function snapshot(force: boolean, signal: AbortSignal) {
       try {
         const url = force ? '/api/models/available?force=true' : '/api/models/available';
@@ -151,7 +166,9 @@ async function loadCatalog(force: boolean, stream: boolean, set: import('zustand
   async function refresh() {
     let receivedSnapshot = false;
     try {
-      const url = force ? '/api/models/available/stream?force=true' : '/api/models/available/stream';
+      const url = scope
+        ? `/api/models/available/stream?accounts=${encodeURIComponent(scope.accountId)}&force=true`
+        : force ? '/api/models/available/stream?force=true' : '/api/models/available/stream';
       const res = await apiFetch(url, { headers: { Accept: 'text/event-stream' }, signal: ac.signal });
       if (!res.ok || !res.body) throw new Error(`Stream failed: ${res.status}`);
       const reader = res.body.getReader();
@@ -179,6 +196,7 @@ async function loadCatalog(force: boolean, stream: boolean, set: import('zustand
             if (!Array.isArray(payload.data)) throw new Error('Invalid model snapshot');
             receivedSnapshot = true;
             const models: AvailableModel[] = payload.data;
+            if (scope) continue;
             const meta: Record<string, PerAccountMeta> = {};
             if (Array.isArray(payload.per_account)) {
               for (const p of payload.per_account) meta[p.alias] = { updatedAt: p.updated_at ?? 0, error: p.error ?? null, count: p.count ?? 0 };
@@ -186,6 +204,7 @@ async function loadCatalog(force: boolean, stream: boolean, set: import('zustand
             set({ isLoading: false, availableModels: reconcileFlags(models), cachedAt: payload.cached_at ?? null, perAccountMeta: meta });
           } else if (event === 'account') {
             const alias: string = payload.alias;
+            if (scope && (alias !== scope.owner || Number(payload.account_id) !== scope.accountId)) continue;
             const incoming: AvailableModel[] = payload.models || [];
             const updatedAt: number = payload.updated_at ?? Math.floor(Date.now() / 1000);
             set(s => ({
@@ -204,21 +223,24 @@ async function loadCatalog(force: boolean, stream: boolean, set: import('zustand
     } catch (err) {
       if (ac.signal.aborted) return;
       // Never force a second upstream refresh after a partial success.
-      if (!receivedSnapshot) await snapshot(false, ac.signal);
+      if (!scope && !receivedSnapshot) await snapshot(false, ac.signal);
       if (!ac.signal.aborted) set({ error: err instanceof Error ? err.message : String(err) });
     }
   }
-  set({ streaming: stream, isLoading: !get().availableModels.length, error: null });
+  if (!scope) set({ streaming: stream, isLoading: !get().availableModels.length, error: null });
   const request = stream ? refresh() : snapshot(force, ac.signal);
-  modelRequest = request;
+  if (scope) accountModelRequests.set(scope.accountId, request);
+  else modelRequest = request;
   try { await request; } finally {
-    if (streamAbort === ac) {
+    if (scope) {
+      if (accountModelRequests.get(scope.accountId) === request) accountModelRequests.delete(scope.accountId);
+    } else if (streamAbort === ac) {
       ac.abort();
-      pendingFlags.clear();
       streamAbort = null;
       modelRequest = null;
       set({ streaming: false, isLoading: false });
     }
+    if (!streamAbort && !accountModelRequests.size) pendingFlags.clear();
   }
 }
 
@@ -253,6 +275,11 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
 
   fetchModels: (force = false) => loadCatalog(force, false, set, get),
   streamModels: (force = false) => loadCatalog(force, true, set, get),
+  refreshAccountModels: async (accountId, accountAlias) => {
+    const owner = accountAlias ?? get().accounts.find(account => Number(account.id) === Number(accountId))?.alias;
+    if (!owner) return;
+    return loadCatalog(true, true, set, get, { accountId, owner });
+  },
 
   fetchAliases: async () => {
     const sequence = summarySequence;
@@ -285,15 +312,18 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
 
   fetchAccounts: async () => {
     const sequence = summarySequence;
+    const fresh = getFreshAccounts();
+    if (fresh) {
+      if (sequence === summarySequence) set({ accounts: fresh.map(modelAccount) });
+      return;
+    }
     try {
       const res = await apiFetch('/api/accounts');
       if (!res.ok) throw new Error('Failed to fetch accounts');
       const data = await res.json();
-      if (sequence !== summarySequence) return;
-      set({ accounts: data });
+      if (sequence === summarySequence) set({ accounts: data.map(modelAccount) });
     } catch (err: any) {
-      if (sequence !== summarySequence) return;
-      console.error('Failed to fetch accounts:', err.message);
+      if (sequence === summarySequence) console.error('Failed to fetch accounts:', err.message);
     }
   },
 
@@ -412,7 +442,7 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       // A toggle is local to one owner. Never refresh every upstream for it.
       const owner = get().accounts.find(account => Number(account.id) === accountId)?.alias;
       if (!owner) return;
-      if (streamAbort) pendingFlags.set(JSON.stringify([owner, model]), disabled);
+      if (streamAbort || accountModelRequests.size) pendingFlags.set(JSON.stringify([owner, model]), disabled);
       set(state => ({ availableModels: state.availableModels.map(row =>
         row.owned_by === owner && row.id === model ? { ...row, disabled } : row
       ) }));

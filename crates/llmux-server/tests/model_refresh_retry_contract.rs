@@ -210,6 +210,40 @@ async fn a_failed_force_refresh_records_the_error_so_it_can_be_retried() {
 }
 
 #[tokio::test]
+async fn forced_single_account_refresh_updates_only_the_selected_cache() {
+    let state = llmux_server::test_state().await;
+    let app = llmux_server::app(state.clone());
+    let cookie = login(&app).await;
+    let target_id = create_account(&app, &cookie, "login-target").await;
+    let other_id = create_account(&app, &cookie, "untouched-account").await;
+    let now = now_secs();
+    seed_cache(&state, target_id, "login-target", now - 3600, Some("old login error")).await;
+    seed_cache(&state, other_id, "untouched-account", now - 3600, Some("other account error")).await;
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/models/available/stream?accounts={target_id}&force=true"))
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let resp = llmux_server::test_request(app.clone(), req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+    assert!(body.contains("event: account"), "selected account must refresh: {body}");
+    assert!(body.contains("login-target-models-unavailable"), "failed login refresh must publish its target result: {body}");
+
+    let target_error: Option<String> = sqlx::query_scalar("SELECT error FROM account_model_cache WHERE account_id=?")
+        .bind(target_id).fetch_one(&state.pool).await.unwrap();
+    let other_error: Option<String> = sqlx::query_scalar("SELECT error FROM account_model_cache WHERE account_id=?")
+        .bind(other_id).fetch_one(&state.pool).await.unwrap();
+    assert!(target_error.is_some(), "target cache must store the new refresh failure");
+    assert_eq!(other_error.as_deref(), Some("other account error"), "non-target cache must remain byte-for-byte semantically untouched");
+    let other_models: String = sqlx::query_scalar("SELECT models_json FROM account_model_cache WHERE account_id=?")
+        .bind(other_id).fetch_one(&state.pool).await.unwrap();
+    assert!(other_models.contains("untouched-account-models-unavailable"));
+}
+
+#[tokio::test]
 async fn disabled_toggle_updates_fresh_snapshot_without_upstream_fetch() {
     let state = llmux_server::test_state().await;
     let app = llmux_server::app(state.clone());

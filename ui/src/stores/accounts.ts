@@ -51,7 +51,52 @@ interface AccountsState {
 
 let _fetchedAt = 0;
 let currentRead: AbortController | undefined;
-let _inflight: Promise<void> | null = null;
+let _inflight: Promise<Account[] | null> | null = null;
+
+export function getFreshAccounts(): Account[] | null {
+  return Date.now() - _fetchedAt < 60_000 && useAccountsStore.getState().accounts.length > 0
+    ? useAccountsStore.getState().accounts
+    : null;
+}
+
+/** Shared account snapshot used by both account and model stores. */
+export function readAccounts(force = false): Promise<Account[] | null> {
+  const fresh = !force && getFreshAccounts();
+  if (fresh) return Promise.resolve(fresh);
+  if (!force && _inflight) return _inflight;
+  currentRead?.abort();
+  const read = new AbortController();
+  currentRead = read;
+  _fetchedAt = 0;
+  useAccountsStore.setState({ isLoading: true, error: null });
+  const request = (async (): Promise<Account[] | null> => {
+    try {
+      const res = await apiFetch('/api/accounts?include_balance=true', { signal: read.signal });
+      if (!res.ok) throw new Error('Failed to fetch accounts');
+      const data = await res.json();
+      if (read.signal.aborted) return null;
+      for (const account of data) {
+        const snapshot = account.balance_snapshot;
+        if (snapshot) account.balance_snapshot = {
+          valid_until_ms: snapshot.valid_until_ms, balance: parseBalanceResponse(snapshot),
+        };
+      }
+      useAccountsStore.setState({ accounts: data, isLoading: false });
+      _fetchedAt = Date.now();
+      return data;
+    } catch (err: any) {
+      if (!read.signal.aborted) useAccountsStore.setState({ error: err.message, isLoading: false });
+      return null;
+    } finally {
+      if (currentRead === read) {
+        _inflight = null;
+        currentRead = undefined;
+      }
+    }
+  })();
+  _inflight = request;
+  return request;
+}
 
 export const useAccountsStore = create<AccountsState>((set, get) => ({
   accounts: [],
@@ -60,38 +105,7 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   keys: {},
 
   fetchAccounts: async (force = false) => {
-    const now = Date.now();
-    if (!force && now - _fetchedAt < 60_000 && get().accounts.length > 0) return;
-    if (!force && _inflight) return _inflight;
-    currentRead?.abort();
-    const read = new AbortController();
-    currentRead = read;
-    _fetchedAt = 0;
-    _inflight = (async () => {
-      set({ isLoading: true, error: null });
-      try {
-        const res = await apiFetch('/api/accounts?include_balance=true', { signal: read.signal });
-        if (!res.ok) throw new Error('Failed to fetch accounts');
-        const data = await res.json();
-        if (read.signal.aborted) return;
-        for (const account of data) {
-          const snapshot = account.balance_snapshot;
-          if (snapshot) account.balance_snapshot = {
-            valid_until_ms: snapshot.valid_until_ms, balance: parseBalanceResponse(snapshot),
-          };
-        }
-        set({ accounts: data, isLoading: false });
-        _fetchedAt = Date.now();
-      } catch (err: any) {
-        if (!read.signal.aborted) set({ error: err.message, isLoading: false });
-      } finally {
-        if (currentRead === read) {
-          _inflight = null;
-          currentRead = undefined;
-        }
-      }
-    })();
-    return _inflight;
+    await readAccounts(force);
   },
 
   fetchAccountKey: async (id: number) => {

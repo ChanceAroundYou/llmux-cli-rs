@@ -432,7 +432,7 @@ function EndpointRow({ label, enabled, url, urls, onToggle, onChange }: { label:
 export default function Accounts() {
   const { t } = useTranslation();
   const { accounts, isLoading, keys, fetchAccounts, fetchAccountKey, addAccount, updateAccount, deleteAccount, toggleActive } = useAccountsStore();
-  const { fetchModels, startTestQueue, availableModels } = useModelsStore();
+  const { fetchModels, refreshAccountModels, startTestQueue, availableModels } = useModelsStore();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<any>(null);
@@ -480,10 +480,12 @@ export default function Accounts() {
     if (mounted.current) queue.sync(useAccountsStore.getState().accounts, id, visibleIds);
   }
 
-  function signedIn(account: { id: number } | null) {
-    if (account) reloadBalance(account.id);
+  function signedIn(account: { id: number; alias: string } | null) {
+    if (account) {
+      reloadBalance(account.id);
+      void refreshAccountModels(account.id, account.alias);
+    }
     void fetchAccounts(true);
-    void fetchModels(true);
   }
 
   const filteredAccounts = useMemo(() => {
