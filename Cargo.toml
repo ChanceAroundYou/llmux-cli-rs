@@ -61,6 +61,14 @@ toml_edit = "0.22"
 # ⚠️ 改这个值等价于全部重编，一次性 3分24秒，之后不再付。
 debug = 0
 
+# Integration tests exercise real credential storage. Optimize only the hot
+# dependencies, keeping the same parameters, debug checks and release profile.
+[profile.test.package.scrypt]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 strip = true
