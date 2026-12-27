@@ -279,6 +279,7 @@ export function RouteEditor(props: RouteEditorProps) {
   }), [strategy, alias, ordinary, aggregate, aliases, aggregateAliases, accounts, models, ordinaryId, aggregateId, seed]);
 
   const chooseStrategy = (next: Strategy) => {
+    setSaveNotice(null);
     setStrategy(next);
     if (next !== 'direct') {
       setAggregate(prev => ({ ...prev, adaptiveSplit: next === 'adaptive' }));
@@ -286,6 +287,7 @@ export function RouteEditor(props: RouteEditorProps) {
   };
 
   const setAlias = (value: string) => {
+    setSaveNotice(null);
     setAliasState(value);
     setOrdinary(prev => ({ ...prev, alias: value }));
     setAggregate(prev => ({ ...prev, alias: value }));
@@ -938,11 +940,11 @@ export function RouteEditor(props: RouteEditorProps) {
                     placeholder={t('models.firstByteTimeoutPlaceholder')}
                   />
                 </div>
-
-                {saveNotice && (
-                  <p className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1.5">{saveNotice}</p>
-                )}
               </div>
+            )}
+
+            {saveNotice && (
+              <p role="alert" className="text-xs text-destructive font-medium bg-destructive/10 border border-destructive/30 rounded px-2 py-1.5">{saveNotice}</p>
             )}
 
             <div className="pt-4 flex gap-3">

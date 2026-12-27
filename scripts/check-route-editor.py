@@ -91,20 +91,21 @@ def run(browser, root):
     assert not any(m == "DELETE" for m, _, _ in calls), calls
 
     # 409 name-taken: editor keeps the rejected edits and exactly one POST went out.
-    # Product gap (verified 2026-12-27): the specific nameTakenNotice set at
-    # RouteEditor.tsx:333 only renders inside the aggregate branch (saveNotice at
-    # line 942), so an ordinary 409 surfaces solely via the global banner. Once the
-    # notice renders in ordinary mode, replace the banner wait below with:
-    #   editor.get_by_text('Alias "ordinary-rejected" is already used by another alias (#99).'
-    #                      ' Choose another name or delete that route first.', exact=True).wait_for()
     page.get_by_text("ordinary-old", exact=True).click()
     editor = page.locator("form").last
     editor.locator("input").first.fill("ordinary-rejected")
     before = len(calls)
     editor.locator("button[type=submit]").click()
-    page.get_by_text("Refresh failed: taken", exact=True).wait_for()
+    notice = editor.get_by_text(
+        'Alias "ordinary-rejected" is already used by another alias (#99).'
+        ' Choose another name or delete that route first.', exact=True)
+    notice.wait_for(timeout=4000)
+    assert page.get_by_text("Refresh failed: taken", exact=True).count() == 0
     assert editor.locator("input").first.input_value() == "ordinary-rejected"
     assert len([c for c in calls[before:] if c[0] == "POST" and c[1] == "api/models/aliases"]) == 1
+
+    editor.locator("input").first.fill("ordinary-corrected")
+    notice.wait_for(state="detached")
 
     # Aggregate rename carries id, interval, timeout and candidates without protocol override.
     page.get_by_role("button", name="Close", exact=True).last.click()

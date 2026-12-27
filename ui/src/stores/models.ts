@@ -393,7 +393,10 @@ export const useModelsStore = create<ModelsState>((set, get) => ({
       // 覆盖聚合别名后聚合列表也会变化，须同步刷新
       await Promise.all([get().fetchAliases(), get().fetchAggregateAliases()]);
     } catch (err: any) {
-      set({ error: err.message });
+      // 重名由编辑器就地提示，不是列表刷新失败。
+      if (!(err.status === 409 && err.code === 'alias_name_taken')) {
+        set({ error: err.message });
+      }
       throw err;
     }
   },
