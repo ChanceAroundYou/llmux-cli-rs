@@ -66,6 +66,8 @@ def run(browser, root):
     page.get_by_text("model-a", exact=True).wait_for()
     stream_calls = [c for c in calls if c[1] == "api/models/available/stream"]
     assert len(stream_calls) == 1, stream_calls
+    # The live stream must satisfy snapshot readers: no extra non-stream catalog fetch.
+    assert not any(p == "api/models/available" for _, p, _ in calls), calls
     page.get_by_role("tab", name="Routes").click()
 
     # Ordinary rename posts the original ID and has no delete-first request.
@@ -73,20 +75,34 @@ def run(browser, root):
     editor = page.locator("form").last
     editor.wait_for(state="visible")
     editor.locator("input").first.fill("ordinary-renamed")
+    # Stored 45s timeout is surfaced in the preview; protocol is automatic, not selectable.
+    assert page.get_by_text("Effective first-byte timeout: 45s", exact=False).count() == 1
+    assert page.get_by_text("Upstream protocol: automatic per candidate", exact=False).count() == 1
+    protocol_options = editor.locator("select option").evaluate_all(
+        "els => els.filter(el => /^(chat|responses|messages|default)$/i.test(el.textContent.trim())).map(el => el.textContent.trim())")
+    assert protocol_options == [], protocol_options
     before = len(calls)
     editor.locator("button[type=submit]").click()
     editor.wait_for(state="hidden")
     posted = [d for m, p, d in calls[before:] if m == "POST" and p == "api/models/aliases"]
     assert len(posted) == 1 and posted[0]["id"] == 10 and posted[0]["alias"] == "ordinary-renamed", posted
+    assert posted[0]["first_byte_timeout_secs"] == 45, posted
+    assert "upstream_api" not in posted[0], posted
     assert not any(m == "DELETE" for m, _, _ in calls), calls
 
-    # 409 is visible and keeps the rejected edits in the open editor.
+    # 409 name-taken: editor keeps the rejected edits and exactly one POST went out.
+    # Product gap (verified 2026-12-27): the specific nameTakenNotice set at
+    # RouteEditor.tsx:333 only renders inside the aggregate branch (saveNotice at
+    # line 942), so an ordinary 409 surfaces solely via the global banner. Once the
+    # notice renders in ordinary mode, replace the banner wait below with:
+    #   editor.get_by_text('Alias "ordinary-rejected" is already used by another alias (#99).'
+    #                      ' Choose another name or delete that route first.', exact=True).wait_for()
     page.get_by_text("ordinary-old", exact=True).click()
     editor = page.locator("form").last
     editor.locator("input").first.fill("ordinary-rejected")
     before = len(calls)
     editor.locator("button[type=submit]").click()
-    page.get_by_text("Refresh failed: taken", exact=False).wait_for()
+    page.get_by_text("Refresh failed: taken", exact=True).wait_for()
     assert editor.locator("input").first.input_value() == "ordinary-rejected"
     assert len([c for c in calls[before:] if c[0] == "POST" and c[1] == "api/models/aliases"]) == 1
 
@@ -104,6 +120,7 @@ def run(browser, root):
     agg_body = posted[0]
     assert agg_body["id"] == 20 and agg_body["alias"] == "aggregate-renamed", agg_body
     assert agg_body["interval_secs"] == 180 and agg_body["first_byte_timeout_secs"] == 60, agg_body
+    assert "upstream_api" not in agg_body, agg_body
     assert agg_body["candidates"] and "upstream_api" not in agg_body["candidates"][0], agg_body
     assert all("upstream_api" not in candidate for candidate in agg_body["candidates"]), agg_body
 
@@ -151,8 +168,25 @@ def run(browser, root):
     assert "confirm" not in posts[0] and posts[1].get("confirm") is True, posts
     assert posts[1]["interval_secs"] == 180 and posts[1]["first_byte_timeout_secs"] == 60, posts[1]
     assert not any(m == "DELETE" for m, _, _ in calls), calls
+
+    # Cold open after a reload: the editor itself starts the catalog SSE — exactly one,
+    # no extra snapshot fetch, and never re-streamed within this page session.
+    before_reload = len(calls)
+    page.reload()
+    page.get_by_role("tab", name="Routes").wait_for()
+    page.get_by_text("ordinary-old", exact=True).wait_for()
+    page.get_by_role("button", name="Add route").click()
+    page.get_by_label("Alias Name").fill("cold-open")
+    page.get_by_role("button", name="Configure targets").click()
+    editor = page.locator("form").last
+    editor.wait_for(state="visible")
+    new_calls = calls[before_reload:]
+    assert len([c for c in new_calls if c[1] == "api/models/available/stream"]) == 1, new_calls
+    assert not any(p == "api/models/available" for _, p, _ in calls), calls
+    page.get_by_role("button", name="Close", exact=True).last.click()
     assert not errors, errors
-    print("route browser contracts: lazy catalog, ID-safe saves, 409 retention, AddMenu, both overwrite directions, no DELETE")
+    print("route browser contracts: lazy catalog SSE (cold + warm, single stream, no snapshot), "
+          "ID-safe saves, 409 retention, timeout/protocol display, AddMenu, both overwrite directions, no DELETE")
     page.close()
 
 

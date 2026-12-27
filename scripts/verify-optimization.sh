@@ -13,7 +13,7 @@ printf 'Validation artifacts: %s\n' "$out"
 )
 python3 -P scripts/check-account-page.py "$out/dist"
 python3 -P scripts/check-responsive.py "$out/dist"
-python3 -P scripts/check-route-editor.py "${ROUTE_EDITOR_DIST:-$out/dist}"
+python3 -P scripts/check-route-editor.py "$out/dist"
 if [[ $mode != ui ]]; then
   cargo=${CARGO:-$HOME/.cargo/bin/cargo}
   if [[ $mode == full ]]; then
