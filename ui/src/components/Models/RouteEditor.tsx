@@ -24,7 +24,6 @@ import {
   type RouteDraft,
   type Strategy,
 } from './routeStrategy';
-import { RoutePreview, buildRoutePreview } from './RoutePreview';
 import { resolveRouteLanguage, routeText, type RouteTextKey } from './routeEditorText';
 
 export type OrdinaryRouteSeed = {
@@ -257,26 +256,6 @@ export function RouteEditor(props: RouteEditorProps) {
   }, [models]);
 
   const kind = routeKindForStrategy(strategy);
-  const effectiveOrdinary = { ...ordinary, alias };
-  const effectiveAggregate = { ...aggregate, alias };
-
-  const preview = useMemo(() => buildRoutePreview({
-    strategy,
-    alias,
-    ordinary: effectiveOrdinary,
-    aggregate: effectiveAggregate,
-    aliases,
-    aggregateAliases,
-    accounts,
-    models,
-    editingOrdinaryId: ordinaryId,
-    editingAggregateId: aggregateId,
-    storedRoute: seed.kind === 'ordinary' && seed.route && ordinaryId != null
-      ? { kind: 'ordinary', id: ordinaryId, alias: seed.route.alias }
-      : seed.kind === 'aggregate' && seed.route && aggregateId != null
-        ? { kind: 'aggregate', id: aggregateId, alias: seed.route.alias }
-        : null,
-  }), [strategy, alias, ordinary, aggregate, aliases, aggregateAliases, accounts, models, ordinaryId, aggregateId, seed]);
 
   const chooseStrategy = (next: Strategy) => {
     setSaveNotice(null);
@@ -955,7 +934,6 @@ export function RouteEditor(props: RouteEditorProps) {
             </div>
           </form>
 
-          <RoutePreview data={preview} language={i18n?.language} />
         </div>
       </Dialog>
 

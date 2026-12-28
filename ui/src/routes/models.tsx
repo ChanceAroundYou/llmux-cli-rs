@@ -16,7 +16,6 @@ import {
 import { useTranslation } from 'react-i18next';
 import { Dialog, ConfirmDialog } from '../components/Modal';
 import { CopyButton } from '../components/CopyButton';
-import { fmtSec } from '../utils/format';
 import { cn } from '../lib/utils'
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -574,8 +573,6 @@ export default function Models() {
         <>
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
               {pagedAliases.map(a => {
-                const aliasAccountId = aliasAccountIdFor(a);
-                const result = testResults[aliasAccountId != null ? healthKey(aliasAccountId, a.target_model) : a.target_model] ?? testResults[a.target_model];
                 return (
                   <div
                     key={a.id}
@@ -590,14 +587,6 @@ export default function Models() {
                     </div>
                     <div className="flex flex-1 items-center justify-end gap-2 min-w-0">
                       <span className="min-w-0 truncate text-right text-xs font-bold text-muted-foreground">{a.target_model}</span>
-                      {result && (
-                        <span className="flex items-center gap-1.5 shrink-0" title={result.success ? '拨测成功' : '拨测失败'}>
-                          <span className={cn("w-1.5 h-1.5 rounded-full", result.success ? "bg-success" : "bg-destructive")} />
-                          {result.latency != null && (
-                            <span className="text-xs font-bold text-muted-foreground/50">{fmtSec(result.latency)}</span>
-                          )}
-                        </span>
-                      )}
                     </div>
                     <Button
                       variant="ghost"
