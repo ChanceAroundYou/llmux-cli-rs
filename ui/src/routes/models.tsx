@@ -40,11 +40,6 @@ type QueueStatus = { isRunning: boolean; current: number; total: number; progres
 const IDLE_QUEUE: QueueStatus = { isRunning: false, current: 0, total: 0, progress: 0 };
 const TEST_SCOPES: TestScope[] = ['aliases', 'aggregates', 'models'];
 
-/// 别名没配 first_byte_timeout_secs 时后端实际用的值。
-/// 与 `crates/llmux-core/src/adapters/mod.rs` 的 `FIRST_BYTE_TIMEOUT_SECS` 一致；
-/// 这里只用于「显示生效值」，不参与请求构造 —— 改了后端要同步改这里。
-const DEFAULT_FIRST_BYTE_TIMEOUT_SECS = 30;
-
 /// 拨测入口按钮。三个入口（别名 / 聚合 / 模型）视觉与交互完全一致，只有待测集合
 /// 不同；各自持有独立状态，所以点其中一个不会让另外两个也显示「测试中」。
 function ScopeTestButton({
@@ -581,57 +576,28 @@ export default function Models() {
               {pagedAliases.map(a => {
                 const aliasAccountId = aliasAccountIdFor(a);
                 const result = testResults[aliasAccountId != null ? healthKey(aliasAccountId, a.target_model) : a.target_model] ?? testResults[a.target_model];
-                const targetAggregate = isRedirect(a) ? aggregateByName.get(a.target_model) : undefined;
                 return (
                   <div
                     key={a.id}
                     onClick={() => setEditor({ kind: 'ordinary', editingId: a.id, route: a })}
-                    className="p-2.5 bg-card border border-border rounded-xl flex items-center justify-between group hover:border-primary/30 transition-all cursor-pointer"
+                    className="p-2.5 bg-card border border-border rounded-xl flex items-center gap-2 group hover:border-primary/30 transition-all cursor-pointer min-w-0"
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                        <div className="flex items-center gap-1 group/alias">
-                           <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs font-bold uppercase truncate shadow-sm border border-primary/5">
-                             {a.alias}
-                           </span>
-                           <CopyButton value={a.alias} size={10} className="p-1 opacity-0 group-hover/alias:opacity-100 transition-opacity" />
-                        </div>
-                        <ArrowRight size={10} className="text-muted-foreground opacity-30 shrink-0" />
-                        <div className="flex items-center gap-2 min-w-0">
-                          <div className="text-xs font-bold truncate text-muted-foreground">{a.target_model}</div>
-                          {/* 目标是聚合别名：列表里必须一眼能看出来，否则「a → G」
-                              看起来和「a → 某个模型」一模一样，排查路由时会先怀疑后端。 */}
-                          {targetAggregate && !aliasNames.has(a.target_model) && (
-                            <span
-                              className="shrink-0 text-[10px] px-1.5 py-0.5 rounded border text-violet-600 border-violet-500/40 bg-violet-500/10"
-                              title={`目标是一条聚合别名（${targetAggregate.candidates.length} 个候选）：请求按聚合路由`}
-                            >〔聚合〕</span>
+                    <div className="flex flex-1 items-center gap-1 min-w-0">
+                      <span className="max-w-full px-2 py-0.5 bg-primary/10 text-primary rounded text-xs font-bold uppercase truncate shadow-sm border border-primary/5">
+                        {a.alias}
+                      </span>
+                      <CopyButton value={a.alias} size={10} className="shrink-0 p-1 opacity-0 group-hover:opacity-100 transition-opacity" />
+                    </div>
+                    <div className="flex flex-1 items-center justify-end gap-2 min-w-0">
+                      <span className="min-w-0 truncate text-right text-xs font-bold text-muted-foreground">{a.target_model}</span>
+                      {result && (
+                        <span className="flex items-center gap-1.5 shrink-0" title={result.success ? '拨测成功' : '拨测失败'}>
+                          <span className={cn("w-1.5 h-1.5 rounded-full", result.success ? "bg-success" : "bg-destructive")} />
+                          {result.latency != null && (
+                            <span className="text-xs font-bold text-muted-foreground/50">{fmtSec(result.latency)}</span>
                           )}
-                          {/* 超时值一直显示：空值不是「没有限制」，而是走后端默认 30s
-                              （crates/llmux-core/src/adapters/mod.rs FIRST_BYTE_TIMEOUT_SECS）。
-                              只显示非空值会让默认值看起来像没设置、也看不出生效值是多少。 */}
-                          <span
-                            className={cn(
-                              "text-[10px] font-bold shrink-0",
-                              a.first_byte_timeout_secs == null ? "text-muted-foreground/30" : "text-muted-foreground/60"
-                            )}
-                            title={t('models.firstByteTimeout')}
-                          >
-                            {a.first_byte_timeout_secs == null
-                              ? t('models.firstByteTimeoutDefaultValue', { secs: DEFAULT_FIRST_BYTE_TIMEOUT_SECS })
-                              : `${a.first_byte_timeout_secs}s`}
-                          </span>
-                          {result && (
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <div className={cn(
-                                "w-1.5 h-1.5 rounded-full",
-                                result.success ? "bg-success" : "bg-destructive"
-                              )} />
-                              {result.latency != null && (
-                                <span className="text-xs font-bold text-muted-foreground/50">{fmtSec(result.latency)}</span>
-                              )}
-                            </div>
-                          )}
-                        </div>
+                        </span>
+                      )}
                     </div>
                     <Button
                       variant="ghost"
@@ -705,19 +671,6 @@ export default function Models() {
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs font-bold uppercase truncate shadow-sm border border-primary/5 shrink-0">{agg.alias}</span>
                         <CopyButton value={agg.alias} size={10} className="p-1 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
-                        {/* 聚合别名的首字节超时此前完全没露出（只存在编辑弹窗里），
-                            和普通别名一样把生效值显示出来。 */}
-                        <span
-                          className={cn(
-                            "text-[10px] font-bold shrink-0",
-                            agg.first_byte_timeout_secs == null ? "text-muted-foreground/30" : "text-muted-foreground/60"
-                          )}
-                          title={t('models.firstByteTimeout')}
-                        >
-                          {agg.first_byte_timeout_secs == null
-                            ? t('models.firstByteTimeoutDefaultValue', { secs: DEFAULT_FIRST_BYTE_TIMEOUT_SECS })
-                            : `${agg.first_byte_timeout_secs}s`}
-                        </span>
                         {agg.adaptive_split && (() => {
                           const circuitState = (agg as any).circuit_state ?? ((agg as any).degraded ? 'open' : 'closed');
                           const remaining = Number((agg as any).circuit_open_remaining_secs ?? 0);
@@ -753,11 +706,11 @@ export default function Models() {
                         const staleVia = !!c.via_alias && (agg.missing_alias_sources || []).includes(c.via_alias);
                         const staleViaAgg = !!c.via_aggregate && (agg.missing_aggregate_sources || []).includes(c.via_aggregate);
                         return (
-                          <div key={idx} className={cn("flex flex-col gap-1 text-xs px-2 py-1.5 rounded", isActive(idx) ? "bg-primary/10 border border-primary/20" : "bg-muted/30")}>
-                            <div className="flex items-center gap-2 min-w-0">
+                          <div key={idx} className={cn("space-y-1 text-xs px-2 py-1.5 rounded", isActive(idx) ? "bg-primary/10 border border-primary/20" : "bg-muted/30")}>
+                            <div className="flex items-center gap-1.5 min-w-0">
                               <span className="font-bold text-muted-foreground w-4 shrink-0">#{idx+1}</span>
                               <div className={cn("w-2 h-2 rounded-full shrink-0", statusDot(idx))} title={String(agg.last_status?.[idx] ?? "unknown")} />
-                              <span className="font-bold truncate">{acc ? acc.alias : `account#${c.account_id}`}</span>
+                              <span className="font-bold truncate min-w-0 flex-1">{acc ? acc.alias : `account#${c.account_id}`}</span>
                               {isActive(idx) ? <span className="ml-auto shrink-0 text-primary font-bold text-[10px] px-1.5 py-0.5 rounded bg-primary/10 border border-primary/20">活跃</span> : <button disabled={isLocked} onClick={(e) => { e.stopPropagation(); setAggregateActive(agg.id, idx).catch(()=>{}); }} className={cn("ml-auto shrink-0 text-[10px] px-1.5 py-0.5 rounded border border-border transition-colors", isLocked ? "bg-muted/30 text-muted-foreground/40 cursor-not-allowed" : "bg-muted/50 hover:bg-primary/10 hover:text-primary")}>设为活跃</button>}
                               {/* per-model 互斥锁：锁定时仅被锁模型显示「解锁」，其余禁用 */}
                               <button
