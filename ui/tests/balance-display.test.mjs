@@ -65,3 +65,18 @@ test('English cache and window labels preserve the provider detail', () => {
   assert.match(html, /Expires at \d{2}\/\d{2}/);
   assert.match(html, /原始诊断/);
 });
+
+test('subscription windows do not repeat cached summaries and missing times are explicit', () => {
+  const html = render({ provider: 'antigravity', ok: true, detail: '模型组共享额度',
+    windows: [{ label: 'Gemini Models · 5小时', remaining_percent: 80 },
+      { label: 'Claude and GPT models · 本周', remaining_percent: 0 }],
+    rows: [{ label: 'Gemini Models', value: '5小时 80%' }] });
+  assert.doesNotMatch(html, /模型组共享额度/);
+  assert.equal((html.match(/Gemini Models/g) ?? []).length, 1);
+  assert.match(html, /时间未提供/);
+  assert.equal((html.match(/grid-cols-\[5\.5rem_3\.5rem_minmax\(0,1fr\)\]/g) ?? []).length, 2);
+  const codex = render({ provider: 'chatgpt', ok: true, detail: '本周余 93%',
+    windows: [{ label: '本周', percent: 93 }], rows: [{ label: '额度余额', value: '$5' }] });
+  assert.doesNotMatch(codex, /本周余/);
+  assert.match(codex, /额度余额/);
+});

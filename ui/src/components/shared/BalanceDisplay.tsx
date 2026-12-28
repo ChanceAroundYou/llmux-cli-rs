@@ -14,7 +14,10 @@ function formatAbsMs(ms: number, english: boolean): string {
 export function BalanceDetails({ balance, language = 'zh' }: { balance: BalanceResult; language?: string }) {
   const english = language.startsWith('en');
   const groups = groupWindows(balance.windows ?? []);
-  const rows = balance.rows ?? [];
+  // Older cached responses include summaries that repeat these exact windows.
+  const rows = balance.provider === 'antigravity' && groups.length ? [] : balance.rows ?? [];
+  const detail = groups.length && (balance.provider === 'antigravity' || balance.provider === 'chatgpt')
+    ? undefined : balance.detail;
 
   return (
     <div className="space-y-2.5">
@@ -28,10 +31,10 @@ export function BalanceDetails({ balance, language = 'zh' }: { balance: BalanceR
               const pct = Math.round(remainingPercent(w));
               const timeStr = w.resets_at ? formatAbsMs(w.resets_at, english) : '';
               return (
-                <div key={`${w.label}-${wi}`} className="flex items-baseline justify-between gap-3 min-w-0">
-                  <span className="text-xs font-semibold text-foreground whitespace-nowrap">{w.phase}</span>
+                <div key={`${w.label}-${wi}`} className="grid grid-cols-[5.5rem_3.5rem_minmax(0,1fr)] items-baseline gap-x-2 min-w-0">
+                  <span className="text-xs font-semibold text-foreground break-words">{w.phase}</span>
                   <span className={cn('font-mono text-xs font-semibold tabular-nums shrink-0', w.exceeded ? 'text-muted-foreground' : 'text-success')}>{pct}%</span>
-                  <span className="text-xs text-muted-foreground font-mono shrink-0">{windowTime(timeStr, w.time_kind, language)}</span>
+                  <span className="text-xs text-muted-foreground font-mono text-right">{timeStr ? windowTime(timeStr, w.time_kind, language) : english ? 'Time unavailable' : '时间未提供'}</span>
                 </div>
               );
             })}
@@ -40,7 +43,7 @@ export function BalanceDetails({ balance, language = 'zh' }: { balance: BalanceR
       ))}
 
       {rows.length > 0 && (
-        <div className={cn((groups.length > 0 || balance.detail) && 'pt-2.5 border-t border-border/40', 'space-y-1.5')}>
+        <div className={cn((groups.length > 0 || detail) && 'pt-2.5 border-t border-border/40', 'space-y-1.5')}>
           {rows.map((row, i) => (
             <div key={`${row.label}-${i}`} className="flex items-baseline justify-between gap-3 text-xs">
               <span className="text-muted-foreground">{row.label}</span>
@@ -50,7 +53,7 @@ export function BalanceDetails({ balance, language = 'zh' }: { balance: BalanceR
         </div>
       )}
 
-      {balance.detail && <p className="text-xs leading-relaxed text-muted-foreground">{balance.detail}</p>}
+      {detail && <p className="text-xs leading-relaxed text-muted-foreground">{detail}</p>}
 
       {(balance.stale || balance.refresh_failed || balance.cached_at != null) && (
         <div className="pt-2 border-t border-border/40 text-[10px] text-muted-foreground">

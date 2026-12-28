@@ -261,7 +261,7 @@ function BalanceLine({ balance, loading, unsupported, onRefresh }: {
         const first = windowGroups[0];
         return (
           <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs min-w-0">
-            {first.group && <span>{first.group}</span>}
+            {first.group && (!open || balance!.provider !== 'antigravity') && <span>{first.group}</span>}
             {first.windows.map(w => {
               const { phase } = w;
               return (
