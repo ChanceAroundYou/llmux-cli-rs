@@ -428,7 +428,7 @@ export function RouteEditor(props: RouteEditorProps) {
           : kind === 'ordinary' ? t('models.createAlias') : t('models.aggregateAlias')}
         size="lg"
       >
-        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,18rem)] lg:items-start">
+        <div className="min-w-0">
           <form onSubmit={kind === 'ordinary' ? handleAddAlias : handleSaveAggregate} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
               <label className="text-xs font-bold text-muted-foreground uppercase">{tr('strategyColumn')}</label>
