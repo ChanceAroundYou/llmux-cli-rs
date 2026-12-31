@@ -628,7 +628,27 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
       if (c.alias_ref != null || c.aggregate_ref != null) return !!(c.aggregate_ref != null ? c.aggregate_ref : c.alias_ref);
       return c.account_id !== '' && !!c.model;
     });
-    const seededActive = stored ? Number(stored.active || 0) : null;
+    const draftIndexForStored = (index: number | null | undefined): number | null => {
+      if (!stored || index == null) return null;
+      const target = stored.candidates[index];
+      if (!target) return null;
+      if (target.via_aggregate) {
+        let occurrence = 0;
+        for (let i = 0; i < index; i++) {
+          if (stored.candidates[i].via_aggregate === target.via_aggregate
+              && (i === 0 || stored.candidates[i - 1].via_aggregate !== target.via_aggregate)) occurrence++;
+        }
+        if (index > 0 && stored.candidates[index - 1].via_aggregate === target.via_aggregate) occurrence--;
+        return draft.candidates.reduce<number[]>((indices, c, i) => {
+          if (c.aggregate_ref === target.via_aggregate) indices.push(i);
+          return indices;
+        }, [])[occurrence] ?? null;
+      }
+      const found = draft.candidates.findIndex(c => c.aggregate_ref == null &&
+        Number(c.account_id) === Number(target.account_id) && c.model === target.model);
+      return found < 0 ? null : found;
+    };
+    const seededActive = stored ? draftIndexForStored(Number(stored.active || 0)) : null;
     const startIndex = seededActive != null && nonBlankForPath.length > 0
       ? Math.max(0, Math.min(seededActive, nonBlankForPath.length - 1))
       : 0;
@@ -643,7 +663,7 @@ export function buildRoutePreview(input: RoutePreviewInput, language?: string | 
     evaluateAggregate(draft.candidates, {
       seededActive,
       lockedFlag: !!stored?.locked,
-      pending: stored?.pending_target ?? null,
+      pending: draftIndexForStored(stored?.pending_target),
       confirm: stored?.confirm_count ?? 0,
       storedMissingAlias: stored?.missing_alias_sources,
       storedMissingAggregate: stored?.missing_aggregate_sources,

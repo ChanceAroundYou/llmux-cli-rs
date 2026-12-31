@@ -128,13 +128,36 @@ test('editor draft builders preserve every stored field and existing id', () => 
     first_byte_timeout_secs: 25, via_alias: 'bound',
   });
   assert.deepEqual(aggregate.candidates[1], {
-    account_id: 2, model: 'model-2', via_aggregate: 'old-agg',
+    account_id: '', model: '', aggregate_ref: 'old-agg',
   });
 
   const empty = aggregateDraftFromRoute({ id: 30, alias: 'empty', candidates: [], upstream_api: 'default', first_byte_timeout_secs: null, adaptive_split: false, adaptive_max_spill_pct: 50 });
   assert.deepEqual(empty.candidates, [{ account_id: '', model: '' }]);
   assert.equal(empty.intervalSecs, undefined);
   assert.equal(empty.firstByteTimeoutSecs, '');
+});
+
+test('aggregate snapshots are edited as grouped references', () => {
+  const route = {
+    id: 22, alias: 'parent', candidates: [
+      { account_id: 1, model: 'one', via_aggregate: 'child' },
+      { account_id: 2, model: 'two', via_aggregate: 'child' },
+      { account_id: 1, model: 'own' },
+      { account_id: 2, model: 'two', via_aggregate: 'child' },
+    ],
+  };
+  const rows = aggregateDraftFromRoute(route).candidates;
+  assert.deepEqual(buildAggregateCandidates(rows), [
+    { aggregate: 'child' }, { account_id: 1, model: 'own' }, { aggregate: 'child' },
+  ]);
+  const stored = { ...route, active: 1, pending_target: 3, confirm_count: 1 };
+  const preview = buildRoutePreview({
+    strategy: 'fallback', alias: 'parent', ordinary: ord(), aggregate: aggregateDraftFromRoute(stored),
+    aliases, aggregateAliases: [...aggregateAliases, stored], accounts, models,
+    editingAggregateId: 22, storedRoute: { kind: 'aggregate', id: 22, alias: 'parent' },
+  }, 'en');
+  assert.equal(preview.activeIndex, 0);
+  assert.equal(preview.pendingTarget, 2);
 });
 
 test('aggregate payload builder keeps refs, provenance markers, timeouts and skips blank rows', () => {
@@ -269,9 +292,9 @@ test('aggregate preview starts its path at the stored active candidate and marks
   assert.equal(activeData.activeIndex, 1);
   assert.equal(activeData.locked, false);
   assert.equal(activeData.path[0], 'agg-one');
-  assert.equal(activeData.path[1], 'deepseek:model-2');
-  assert.deepEqual(activeData.path, ['agg-one', 'deepseek:model-2']);
-  assert.equal(activeData.summary, 'agg-one → deepseek:model-2');
+  assert.equal(activeData.path[1], '〔聚合〕old-agg');
+  assert.deepEqual(activeData.path, ['agg-one', '〔聚合〕old-agg']);
+  assert.equal(activeData.summary, 'agg-one → 〔聚合〕old-agg');
   assert.equal(lockedData.path.length, 2, 'locked route only attempts its active candidate');
   const activeRow = activeData.rows.find(r => r.key === 'candidate-1');
   assert.ok(activeRow.badges.includes('Active #2'));

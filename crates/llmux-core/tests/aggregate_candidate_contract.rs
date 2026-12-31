@@ -517,6 +517,31 @@ async fn resyncing_an_ordinary_alias_cascades_through_aggregate_references() {
 }
 
 #[tokio::test]
+async fn resync_replaces_each_contiguous_reference_once() {
+    let pool = memory_db().await;
+    let acct = insert_account(&pool, "resync-group", 1, true).await;
+    let candidate = |model: &str, via: Option<&str>| AggregateCandidate {
+        account_id: acct,
+        model: model.into(),
+        via_aggregate: via.map(str::to_string),
+        ..Default::default()
+    };
+    insert_aggregate_full(&pool, "B", &[candidate("one", None), candidate("two", None)], None, None, 0).await;
+    // 包括旧版本反复刷新留下的重复快照，以及由独立候选隔开的另一次引用。
+    insert_aggregate_full(&pool, "A", &[
+        candidate("one", Some("B")), candidate("two", Some("B")),
+        candidate("one", Some("B")), candidate("two", Some("B")),
+        candidate("own", None),
+        candidate("one", Some("B")), candidate("two", Some("B")),
+    ], None, None, 0).await;
+    for _ in 0..2 {
+        llmux_core::aggregate::resync_aggregate_candidates(&pool, "B").await.unwrap();
+        let models: Vec<_> = read_candidates(&pool, "A").await.into_iter().map(|c| c.model).collect();
+        assert_eq!(models, ["one", "two", "own", "one", "two"]);
+    }
+}
+
+#[tokio::test]
 async fn resyncing_an_aggregate_refreshes_its_referrers_without_overwriting_itself() {
     let pool = memory_db().await;
     let acct = insert_account(&pool, "p-cyc", 1, true).await;

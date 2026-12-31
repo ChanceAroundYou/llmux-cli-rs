@@ -318,6 +318,16 @@ async fn probe_round(
     let mut groups = std::collections::HashMap::new();
     let mut jobs: Vec<Vec<usize>> = Vec::new();
     for idx in evaluation_range(candidates.len()) {
+        // Nested aggregates run their own probe round and own their child status.
+        // The parent only probes concrete account/model candidates.
+        if candidates[idx].account_id == 0
+            && candidates[idx].model.is_empty()
+            && candidates[idx].via_aggregate.is_some()
+            && !candidates[idx].stale_source
+        {
+            alive.push(idx);
+            continue;
+        }
         if candidates[idx].stale_source || !retired.routable(candidates[idx].account_id, &candidates[idx].model) {
             deferred += 1;
             continue;

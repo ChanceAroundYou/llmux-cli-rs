@@ -6,6 +6,32 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+async fn aggregate_reference_would_cycle(
+    pool: &sqlx::SqlitePool,
+    parent: &str,
+    child: &str,
+) -> anyhow::Result<bool> {
+    let rows = sqlx::query_as::<_, (String, String)>("SELECT alias, candidates FROM aggregate_aliases")
+        .fetch_all(pool).await?;
+    let mut edges = std::collections::HashMap::<String, Vec<String>>::new();
+    for (name, raw) in rows {
+        let values: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+        edges.insert(name, values.iter().filter_map(|value| {
+            value.get("aggregate").and_then(Value::as_str)
+                .or_else(|| value.get("via_aggregate").and_then(Value::as_str))
+                .map(str::to_string)
+        }).collect());
+    }
+    let mut queue = std::collections::VecDeque::from([child.to_string()]);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(name) = queue.pop_front() {
+        if name == parent { return Ok(true); }
+        if !seen.insert(name.clone()) { continue; }
+        if let Some(next) = edges.get(&name) { queue.extend(next.iter().cloned()); }
+    }
+    Ok(false)
+}
+
 use llmux_core::aggregate::{parse_candidates, AggregateAliasRow, AggregateCandidate};
 
 use crate::app::AppState;
@@ -179,15 +205,13 @@ pub async fn set_aggregate_alias(
 
     // 候选三种写法：
     //   {"account_id": 5, "model": "deepseek-chat"}                手工挑的一对（原有）
-    //   {"alias": "d4"} / {"aggregate": "G"}                       引用一条别名 → 保存时完整展开
-    //                                                              （普通别名按绑定展开；聚合别名按它当前
-    //                                                              的候选列表拍平，并从它的 active 起点轮转）
+    //   {"alias": "d4"} / {"aggregate": "G"}                       引用一条别名 → 保存为独立引用槽
+    //                                                              （普通别名按绑定展开；聚合别名保留整体）
     //   {"account_id": 5, "model": "…", "via_alias"|"via_aggregate": "…"}
     //                                                              编辑器把已展开的候选原样送回来（保留来源）
     // `alias` 是「引用一条别名」的旧写法，名字同时属于两种别名时按**普通别名**展开
     // （全仓一致的口径：普通别名优先于同名聚合）；要对同名聚合下手就用显式的 `aggregate`。
-    // 展开只发生在保存这一侧：库里存的永远是具体 (账户, 模型)，索引语义
-    // （active_idx / locked / 3-confirm）完全不用动。
+    // 聚合引用保留成单个候选槽；普通别名仍在保存时按当前账户绑定展开。
     let mut parsed: Vec<AggregateCandidate> = Vec::new();
     let mut account_ids: Vec<i64> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -209,7 +233,7 @@ pub async fn set_aggregate_alias(
         // 显式引用聚合别名。
         let aggregate_ref = match aggregate_ref {
             Some(name) => Some(name),
-            // 旧写法的 `alias` 恰好是一条**聚合**别名名（且没有同名普通别名）→ 按聚合展开。
+            // 旧写法的 `alias` 恰好是一条**聚合**别名名（且没有同名普通别名）→ 按整体引用保存。
             None => match alias_ref.as_deref() {
                 Some(name)
                     if !llmux_core::aggregate::is_ordinary_alias(&state.pool, name).await
@@ -231,8 +255,17 @@ pub async fn set_aggregate_alias(
                     StatusCode::BAD_REQUEST,
                 );
             }
-            // 拍平成它当前的候选（顺序从它的 active 起点开始），来源统一记成那条聚合 ——
-            // 删掉被引用的聚合后，运行时会跳过这批候选。
+            match aggregate_reference_would_cycle(&state.pool, &alias, &aggregate_ref).await {
+                Ok(true) => return crate::error::simple_error(
+                    format!("Invalid alias candidate: reference '{aggregate_ref}' would create an aggregate cycle"),
+                    StatusCode::BAD_REQUEST,
+                ),
+                Err(error) => return crate::error::simple_error(
+                    format!("Failed to validate aggregate reference: {error}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ),
+                Ok(false) => {}
+            }
             let expanded = match llmux_core::aggregate::expand_aggregate_candidate(&state.pool, &aggregate_ref).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -242,11 +275,8 @@ pub async fn set_aggregate_alias(
                     )
                 }
             };
-            notes.push(format!(
-                "aggregate alias '{aggregate_ref}' expanded to {} candidate(s) from its current active position",
-                expanded.len()
-            ));
-            account_ids.extend(expanded.iter().map(|c| c.account_id));
+            notes.push(format!("aggregate alias '{aggregate_ref}' stored as one reference slot"));
+            account_ids.extend(expanded.iter().filter(|c| c.account_id > 0).map(|c| c.account_id));
             parsed.extend(expanded);
             continue;
         }
@@ -414,7 +444,7 @@ pub async fn set_aggregate_alias(
     let Ok(targets) = super::RetiredTargets::load(&state.pool).await else {
         return crate::error::simple_error("Cannot check account categories", StatusCode::INTERNAL_SERVER_ERROR);
     };
-    if parsed.iter().any(|c| targets.contains(c.account_id, &c.model)) {
+    if parsed.iter().any(|c| c.account_id > 0 && targets.contains(c.account_id, &c.model)) {
         return crate::error::simple_error("This account or model is retired", StatusCode::BAD_REQUEST);
     }
 

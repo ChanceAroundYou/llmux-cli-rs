@@ -149,15 +149,24 @@ export function ordinaryDraftFromRoute(route: ModelAlias): OrdinaryDraft {
 }
 
 export function aggregateDraftFromRoute(agg: AggregateAlias): AggregateDraft {
-  const candidates = (agg.candidates || []).map((c: any) => ({
-    account_id: c.account_id ?? '',
-    model: c.model ?? '',
-    ...(c.alias_ref != null ? { alias_ref: c.alias_ref } : {}),
-    ...(c.aggregate_ref != null ? { aggregate_ref: c.aggregate_ref } : {}),
-    ...(c.via_alias ? { via_alias: c.via_alias } : {}),
-    ...(c.via_aggregate ? { via_aggregate: c.via_aggregate } : {}),
-    ...(c.first_byte_timeout_secs != null ? { first_byte_timeout_secs: c.first_byte_timeout_secs } : {}),
-  }));
+  const candidates: AggregateCandidateDraft[] = [];
+  for (const c of agg.candidates || []) {
+    // Older records contain one snapshot row per child candidate. Show each
+    // contiguous snapshot as a single reference so it can only be moved or
+    // removed as a group in this editor.
+    if (c.via_aggregate) {
+      if (candidates.at(-1)?.aggregate_ref !== c.via_aggregate) {
+        candidates.push({ account_id: '', model: '', aggregate_ref: c.via_aggregate });
+      }
+      continue;
+    }
+    candidates.push({
+      account_id: c.account_id ?? '',
+      model: c.model ?? '',
+      ...(c.via_alias ? { via_alias: c.via_alias } : {}),
+      ...(c.first_byte_timeout_secs != null ? { first_byte_timeout_secs: c.first_byte_timeout_secs } : {}),
+    });
+  }
   return {
     id: agg.id ?? null,
     alias: agg.alias,

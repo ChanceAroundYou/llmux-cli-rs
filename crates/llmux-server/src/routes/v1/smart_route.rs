@@ -244,6 +244,9 @@ async fn ensure_nodes_seeded(
 ) {
     let mut seen = HashSet::new();
     for candidate in candidates {
+        if candidate.account_id == 0 && candidate.model.is_empty() && candidate.via_aggregate.is_some() {
+            continue;
+        }
         if !seen.insert((candidate.account_id, candidate.model.clone())) {
             continue;
         }

@@ -688,6 +688,7 @@ export default function Models() {
                     </div>
                     <div className="space-y-1">
                       {agg.candidates.map((c: any, idx: number) => {
+                        const childAgg = c.via_aggregate ? aggregateAliases.find(a => a.alias === c.via_aggregate) : undefined;
                         const acc = accountById.get(Number(c.account_id));
                         const lockedHere = !!(agg as any).locked && agg.active === idx;
                         // 引用来源已被删除：运行时这一候选会被跳过、且不记失败。
@@ -699,18 +700,37 @@ export default function Models() {
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="font-bold text-muted-foreground w-4 shrink-0">#{idx+1}</span>
                               <div className={cn("w-2 h-2 rounded-full shrink-0", statusDot(idx))} title={String(agg.last_status?.[idx] ?? "unknown")} />
-                              <span className="font-bold truncate min-w-0 flex-1">{acc ? acc.alias : `account#${c.account_id}`}</span>
+                              <span className="font-bold truncate min-w-0 flex-1">{c.via_aggregate ? `〔聚合〕${childAgg?.alias ?? `${c.via_aggregate}（已删除）`}` : acc ? acc.alias : `account#${c.account_id}`}</span>
                               {isActive(idx) ? <span className="ml-auto shrink-0 text-primary font-bold text-[10px] px-1.5 py-0.5 rounded bg-primary/10 border border-primary/20">活跃</span> : <button disabled={isLocked} onClick={(e) => { e.stopPropagation(); setAggregateActive(agg.id, idx).catch(()=>{}); }} className={cn("ml-auto shrink-0 text-[10px] px-1.5 py-0.5 rounded border border-border transition-colors", isLocked ? "bg-muted/30 text-muted-foreground/40 cursor-not-allowed" : "bg-muted/50 hover:bg-primary/10 hover:text-primary")}>设为活跃</button>}
                               {/* per-model 互斥锁：锁定时仅被锁模型显示「解锁」，其余禁用 */}
-                              <button
+                              {childAgg ? (() => {
+                                const childLocked = !!childAgg.locked;
+                                return <>
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); setAggregateLock(childAgg.id, !childLocked, childAgg.active).catch(()=>{}); }}
+                                    title={`在聚合 ${childAgg.alias} 中${childLocked ? '解锁' : '锁定'}`}
+                                    className={cn("ml-1 shrink-0 text-[10px] px-1.5 py-0.5 rounded border transition-colors", childLocked ? "bg-primary/10 text-primary border-primary/20" : "bg-muted/50 border-border hover:bg-primary/10 hover:text-primary")}
+                                  >{childLocked ? `B已锁定 #${childAgg.active + 1}` : "锁定 B"}</button>
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); setEditor({ kind: 'aggregate', editingId: childAgg.id, route: childAgg }); }}
+                                    className="shrink-0 text-[10px] px-1.5 py-0.5 rounded border border-violet-500/40 text-violet-600 hover:bg-violet-500/10"
+                                  >编辑 B</button>
+                                  <button
+                                    disabled={isLocked && !lockedHere}
+                                    onClick={(e) => { e.stopPropagation(); if (lockedHere) setAggregateLock(agg.id, false).catch(()=>{}); else setAggregateLock(agg.id, true, idx).catch(()=>{}); }}
+                                    title={lockedHere ? "解锁 A 的引用槽" : "锁定 A 到此引用槽"}
+                                    className={cn("shrink-0 text-[10px] px-1.5 py-0.5 rounded border transition-colors", lockedHere ? "bg-primary/10 text-primary border-primary/20" : isLocked ? "bg-muted/30 text-muted-foreground/40 cursor-not-allowed border-border" : "bg-muted/50 border-border hover:bg-primary/10 hover:text-primary")}
+                                  >{lockedHere ? "解锁 A" : "锁定 A"}</button>
+                                </>;
+                              })() : <button
                                 disabled={isLocked && !lockedHere}
                                 onClick={(e) => { e.stopPropagation(); if (lockedHere) { setAggregateLock(agg.id, false).catch(()=>{}); } else { setAggregateLock(agg.id, true, idx).catch(()=>{}); } }}
                                 title={lockedHere ? "解锁" : "锁定到此模型"}
                                 className={cn("ml-1 shrink-0 text-[10px] px-1.5 py-0.5 rounded border transition-colors", lockedHere ? "bg-primary/10 text-primary border-primary/20" : isLocked ? "bg-muted/30 text-muted-foreground/40 cursor-not-allowed border-border" : "bg-muted/50 border-border hover:bg-primary/10 hover:text-primary")}
-                              >{lockedHere ? "解锁" : "锁定"}</button>
+                              >{lockedHere ? "解锁" : "锁定"}</button>}
                             </div>
                             <div className="pl-6 flex items-center gap-1.5 min-w-0">
-                              <span className="truncate text-muted-foreground">{c.model}</span>
+                              <span className="truncate text-muted-foreground">{childAgg ? `活跃 #${childAgg.active + 1} · ${childAgg.candidates.length} 个内部候选${childAgg.locked ? ' · 已锁定' : ''}` : c.via_aggregate ? '该引用已失效' : c.model}</span>
                               {c.via_alias && (
                                 <span
                                   title={staleVia ? `来源别名 ${c.via_alias} 已删除 —— 这个候选会在运行时被跳过，不计入失败` : `由普通别名 ${c.via_alias} 展开而来`}

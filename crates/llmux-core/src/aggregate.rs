@@ -17,11 +17,8 @@ pub struct AggregateCandidate {
     /// `None` = 手工挑的 (账户, 模型) 对，与旧数据完全一致。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_alias: Option<String>,
-    /// 这一候选是从哪个**聚合别名**展开来的（`expand_aggregate_candidate` 写的）。
-    ///
-    /// 与 `via_alias` 互斥：展开时来源聚合的候选会整体拍平进来，来源标记统一
-    /// 记成那条聚合 —— 否则「删掉被引用的聚合，引用方还在照常打它的候选」
-    /// 会变成一条查不动的静默行为。来源聚合被删后运行时按 `stale_source` 跳过。
+    /// 这一候选引用的聚合别名。聚合引用用 `account_id=0, model=""` 作为标记，
+    /// 请求转发时递归进入目标聚合自己的调度器。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_aggregate: Option<String>,
     /// 转发自来源别名的配置。
@@ -76,6 +73,12 @@ pub fn parse_candidates(raw: &str) -> anyhow::Result<Vec<AggregateCandidate>> {
         anyhow::bail!("candidates must not be empty");
     }
     for c in &v {
+        if c.via_aggregate.is_some() && c.account_id == 0 && c.model.is_empty() {
+            if c.via_aggregate.as_deref().unwrap_or_default().trim().is_empty() {
+                anyhow::bail!("aggregate reference name must not be empty");
+            }
+            continue;
+        }
         if c.account_id <= 0 {
             anyhow::bail!("invalid account_id {}", c.account_id);
         }
@@ -292,23 +295,8 @@ pub async fn expand_alias_candidate(
     Ok((candidates, dropped))
 }
 
-/// 把一个**聚合别名**拍平成候选列表：引用它当前的候选、顺序，以及它自己的
-/// `upstream_api` / 首字节超时。
-///
-/// 与普通别名引用同一套「保存时展开」的口径（库里存的永远是具体 (账户, 模型)），
-/// 所以运行时的候选循环、探活、`active_idx` / `locked` / 3-confirm 全都不用动。
-///
-/// 三个约定：
-///   - **顺序从被引用聚合的 active 起点开始轮转** —— 用户引用它是想要「它现在先打谁」，
-///     不是想要它很久以前的第 0 条。
-///   - **聚合级 `upstream_api` 落到每个候选上**（`default` 不覆盖）：被引用聚合强制
-///     `responses` 时，引用方按自己的协议发就是错的；写进候选后，引用方保存时的
-///     「候选强制 X、本聚合强制 Y」冲突检查会当场 400，而不是线上静默跳过。
-///   - 聚合级 `first_byte_timeout_secs` 只补候选没写的那些（候选自带的优先）。
-///
-/// **保存侧**不递归：拍平后存的是具体候选，A→G→H 在保存 A 时只展开 G 当前存的那一份，
-/// 不会再沿 H 展开。沿链的跟动由 [`resync_aggregate_candidates`] 负责（G 变了会触发
-/// 引用 G 的 A 重展开，见那里的级联）。
+/// 将聚合别名保留为一个候选引用。其候选和调度状态只由目标聚合自身管理。
+/// 引用以 `account_id=0, model="", via_aggregate=<name>` 存储，避免复制候选快照。
 pub async fn expand_aggregate_candidate(
     pool: &SqlitePool,
     alias: &str,
@@ -324,21 +312,12 @@ pub async fn expand_aggregate_candidate(
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| anyhow::anyhow!("'{name}' is not an aggregate alias"))?;
-    // `parse_candidates` 已经拒绝空列表（「candidates must not be empty」），
-    // 所以下面的 `% candidates.len()` 不可能除以 0。
-    let mut candidates = parse_candidates(&row.candidates)?;
-    let active = row.active_idx.unwrap_or(0).max(0) as usize % candidates.len();
-    candidates.rotate_left(active);
-    let agg_timeout = row
-        .first_byte_timeout_secs
-        .and_then(|v| u64::try_from(v).ok());
-    for c in &mut candidates {
-        c.via_aggregate = Some(name.to_string());
-        if c.first_byte_timeout_secs.is_none() {
-            c.first_byte_timeout_secs = agg_timeout;
-        }
-    }
-    Ok(candidates)
+    Ok(vec![AggregateCandidate {
+        account_id: 0,
+        model: String::new(),
+        via_aggregate: Some(row.alias),
+        ..Default::default()
+    }])
 }
 
 /// 保存聚合别名时保住「哪一格是 active、锁着没锁」的同一套判据（按候选身份
@@ -359,11 +338,10 @@ pub fn preserve_active_state(
     let locked = old_locked.unwrap_or(0) == 1;
     let old_list = parse_candidates(old_candidates_json).unwrap_or_default();
     let pinned = old_list.get(old_active_idx.unwrap_or(0).max(0) as usize);
-    let moved = pinned.and_then(|old| {
-        new_candidates.iter().position(|c| {
-            c.account_id == old.account_id && c.model == old.model
-        })
-    });
+    let moved = pinned.and_then(|old| new_candidates.iter().position(|c| match old.via_aggregate.as_deref() {
+        Some(name) => c.via_aggregate.as_deref() == Some(name),
+        None => c.account_id == old.account_id && c.model == old.model,
+    }));
     match moved {
         Some(idx) => (idx as i64, i64::from(locked)),
         None => (0, 0),
@@ -1165,12 +1143,31 @@ pub async fn resolve_aggregate(
     model_name: &str,
     router: &AggregateRouter,
 ) -> anyhow::Result<Option<AggregateResolution>> {
+    resolve_aggregate_inner(pool, model_name, router, false).await
+}
+
+/// Resolve an explicitly referenced aggregate, even when an ordinary alias has
+/// the same name. Top-level model lookup keeps ordinary-alias precedence.
+pub async fn resolve_aggregate_reference(
+    pool: &SqlitePool,
+    model_name: &str,
+    router: &AggregateRouter,
+) -> anyhow::Result<Option<AggregateResolution>> {
+    resolve_aggregate_inner(pool, model_name, router, true).await
+}
+
+async fn resolve_aggregate_inner(
+    pool: &SqlitePool,
+    model_name: &str,
+    router: &AggregateRouter,
+    explicit_aggregate: bool,
+) -> anyhow::Result<Option<AggregateResolution>> {
     let m = crate::dispatcher::sanitize_model_name(model_name);
     if m.is_empty() {
         return Ok(None);
     }
     // Ordinary alias takes precedence
-    if crate::dispatcher::find_alias(pool, &m).await?.is_some() {
+    if !explicit_aggregate && crate::dispatcher::find_alias(pool, &m).await?.is_some() {
         return Ok(None);
     }
     // 聚合别名同样可能带着 `/v1/models` 广告的 `claude-` 前缀进来（见

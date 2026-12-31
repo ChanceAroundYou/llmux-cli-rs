@@ -47,6 +47,21 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     raw_ingress_body: Option<Bytes>,
     agg: llmux_core::aggregate::AggregateResolution,
 ) -> Response {
+    dispatch_aggregate_inner(ingress, state, _auth, uri, headers, body, raw_ingress_body, agg, 0).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_aggregate_inner(
+    ingress: Protocol,
+    state: AppState,
+    _auth: AuthContext,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Value,
+    raw_ingress_body: Option<Bytes>,
+    agg: llmux_core::aggregate::AggregateResolution,
+    depth: usize,
+) -> Response {
     let normalized_uri = crate::app::normalize_gateway_uri(&uri);
     let is_anthropic = ingress == Protocol::Messages;
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -61,6 +76,11 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let active = agg.active.min(len.saturating_sub(1));
+    if depth > 32 {
+        return middleware::send_error("Aggregate reference depth exceeded", "server_error", StatusCode::BAD_GATEWAY, is_anthropic);
+    }
+    let adaptive_enabled = agg.adaptive_split
+        && agg.candidates.iter().all(|c| c.account_id > 0 || c.via_aggregate.is_none());
     let mut attempts = Attempts::new();
     let start = Instant::now();
     // 同 dispatch_with_conversion：prompt 估算只在 Messages ingress 且账户被
@@ -99,7 +119,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         return middleware::send_error("Ambiguous previous_response_id binding", "invalid_request_error", StatusCode::BAD_REQUEST, is_anthropic);
     }
     let analysis = crate::routes::v1::smart_route::analyze_for_ingress(ingress, &headers, &body);
-    let strategy = if agg.adaptive_split {
+    let strategy = if adaptive_enabled {
         llmux_core::smart_route::RouteStrategy::Adaptive
     } else {
         llmux_core::smart_route::RouteStrategy::Fallback
@@ -127,7 +147,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
         &body,
         !custom_tools.custom_names.is_empty(),
         streaming,
-        agg.adaptive_split,
+        adaptive_enabled,
         analysis,
         crate::routes::v1::smart_route::now_ms(),
     )
@@ -137,7 +157,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     let live_adaptive = smart_mode == llmux_core::smart_route::SmartRouteMode::Live;
     let active_cand = &agg.candidates[active];
     let mut unconsumed_trial = smart_plan.trial;
-    if agg.adaptive_split {
+    if adaptive_enabled {
         tracing::debug!(
             "🧠 [agg:{}] mode={:?} order={:?} planned={:?} reason={}",
             alias,
@@ -151,6 +171,61 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
     'candidate: for (pos, &i) in order.iter().enumerate() {
         visited = pos + 1;
         let cand = &agg.candidates[i];
+        // One aggregate reference occupies one slot in the parent. The child
+        // owns its active index, lock, adaptive state, and internal fallback loop.
+        if cand.account_id == 0 && cand.model.is_empty() && cand.via_aggregate.is_some() {
+            let child_name = cand.via_aggregate.as_deref().unwrap_or_default();
+            let child_resolution = llmux_core::aggregate::resolve_aggregate_reference(
+                &state.pool,
+                child_name,
+                &llmux_core::aggregate::AggregateRouter::default(),
+            ).await;
+            match child_resolution {
+                Ok(Some(mut child)) => {
+                    {
+                        let router = state.aggregate_router.lock().unwrap();
+                        if router.entries.contains_key(child_name) {
+                            child.active = router.get_active(child_name).min(child.candidates.len().saturating_sub(1));
+                        }
+                        child.locked = child.locked || router.is_locked(child_name);
+                    }
+                    let response = Box::pin(dispatch_aggregate_inner(
+                        ingress,
+                        state.clone(),
+                        _auth.clone(),
+                        uri.clone(),
+                        headers.clone(),
+                        body.clone(),
+                        raw_ingress_body.clone(),
+                        child,
+                        depth + 1,
+                    ))
+                    .await;
+                    if response.status().is_success() {
+                        state.aggregate_router.lock().unwrap().note_candidate_success(&alias, i, len);
+                        let switched = state.aggregate_router.lock().unwrap()
+                            .record_request_outcome(&alias, i, len, Instant::now(), anchor_attempted);
+                        if switched { llmux_core::aggregate::persist_active(&state.pool, &alias, i).await; }
+                        return response;
+                    }
+                    last_status = Some(response.status().as_u16());
+                    last_error = Some(format!("Nested aggregate '{child_name}' returned HTTP {}", response.status()));
+                    state.aggregate_router.lock().unwrap().note_candidate_failure(&alias, i, len);
+                    failed_candidates += 1;
+                    continue 'candidate;
+                }
+                Ok(None) => {
+                    last_error = Some(format!("Referenced aggregate '{child_name}' no longer exists"));
+                    stale_skips += 1;
+                    continue 'candidate;
+                }
+                Err(error) => {
+                    last_error = Some(format!("Failed to resolve aggregate '{child_name}': {error}"));
+                    unavailable_skips += 1;
+                    continue 'candidate;
+                }
+            }
+        }
         // 来源普通别名已被删除 → 配置失效，跳过且不计失败（见 helpers::stale_candidate_reason）。
         if let Some(reason) = crate::routes::v1::helpers::stale_candidate_reason(cand) {
             tracing::debug!("🚫  [agg:{}] 跳过 {} | 账户 {}：{reason}", alias, cand.model, cand.account_id);
@@ -233,7 +308,7 @@ pub(crate) async fn dispatch_aggregate_with_conversion(
             last_attempt = Some(i);
             note_protocol_attempt(ingress, target, &candidate.model, observed_at);
             if i == active { anchor_attempted = true; }
-            let adaptive_enabled = agg.adaptive_split && !agg.locked;
+            let adaptive_enabled = adaptive_enabled && !agg.locked;
             let gate_now = Instant::now();
             let cached_est = if adaptive_enabled {
                 analysis
