@@ -406,7 +406,7 @@ async fn read_candidates(pool: &sqlx::SqlitePool, alias: &str) -> Vec<AggregateC
 }
 
 #[tokio::test]
-async fn expanding_an_aggregate_starts_at_its_active_candidate_and_stamps_provenance() {
+async fn aggregate_reference_is_stored_as_one_named_slot() {
     let pool = memory_db().await;
     let first = insert_account(&pool, "p-agg", 3, true).await;
     let second = insert_account(&pool, "p-agg", 2, true).await;
@@ -428,17 +428,14 @@ async fn expanding_an_aggregate_starts_at_its_active_candidate_and_stamps_proven
     let expanded = llmux_core::aggregate::expand_aggregate_candidate(&pool, "src")
         .await
         .expect("expand referenced aggregate");
-    // 顺序从被引用聚合的 active 起点轮转：用户引用它是想要「它现在先打谁」。
-    let models: Vec<&str> = expanded.iter().map(|c| c.model.as_str()).collect();
-    assert_eq!(models, vec!["m3", "m1", "m2"]);
-    // 来源记成那条聚合；里面原本来自普通别名的 via_alias 原样保留（删掉那条普通别名时
-    // 这批候选同样要在运行时被判成配置失效）。
-    assert!(expanded.iter().all(|c| c.via_aggregate.as_deref() == Some("src")));
-    assert_eq!(expanded[2].via_alias.as_deref(), Some("d4"));
+    assert_eq!(expanded.len(), 1);
+    assert_eq!(expanded[0].account_id, 0);
+    assert!(expanded[0].model.is_empty());
+    assert_eq!(expanded[0].via_aggregate.as_deref(), Some("src"));
 }
 
 #[tokio::test]
-async fn expanding_an_aggregate_propagates_its_forced_protocol_and_only_fills_missing_timeouts() {
+async fn aggregate_reference_does_not_copy_child_protocol_or_timeout_state() {
     let pool = memory_db().await;
     let a = insert_account(&pool, "p-agg-proto", 1, true).await;
     let b = insert_account(&pool, "p-agg-proto", 1, true).await;
@@ -459,11 +456,9 @@ async fn expanding_an_aggregate_propagates_its_forced_protocol_and_only_fills_mi
     let expanded = llmux_core::aggregate::expand_aggregate_candidate(&pool, "forced")
         .await
         .expect("expand");
-    // 协议被强制成 responses 时必须落到候选上：否则引用方按自己的协议发，
-    // 保存侧的「候选强制 X、本聚合强制 Y」检查也就拦不住。
-    assert!(expanded.iter().all(|c| c.upstream_api.as_deref() == Some("default")));
-    assert_eq!(expanded[0].first_byte_timeout_secs, Some(120));
-    assert_eq!(expanded[1].first_byte_timeout_secs, Some(45));
+    assert_eq!(expanded.len(), 1);
+    assert_eq!(expanded[0].via_aggregate.as_deref(), Some("forced"));
+    assert_eq!(expanded[0].first_byte_timeout_secs, None);
 }
 
 #[tokio::test]
@@ -492,7 +487,7 @@ async fn resyncing_an_ordinary_alias_cascades_through_aggregate_references() {
     )
     .await;
 
-    // 改 d4 的绑定。只刷 G 是不够的：A 里存的是 G 当时那份快照。
+    // 改 d4 的绑定。G 更新自己的绑定，A 仍保留对 G 的整体引用。
     sqlx::query("UPDATE model_aliases SET target_model = 'm-new', account_ids = ? WHERE alias = 'd4'")
         .bind(serde_json::to_string(&vec![new_acct]).expect("encode"))
         .execute(&pool)
@@ -510,9 +505,8 @@ async fn resyncing_an_ordinary_alias_cascades_through_aggregate_references() {
     assert_eq!(g[0].account_id, new_acct);
     assert_eq!(g[0].model, "m-new");
     let a = read_candidates(&pool, "A").await;
-    assert_eq!(a[0].account_id, new_acct);
-    assert_eq!(a[0].model, "m-new");
-    // A 的来源标记仍是被引用的那条聚合（不是被 G 的 via_alias 顶掉）。
+    assert_eq!(a[0].account_id, 0);
+    assert!(a[0].model.is_empty());
     assert_eq!(a[0].via_aggregate.as_deref(), Some("G"));
 }
 
@@ -537,7 +531,7 @@ async fn resync_replaces_each_contiguous_reference_once() {
     for _ in 0..2 {
         llmux_core::aggregate::resync_aggregate_candidates(&pool, "B").await.unwrap();
         let models: Vec<_> = read_candidates(&pool, "A").await.into_iter().map(|c| c.model).collect();
-        assert_eq!(models, ["one", "two", "own", "one", "two"]);
+        assert_eq!(models, ["", "own", ""]);
     }
 }
 
@@ -545,8 +539,7 @@ async fn resync_replaces_each_contiguous_reference_once() {
 async fn resyncing_an_aggregate_refreshes_its_referrers_without_overwriting_itself() {
     let pool = memory_db().await;
     let acct = insert_account(&pool, "p-cyc", 1, true).await;
-    // A ↔ B 互相引用：保存侧每次都能展开对方当前的快照（因此是合法配置），
-    // 但跟动时必须停下来 —— 否则两圈之后 B 的旧快照会把 A 刚保存的内容盖回去。
+    // 旧数据可能包含环；重展开仍需终止且保留引用名。
     insert_aggregate_full(
         &pool,
         "A",
@@ -573,9 +566,9 @@ async fn resyncing_an_aggregate_refreshes_its_referrers_without_overwriting_itse
     assert_eq!(touched, vec!["B".to_string()]);
     let a = read_candidates(&pool, "A").await;
     assert_eq!(a[0].model, "from-A");
-    // B 的候选换成 A 当前的快照，来源记作 A。
+    assert_eq!(a[0].via_aggregate.as_deref(), Some("B"));
     let b = read_candidates(&pool, "B").await;
-    assert_eq!(b[0].model, "from-A");
+    assert!(b[0].model.is_empty());
     assert_eq!(b[0].via_aggregate.as_deref(), Some("A"));
 }
 

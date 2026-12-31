@@ -275,13 +275,12 @@ async fn an_aggregate_can_forward_an_ordinary_alias_end_to_end() {
     assert!(raw.contains("A-fast"), "应落在 mock 上：{raw}");
 }
 
-// --- 2. 引用聚合别名（拍平一层）-----------------------------------------------
+// --- 2. 引用聚合别名（整体引用）------------------------------------------------
 
-/// `{"aggregate":"agg-inner"}`（以及旧写法 `{"alias":"agg-inner"}`）在保存时把
-/// 被引用聚合**当前的候选列表**拍平进来，并给每个候选盖上 `via_aggregate` 来源戳。
+/// `{"aggregate":"agg-inner"}`（以及旧写法 `{"alias":"agg-inner"}`）只保存一个
+/// 对 agg-inner 的引用槽；请求时由 agg-inner 自己选择内部候选。
 ///
-/// 反证：如果保存只存名字、运行时把名字当模型发，最后那条请求会落到
-/// `/fast/chat/completions` 之外的路径（mock 不存在 → 502），而不是回 A-fast。
+/// 请求仍由被引用聚合的调度器路由到其内部账户和模型。
 #[tokio::test]
 async fn an_aggregate_candidate_may_reference_another_aggregate_alias() {
     let base = spawn_mock().await;
@@ -309,23 +308,23 @@ async fn an_aggregate_candidate_may_reference_another_aggregate_alias() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "引用聚合别名必须允许：{body:?}");
-    assert_eq!(body["candidates"].as_i64(), Some(1), "应拍平成 1 个候选：{body:?}");
+    assert_eq!(body["candidates"].as_i64(), Some(1), "引用应占一个候选槽：{body:?}");
     assert!(
         body["notes"].as_array().map(|n| n.iter().any(|x| x.as_str().unwrap_or_default().contains("aggregate alias 'agg-inner'"))).unwrap_or(false),
-        "保存回执要说清「拍平了几条」：{body:?}"
+        "保存回执要说明保存了整体引用：{body:?}"
     );
 
     let row = aggregate_row(&app, &cookie, "agg-outer").await;
     let cand = &row["candidates"].as_array().unwrap()[0];
-    assert_eq!(cand["account_id"], json!(acct), "{row:?}");
-    assert_eq!(cand["model"], json!("m-in"), "{row:?}");
+    assert_eq!(cand["account_id"], json!(0), "{row:?}");
+    assert_eq!(cand["model"], json!(""), "{row:?}");
     assert_eq!(
         cand["via_aggregate"],
         json!("agg-inner"),
         "候选丢了聚合来源戳（删掉被引用聚合时就查不出失效来源了）：{row:?}"
     );
 
-    // 旧写法 `{"alias": ...}` 指向聚合名时也按聚合展开（向后兼容）。
+    // 旧写法 `{"alias": ...}` 指向聚合名时也保存整体引用（向后兼容）。
     let (st, body) = api_post(
         &app,
         &cookie,
@@ -337,9 +336,9 @@ async fn an_aggregate_candidate_may_reference_another_aggregate_alias() {
     let legacy = aggregate_row(&app, &cookie, "agg-outer-legacy").await;
     assert_eq!(legacy["candidates"][0]["via_aggregate"], json!("agg-inner"));
 
-    // 运行时真的走被拍平进来的候选
+    // 运行时递归进入被引用聚合自己的调度器
     let (st, raw) = v1_post(&app, "sk-level", "/v1/chat/completions", chat_request("agg-outer")).await;
-    assert_eq!(st, StatusCode::OK, "运行时没走到拍平的候选：{raw}");
+    assert_eq!(st, StatusCode::OK, "运行时没走到被引用聚合：{raw}");
     assert!(raw.contains("A-fast"), "{raw}");
 
     // 自引用：同名冲突那一步会把旧行删掉，候选来源当场死掉 —— 当场 400
@@ -385,10 +384,10 @@ async fn an_aggregate_candidate_may_reference_another_aggregate_alias() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body:?}");
 }
 
-/// 被引用的聚合被删：候选保留但运行时按「配置失效」跳过（回 502、点名聚合来源、
+/// 被引用的聚合被删：引用槽保留但运行时按「配置失效」跳过（回 502、点名聚合来源、
 /// 不记候选失败）。删掉候选会让「只剩这一条」的聚合变成非法空列表。
 #[tokio::test]
-async fn deleting_the_referenced_aggregate_skips_the_flattened_candidates() {
+async fn deleting_the_referenced_aggregate_skips_its_reference_slot() {
     let base = spawn_mock().await;
     let state = llmux_server::test_state().await;
     let app = llmux_server::app(state.clone());
@@ -461,9 +460,9 @@ async fn deleting_the_referenced_aggregate_skips_the_flattened_candidates() {
     drop(router);
 }
 
-/// 被引用的聚合改了候选 → 引用它的聚合同步刷新（复用普通别名那条重展开链路）。
+/// 被引用聚合修改内部候选时，引用方仍保存单个整体引用槽。
 #[tokio::test]
-async fn saving_the_referenced_aggregate_re_expands_its_referrers() {
+async fn saving_the_referenced_aggregate_preserves_its_referrers_as_one_slot() {
     let base = spawn_mock().await;
     let state = llmux_server::test_state().await;
     let app = llmux_server::app(state.clone());
@@ -498,8 +497,8 @@ async fn saving_the_referenced_aggregate_re_expands_its_referrers() {
     let row = aggregate_row(&app, &cookie, "agg-user2").await;
     assert_eq!(
         row["candidates"][0]["model"],
-        json!("m-new"),
-        "被引用聚合改了候选，引用方还是旧快照：{row:?}"
+        json!(""),
+        "引用方不应复制被引用聚合的内部候选：{row:?}"
     );
     assert_eq!(row["candidates"][0]["via_aggregate"], json!("agg-src2"));
 }

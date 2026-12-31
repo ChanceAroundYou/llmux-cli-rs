@@ -215,7 +215,7 @@ async fn dispatch_aggregate_inner(
                     continue 'candidate;
                 }
                 Ok(None) => {
-                    last_error = Some(format!("Referenced aggregate '{child_name}' no longer exists"));
+                    last_error = Some(format!("Referenced aggregate alias '{child_name}' no longer exists"));
                     stale_skips += 1;
                     continue 'candidate;
                 }

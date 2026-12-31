@@ -490,10 +490,15 @@ async fn resync_references(
                 }
             };
         let mut refreshed: Vec<AggregateCandidate> = Vec::with_capacity(stored.len());
+        let mut in_source_group = false;
         for stored_cand in &stored {
             if source.matches(stored_cand) {
-                refreshed.extend(expanded.clone());
+                if !in_source_group {
+                    refreshed.extend(expanded.clone());
+                    in_source_group = true;
+                }
             } else {
+                in_source_group = false;
                 refreshed.push(stored_cand.clone());
             }
         }
