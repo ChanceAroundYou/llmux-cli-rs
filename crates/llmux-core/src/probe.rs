@@ -217,6 +217,32 @@ fn body_reports_failure(body: &str) -> Option<String> {
     crate::proxy::upstream_failure(&v)
 }
 
+// Codex requires streaming even for probes. Only a complete terminal event
+// establishes success; a truncated stream or an error event must stay red.
+fn responses_stream_result(body: &str) -> Option<Result<serde_json::Value, String>> {
+    let mut buffer = body.as_bytes().to_vec();
+    let events = crate::proxy::anthropic_openai::parse_sse_chunks(&mut buffer, 0);
+    let mut terminal = None;
+    for event in events {
+        let Some(data) = crate::proxy::anthropic_openai::sse_data_payload(&event) else { continue };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+        let kind = value.get("type").and_then(|v| v.as_str()).or_else(|| {
+            event.lines().find_map(|line| line.strip_prefix("event:").map(str::trim))
+        });
+        let response = value.get("response").unwrap_or(&value);
+        if matches!(kind, Some("response.failed" | "response.error" | "error")) {
+            return Some(Err(crate::proxy::upstream_failure(response)
+                .or_else(|| crate::proxy::upstream_failure(&value))
+                .unwrap_or_else(|| "upstream stream failed".into())));
+        }
+        if matches!(kind, Some("response.completed" | "response.done" | "response.incomplete")) {
+            if let Some(error) = crate::proxy::upstream_failure(response) { return Some(Err(error)); }
+            terminal = Some(response.clone());
+        }
+    }
+    terminal.map(Ok)
+}
+
 async fn send_probe(
     client: &reqwest::Client,
     account: &Account,
@@ -261,8 +287,11 @@ async fn send_probe(
             // `{"status":"failed","error":{...}}`（2026-11-27 `gpt-6.2-astra`
             // 实测 ~40%）。只看 `status.is_success()` 会把它记成「协议可用」，
             // 拨测结论于是与真实流量相反。
-            let body_failure = body_reports_failure(&body);
-            let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let stream = (protocol == Protocol::Responses).then(|| responses_stream_result(&body)).flatten();
+            let body_failure = stream.as_ref().and_then(|r| r.as_ref().err().cloned())
+                .or_else(|| body_reports_failure(&body));
+            let parsed = stream.and_then(Result::ok)
+                .or_else(|| serde_json::from_str::<serde_json::Value>(&body).ok());
             let ok = status.is_success() && body_failure.is_none()
                 && parsed.as_ref().is_some_and(|v| crate::protocol::valid_success(protocol, v));
             if ok {
@@ -1674,6 +1703,38 @@ mod tests {
         let p = send_probe(&client, &a, "muse", Protocol::Chat).await;
 
         assert!(p.ok, "正常 2xx 必须仍然判为可用，实际：{}", p.error);
+    }
+
+    #[test]
+    fn responses_stream_requires_a_successful_terminal_event() {
+        let completed = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+        let value = responses_stream_result(completed).unwrap().unwrap();
+        assert!(crate::protocol::valid_success(Protocol::Responses, &value));
+        let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"quota exceeded\"}}}\n\n";
+        assert_eq!(responses_stream_result(failed).unwrap().unwrap_err(), "quota exceeded");
+        assert!(responses_stream_result("event: response.created\ndata: {\"type\":\"response.created\"}\n\n").is_none());
+        assert!(responses_stream_result(completed.trim_end()).is_none());
+        let both = format!("{completed}{failed}");
+        assert!(responses_stream_result(&both).unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn responses_probe_accepts_completed_event_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let a = account("sse", &base, Some(&format!("{base}/v1/responses")), None);
+        let p = send_probe(&reqwest::Client::new(), &a, "model", Protocol::Responses).await;
+        assert!(p.ok, "completed SSE probe should succeed: {}", p.error);
     }
 
     // -----------------------------------------------------------------------
